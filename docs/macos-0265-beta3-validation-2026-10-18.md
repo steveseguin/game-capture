@@ -138,3 +138,42 @@ and [original recordings/references](https://github.com/steveseguin/video-encode
 require benchmark-repository access. Every archived media asset was downloaded
 in full and hashed before local copies were removed to recover space.
 [Previous Beta 2 results](macos-0265-beta2-validation-2026-10-18.md) remain separate.
+
+## November 29, 2026 follow-up on the published download
+
+The Apple M1 host ran macOS 26.4.1 and OBS Studio 32.2.2. The extracted
+public Beta 3 ZIP matched its published SHA-256,
+`aae737d3f63490280feea6054f0c2e345b08ef51b676d6bda4d1cc736e5b537b`.
+
+* Straight and premultiplied Syphon sources and transparent windows reached
+  the native OBS receiver. The runs exercised H.264 VideoToolbox, H.264 x264
+  and software VP9. All 3,022 sampled native frames across eight publishing
+  cycles passed the alpha checks, including two GUI Go Live/Stop cycles.
+* One native receiver remained subscribed through three publisher launches.
+  Window and Syphon resizing each passed eight observation phases. The Syphon
+  continuity workflow also passed through source changes with the viewer open.
+* In the OBS frontend, the public VDO.Ninja source with Native Receiver
+  enabled composited a premultiplied Syphon feed over black and white. The
+  opaque stripe stayed RGB (240, 60, 30) on both backgrounds. On black, the
+  one-third and two-thirds opacity stripes measured (80, 20, 10) and
+  (160, 40, 20). Chrome simultaneously received the ordinary 640×360 color
+  stream through the publisher’s generated link.
+* The packaged GUI, diagnostics export, source refusal and shutdown workflows
+  passed. The Mac guide includes the settings used for native transparency.
+  [Mac transparency setup](macos-guide.html#native-transparency)
+
+The A/V workflow published a moving window with synchronized flashes and audio
+pulses to a separate browser, recorded the source and receiver, and matched
+their pulse identities. The limit is 50 ms of additional skew for every matched
+pulse. A negative median means audio was earlier relative to video at the
+receiver. All runs used 30 fps.
+
+| Encoder and resolution | Duration | Matched pulses | Median additional skew | Worst absolute skew | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| VideoToolbox, 640×360 | 30 s | 13 | −42 ms | 52.5 ms | Failed |
+| VideoToolbox, 640×360 | 60 s | 28 | −41.25 ms | 53.5 ms | Failed |
+| x264, 640×360 | 30 s | 13 | −38 ms | 44.5 ms | Passed |
+| VideoToolbox, 1280×720 | 60 s | 28 | −21.5 ms | 43 ms | Passed |
+
+The 360p VideoToolbox timing deviation reproduced on this host. Its origin
+within the capture, encode, playback and recording path is still open.
