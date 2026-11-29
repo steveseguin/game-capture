@@ -209,9 +209,9 @@ int main(int argc, char **argv) {
     resizeWidth = resizeWidth > 0 ? std::clamp(resizeWidth, 64, 3840) : width;
     resizeHeight = resizeHeight > 0 ? std::clamp(resizeHeight, 64, 2160) : height;
     if (pattern != "animated" && pattern != "color-bars" && pattern != "static" && pattern != "alpha-checker" &&
-        pattern != "alpha-moving-edge" && pattern != "alpha-opaque" && pattern != "alpha-half") {
+        pattern != "alpha-moving-edge" && pattern != "alpha-opaque" && pattern != "alpha-half" && pattern != "alpha-half-premultiplied") {
         std::cerr << "Unknown --pattern value '" << pattern
-                  << "'; expected animated, color-bars, static, alpha-checker, alpha-moving-edge, alpha-opaque, or alpha-half\n";
+                  << "'; expected animated, color-bars, static, alpha-checker, alpha-moving-edge, alpha-opaque, alpha-half, or alpha-half-premultiplied\n";
         return 4;
     }
 
@@ -291,9 +291,14 @@ int main(int argc, char **argv) {
                 redrawStaticPattern = false;
             }
             ++frame;
-        } else if (pattern == "alpha-half") {
+        } else if (pattern == "alpha-half" || pattern == "alpha-half-premultiplied") {
             if (redrawStaticPattern) {
                 drawAlphaHalf(pixels, width, height, postEpoch);
+                if (pattern == "alpha-half-premultiplied") {
+                    for (size_t i = 0; i < pixels.size(); i += 4) {
+                        for (int c = 0; c < 3; ++c) pixels[i + c] = (pixels[i + c] * 128 + 127) / 255;
+                    }
+                }
                 redrawStaticPattern = false;
             }
             ++frame;

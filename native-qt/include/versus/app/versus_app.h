@@ -359,6 +359,7 @@ class VersusApp {
     bool applyRuntimeAudioControl(int bitrateKbps);
     void handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, const std::string &message);
     bool tryHandlePeerSignalMessage(const std::shared_ptr<PeerSession> &peer, const std::string &message);
+    void announcePackedAlpha(const std::shared_ptr<PeerSession> &peer);
     void sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool includeMiniStats);
     void sendPeerRemoteStats(const std::shared_ptr<PeerSession> &peer);
     void sendPeerAudioOptions(const std::shared_ptr<PeerSession> &peer);
@@ -683,6 +684,7 @@ class VersusApp {
         std::string alphaReceiveMode;
         std::atomic<bool> alphaAllowed{false};
         std::atomic<uint64_t> packedAlphaReadyGeneration{0};
+        std::atomic<uint64_t> packedAlphaReplyGeneration{0};
         std::atomic<bool> sawPeerInfoMessage{false};
         std::atomic<bool> waitingForKeyframe{true};
         // Wire/RTP clock watermark. This must never be compared with a source

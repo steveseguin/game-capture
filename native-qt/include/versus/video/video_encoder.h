@@ -64,6 +64,7 @@ struct EncoderConfig {
     bool enableAlpha = false;
     // Logical width/height remain unchanged; the backend encodes [RGB | alpha].
     bool packedAlpha = false;
+    bool spoutPremultiplied = false;
     AlphaBackgroundMode alphaBackgroundMode = AlphaBackgroundMode::None;
     uint8_t alphaBackgroundRed = 0;
     uint8_t alphaBackgroundGreen = 255;

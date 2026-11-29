@@ -125,6 +125,9 @@ PeerCallbackSchedule schedulePeerDataMessage(const std::string &message) {
     if (msg.contains("refreshConnection")) {
         return {Priority::Critical, Criticality::Convergent, "refresh-connection"};
     }
+    if (msg.contains("alpha_receive") && msg.contains("alpha_mid")) {
+        return {Priority::Critical, Criticality::Replaceable, "packed-alpha-reply"};
+    }
     if (msg.contains("description")) {
         // Only the newest queued answer/offer description for one peer can
         // describe the recoverable transport state. Trickle candidates remain
@@ -979,7 +982,8 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
                 sourceId,
                 captureConfig.width,
                 captureConfig.height,
-                captureConfig.frameRate > 0 ? captureConfig.frameRate : 60)) {
+                captureConfig.frameRate > 0 ? captureConfig.frameRate : 60,
+                captureConfig.spoutPremultiplied)) {
             return false;
         }
     } else if (mode == VideoSourceMode::Camera) {
@@ -3366,7 +3370,10 @@ void VersusApp::handlePeerDataChannelState(
         return;
     }
     peer->dataChannelOpen.store(open, std::memory_order_relaxed);
-    if (!open) peer->packedAlphaReadyGeneration.store(0, std::memory_order_relaxed);
+    if (!open) {
+        peer->packedAlphaReadyGeneration.store(0, std::memory_order_relaxed);
+        peer->packedAlphaReplyGeneration.store(0, std::memory_order_relaxed);
+    }
     recordPeerEvent(peer, open ? "datachannel-open" : "datachannel-closed");
     if (open) {
         peer->disconnectedSinceMs.store(0, std::memory_order_relaxed);
@@ -3380,14 +3387,7 @@ void VersusApp::handlePeerDataChannelState(
         }
         sendPeerDataInfo(peer, true);
         applyPeerMediaPlan(peer, "datachannel-open");
-        if (videoStateSnapshot().config.packedAlpha && peer->client) {
-            const std::string mid = peer->client->videoMid();
-            if (!mid.empty()) {
-                nlohmann::json announcement = {
-                    {"alpha_send", "packed-sbs-v1"}, {"alpha_mid", mid}};
-                peer->client->sendDataMessage(announcement.dump());
-            }
-        }
+        if (videoStateSnapshot().config.packedAlpha) announcePackedAlpha(peer);
         return;
     }
     peer->initDeadlineMs.store(0, std::memory_order_relaxed);
@@ -4615,6 +4615,18 @@ void VersusApp::shutdownLqEncoderLocked() {
     publishVideoStateSnapshotLocked();
 }
 
+void VersusApp::announcePackedAlpha(const std::shared_ptr<PeerSession> &peer) {
+    std::lock_guard<std::recursive_mutex> lock(peer->clientOperationMutex);
+    if (!peer->client || !peer->client->isDataChannelOpen()) return;
+    const auto generation = peer->client->transportGeneration();
+    if (peer->packedAlphaReplyGeneration.load(std::memory_order_relaxed) == generation) return;
+    const auto mid = peer->client->videoMid();
+    if (!mid.empty()) {
+        const nlohmann::json message = {{"alpha_send", "packed-sbs-v1"}, {"alpha_mid", mid}};
+        peer->client->sendDataMessage(message.dump());
+    }
+}
+
 void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool includeMiniStats) {
     if (!peer || !peer->client || !peer->client->isDataChannelOpen()) {
         return;
@@ -5229,7 +5241,9 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
         std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
         const std::string mid = peer->client->videoMid();
         if (mid.empty() || msg["alpha_mid"] != mid) return;
-        const uint64_t generation = mode.empty() ? 0 : peer->client->transportGeneration();
+        const uint64_t currentGeneration = peer->client->transportGeneration();
+        peer->packedAlphaReplyGeneration.store(currentGeneration, std::memory_order_relaxed);
+        const uint64_t generation = mode.empty() ? 0 : currentGeneration;
         const auto previous = peer->packedAlphaReadyGeneration.exchange(generation, std::memory_order_relaxed);
         if (generation && previous != generation) {
             peer->waitingForKeyframe.store(true, std::memory_order_relaxed);
@@ -7487,8 +7501,10 @@ void VersusApp::startVideoMaintenanceThread() {
     }
 
     const VideoSourceMode sourceMode = lifecycleStateSnapshot().videoSourceMode;
-    videoMaintenanceThread_ = std::thread([this, sourceMode]() {
+    const bool packedAlpha = videoStateSnapshot().config.packedAlpha;
+    videoMaintenanceThread_ = std::thread([this, sourceMode, packedAlpha]() {
         int64_t lastInfoBroadcastMs = 0;
+        int64_t lastAlphaAnnouncementMs = 0;
         while (videoMaintenanceRunning_.load()) {
             bool sourceCapturing = false;
             switch (sourceMode) {
@@ -7567,7 +7583,9 @@ void VersusApp::startVideoMaintenanceThread() {
                 }
             }
 
-            if (!hasPendingInitPeer && (nowMs - lastInfoBroadcastMs) >= kDataInfoIntervalMs) {
+            const bool sendInfo = !hasPendingInitPeer && nowMs - lastInfoBroadcastMs >= kDataInfoIntervalMs;
+            const bool retryAlpha = packedAlpha && nowMs - lastAlphaAnnouncementMs >= kDataInfoIntervalMs;
+            if (sendInfo || retryAlpha) {
                 std::vector<std::shared_ptr<PeerSession>> peers;
                 {
                     std::lock_guard<std::mutex> lock(peerSessionsMutex_);
@@ -7579,13 +7597,16 @@ void VersusApp::startVideoMaintenanceThread() {
                     }
                 }
                 for (const auto &peer : peers) {
+                    if (retryAlpha) announcePackedAlpha(peer);
+                    if (!sendInfo) continue;
                     const bool continuousStats = peer->statsContinuous.load(std::memory_order_relaxed);
                     sendPeerDataInfo(peer, continuousStats);
                     if (continuousStats) {
                         sendPeerRemoteStats(peer);
                     }
                 }
-                lastInfoBroadcastMs = nowMs;
+                if (sendInfo) lastInfoBroadcastMs = nowMs;
+                if (retryAlpha) lastAlphaAnnouncementMs = nowMs;
             }
 
             const int64_t lastKeyframeMs = lastKeyframeSendMs_.load(std::memory_order_relaxed);

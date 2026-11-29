@@ -1,0 +1,40 @@
+name: Packaged Windows transparency
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build and package candidate
+        shell: pwsh
+        run: ./native-qt/qa/build-transparency-candidate.ps1
+      - name: Preserve exact candidate and Spout fixture
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-candidate-${{ github.sha }}
+          path: |
+            native-qt/dist/game-capture-*-win64.zip
+            native-qt/dist/game-capture-*-setup.exe
+            native-qt/dist/game-capture-*-portable.exe
+            native-qt/dist/game-capture-*-ffmpeg-source-info.zip
+            native-qt/build-transparency/bin/spout_test_sender.exe
+          if-no-files-found: error
+          retention-days: 7
+      - name: Packaged diagnostics and shutdown
+        shell: pwsh
+        run: |
+          py -3.12 native-qt/e2e/diagnostics-snapshot-packaged-e2e.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --reports "$env:RUNNER_TEMP/capture-diagnostics"
+      - name: Packaged Spout and browser playback
+        if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
+        shell: pwsh
+        working-directory: native-qt
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          node e2e/browser-alpha-packaged-e2e.js "--publisher=$env:RUNNER_TEMP/capture-package/game-capture.exe" "--sender=build-transparency/bin/spout_test_sender.exe" "--output=$env:RUNNER_TEMP/capture-browser" --encoder=software --width=640 --height=360 --fps=30 --premultiplied=true

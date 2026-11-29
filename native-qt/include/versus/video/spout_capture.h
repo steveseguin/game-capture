@@ -20,7 +20,7 @@ class SpoutCapture {
 
     std::vector<WindowInfo> getSenders();
 
-    bool startCapture(const std::string &senderName, int width, int height, int fps);
+    bool startCapture(const std::string &senderName, int width, int height, int fps, bool premultiplied = false);
     void stopCapture();
     bool isCapturing() const;
     void setFrameRate(int fps);

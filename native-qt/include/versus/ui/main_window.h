@@ -145,6 +145,7 @@ class MainWindow : public QMainWindow {
     QComboBox *codecSelect_ = nullptr;
     QCheckBox *alphaWorkflowCheck_ = nullptr;
     QComboBox *alphaTransportSelect_ = nullptr;
+    QCheckBox *spoutPremultipliedCheck_ = nullptr;
     QComboBox *alphaBackgroundModeSelect_ = nullptr;
     QPushButton *alphaBackgroundColorButton_ = nullptr;
     QLabel *ffmpegStatusLabel_ = nullptr;

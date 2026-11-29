@@ -62,6 +62,7 @@
         <figcaption>Match these settings. Select the screenshot for a closer look.</figcaption>
       </figure>
       <p class="checkpoint"><strong>Ready?</strong> The browser alpha box is checked. Selecting the playback mode alone is not enough.</p>
+      <p>If your Spout sender uses premultiplied alpha, also check <strong>Spout input &rarr; Sender uses premultiplied alpha</strong> (Game Capture 0.2.69+). Leave this off for straight alpha. In 0.2.68, select straight alpha in the source app if available.</p>
       <p class="tip">Start with <strong>1280 &times; 720 at 30 FPS</strong>. Increase quality after you have a working picture.</p>
     </section>
 
@@ -117,6 +118,10 @@
           <li>Check the three settings in <a href="#settings">step 2</a>.</li>
           <li>In OBS, put a background source below the Browser Source. Use <strong>SRGB Off</strong> if translucent edges look washed out.</li>
         </ul></div>
+      </details>
+      <details>
+        <summary>Translucent edges look too dark or too bright</summary>
+        <div class="detail-body"><p>Match the Spout input setting to your sender. A premultiplied source can show dark fringes with the box cleared. A straight-alpha source can show bright fringes with it checked. Stop streaming before changing the setting.</p></div>
       </details>
       <details>
         <summary>The viewer connects but shows no video</summary>

@@ -1042,6 +1042,7 @@ void MainWindow::loadPersistedSettings() {
     if (alphaWorkflowCheck_) {
         alphaWorkflowCheck_->setChecked(settings.value("video/alphaWorkflow", false).toBool());
     }
+    spoutPremultipliedCheck_->setChecked(settings.value("video/spoutPremultiplied", false).toBool());
     if (alphaTransportSelect_) {
         restoreComboByData(alphaTransportSelect_, settings.value("video/alphaTransport", "native"));
     }
@@ -1110,6 +1111,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("video/encoderMode", encoderSelect_ ? encoderSelect_->currentData().toString() : QString("auto"));
     settings.setValue("video/codec", codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
     settings.setValue("video/alphaWorkflow", alphaWorkflowCheck_ ? alphaWorkflowCheck_->isChecked() : false);
+    if (spoutPremultipliedCheck_) settings.setValue("video/spoutPremultiplied", spoutPremultipliedCheck_->isChecked());
     settings.setValue("video/alphaTransport", alphaTransportSelect_ ? alphaTransportSelect_->currentData().toString() : QString("native"));
     settings.setValue("video/alphaBackgroundMode", alphaBackgroundModeSelect_ ? alphaBackgroundModeSelect_->currentData().toString() : QString("none"));
     settings.setValue("video/alphaBackgroundColor", colorToHex(alphaBackgroundColor_));
@@ -1322,6 +1324,7 @@ void MainWindow::connectPersistedSettingSignals() {
     if (alphaWorkflowCheck_) {
         connect(alphaWorkflowCheck_, &QCheckBox::toggled, this, saveNow);
     }
+    connect(spoutPremultipliedCheck_, &QCheckBox::toggled, this, saveNow);
     if (alphaTransportSelect_) {
         connect(alphaTransportSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
     }
@@ -1478,6 +1481,7 @@ void MainWindow::setupUI() {
                 }
             }
         }
+        if (spoutPremultipliedCheck_) setFormRowVisible(advancedForm_, spoutPremultipliedCheck_, sourceMode == "spout");
         previousSourceMode_ = sourceMode;
         selectedWindowId_.clear();
         if (windowListWidget_) {
@@ -2025,6 +2029,10 @@ void MainWindow::setupUI() {
                 "with Native Receiver enabled. ") + kBrowserAlphaTooltip);
     installComboWheelGuard(alphaTransportSelect_);
     advancedForm->addRow("Alpha Playback", alphaTransportSelect_);
+    spoutPremultipliedCheck_ = new QCheckBox("Sender uses premultiplied alpha", this);
+    spoutPremultipliedCheck_->setObjectName("spoutPremultipliedCheck");
+    spoutPremultipliedCheck_->setToolTip("Enable when the Spout sender outputs premultiplied colors. Leave off for straight alpha.");
+    advancedForm->addRow("Spout input", spoutPremultipliedCheck_);
 
     alphaBackgroundModeSelect_ = new QComboBox(this);
     alphaBackgroundModeSelect_->setObjectName("alphaBackgroundModeSelect");
@@ -2811,6 +2819,7 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
         codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
     config.enableAlpha = alphaWorkflowEffectiveForSelectedCodec();
     config.packedAlpha = browserAlphaEffectiveForSelectedCodec();
+    config.spoutPremultiplied = spoutPremultipliedCheck_->isChecked();
     config.width = width;
     config.height = height;
     config.frameRate = fps > 0 ? fps : versus::defaults::VideoFps;
@@ -3696,7 +3705,7 @@ void MainWindow::updateOutputControls() {
         ? "Share a game or app window with VDO.Ninja."
         : "Send a game or app window to your streaming server.");
     for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_,
-             remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_})
+             remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_, alphaTransportSelect_})
         setFormRowVisible(advancedForm_, field, vdo);
     setFormRowVisible(advancedForm_, iceModeSelect_, vdo || whip);
     iceModeSelect_->setToolTip(whip
@@ -3812,6 +3821,10 @@ void MainWindow::syncCodecUiState() {
     const bool browserAlpha = alphaTransportSelect_ && alphaTransportSelect_->currentData().toString() == "browser";
     const bool browserAlphaCodec = selectedCodec == versus::video::VideoCodec::H264;
     const bool supportsAlpha = !externalOutput && (browserAlpha ? browserAlphaCodec : codecSupportsAlphaWorkflow(selectedCodec));
+    if (spoutPremultipliedCheck_) {
+        setFormRowVisible(advancedForm_, spoutPremultipliedCheck_, sourceModeSelect_->currentData().toString() == "spout");
+        spoutPremultipliedCheck_->setEnabled(configControlsEnabled_);
+    }
     if (alphaTransportSelect_) alphaTransportSelect_->setEnabled(configControlsEnabled_ && !externalOutput);
     if (alphaWorkflowCheck_) {
         alphaWorkflowCheck_->setEnabled(configControlsEnabled_ && supportsAlpha);

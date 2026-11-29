@@ -1,4 +1,5 @@
 #include "versus/video/video_encoder.h"
+#include "versus/video/alpha_conversion.h"
 #include "versus/video/window_capture.h"
 
 #include <iostream>
@@ -13,6 +14,10 @@ static void require(bool value, const char *message) {
 
 int main() {
     try {
+        std::vector<uint8_t> bgra = {128, 48, 16, 128, 24, 42, 64, 255, 80, 90, 100, 0};
+        detail::unpremultiplyBgra(bgra.data(), bgra.size());
+        require(bgra == std::vector<uint8_t>({255, 96, 32, 128, 24, 42, 64, 255, 0, 0, 0, 0}),
+                "Spout premultiplied alpha conversion failed");
         CapturedFrame source;
         source.width = 2; source.height = 2; source.stride = 12; source.timestamp = 12345;
         // Row padding must never leak into either half. Hidden green must not

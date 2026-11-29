@@ -18,7 +18,8 @@ const publisher = path.resolve(options.publisher), sender = path.resolve(options
 const output = path.resolve(options.output);
 const width = Number(options.width || 1280), height = Number(options.height || 720);
 const fps = Number(options.fps || 60);
-const frontend = options.frontend || 'https://vdo.ninja/alpha/';
+const frontend = options.frontend;
+const premultiplied = options.premultiplied === 'true';
 const encoder = options.encoder || 'nvenc';
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')), 'Complete Windows package required');
 fs.mkdirSync(output, { recursive: true });
@@ -63,6 +64,7 @@ async function api(route, body) {
   return response.json();
 }
 async function replaceSource(pattern, sourceWidth = width, sourceHeight = height) {
+  if (premultiplied && pattern === 'alpha-half') pattern = 'alpha-half-premultiplied';
   await stop(source);
   await sleep(600);
   source = launch(sender, ['--name=' + sourceName, '--width=' + sourceWidth, '--height=' + sourceHeight,
@@ -151,6 +153,7 @@ async function stage(label, pattern) {
     app = launch(publisher, ['--headless', '--source=spout', '--spout-sender=' + sourceName,
       '--audio-source=none', '--resolution=' + width + 'x' + height, '--fps=' + fps,
       '--video-codec=h264', '--video-encoder=' + encoder, '--browser-alpha', '--stream=' + stream,
+      ...(premultiplied ? ['--spout-premultiplied'] : []),
       '--password=false', '--duration-ms=600000', '--local-control', '--local-control-port=0',
       '--local-control-discovery=' + discovery], 'publisher');
     await until(() => {
@@ -159,9 +162,15 @@ async function stage(label, pattern) {
     }, 'publisher signaling');
     const generatedLink = fs.readFileSync(path.join(output, 'publisher.log'), 'utf8').match(/\[App\] VIEW URL: (https:\/\/\S+)/)[1];
     report.generatedLink = generatedLink;
-    const url = new URL(frontend); url.search = new URL(generatedLink).search;
-    for (const flag of ['autostart', 'cleanoutput', 'transparent', 'muted']) url.searchParams.set(flag, '');
-    url.searchParams.set('salt', 'vdo.ninja'); report.viewerUrl = url.href;
+    const url = new URL(generatedLink);
+    if (frontend) {
+      const override = new URL(frontend);
+      override.search = url.search;
+      override.searchParams.set('salt', 'vdo.ninja');
+      url.href = override.href;
+    }
+    report.viewerUrl = url.href;
+    report.premultiplied = premultiplied;
     browser = await chromium.launch({ channel: options.browser || 'chrome', headless: true,
       args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio'] });
     report.browser = browser.version();
@@ -181,7 +190,7 @@ async function stage(label, pattern) {
     for (const pattern of ['alpha-opaque', 'alpha-checker', 'alpha-moving-edge']) {
       await replaceSource(pattern); await stage(pattern, pattern);
     }
-    await replaceSource('alpha-half', 1920, 1080); await stage('source-resize', 'alpha-half');
+    await replaceSource('alpha-half', width === 1920 ? 1280 : 1920, width === 1920 ? 720 : 1080); await stage('source-resize', 'alpha-half');
     await page.reload({ waitUntil: 'domcontentloaded' }); await stage('reload', 'alpha-half');
     const beforeRefresh = await api('/diagnostics');
     report.refreshRequest = await api('/commands', { command: 'refresh_peer_transports' });

@@ -1,4 +1,5 @@
 #include "versus/video/spout_capture.h"
+#include "versus/video/alpha_conversion.h"
 #include "versus/video/frame_waiter.h"
 
 #include <algorithm>
@@ -127,9 +128,10 @@ std::vector<WindowInfo> SpoutCapture::getSenders() {
     return senders;
 }
 
-bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps) {
+bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps, bool premultiplied) {
 #if !defined(_WIN32) || !defined(VERSUS_USE_SPOUT)
     (void)senderName;
+    (void)premultiplied;
     (void)fps;
     spdlog::warn("[SpoutCapture] Spout2 support is not available in this build");
     return false;
@@ -175,7 +177,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
     }
 
     capturing_.store(true, std::memory_order_release);
-    impl_->captureThread = std::thread([this]() {
+    impl_->captureThread = std::thread([this, premultiplied]() {
         SPOUTLIBRARY *receiver = GetSpout();
         bool initSucceeded = false;
         if (!receiver) {
@@ -402,6 +404,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             frame.timestamp = steadyTimestamp100ns();
             frame.format = CapturedFrame::Format::BGRA;
             frame.data = impl_->pixelBuffer;
+            if (premultiplied) detail::unpremultiplyBgra(frame.data.data(), frame.data.size());
 
             if (frameCallback_) {
                 frameCallback_(std::move(frame));

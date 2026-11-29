@@ -123,6 +123,8 @@ This video path passed end-to-end on the review build with DVB Dream 3.7.2 Trial
 
 ## Alpha Workflow
 
+For a Spout sender that outputs premultiplied color, enable **Sender uses premultiplied alpha** in advanced settings (0.2.69+), or pass `--spout-premultiplied` with `--source=spout` in headless mode. Straight alpha is the default.
+
 Follow the [illustrated transparency guide](https://steveseguin.github.io/game-capture/transparency-guide/) for Spout2, browser playback, and OBS Browser Source setup.
 
 Browser transparency requires **Game Capture 0.2.68+** and **VDO.Ninja v31.5+**. The guide includes screenshots, OBS settings, and troubleshooting. The OBS plugin's native mode remains available as an alternative.

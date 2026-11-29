@@ -220,6 +220,7 @@ int main(int argc, char *argv[]) {
     std::string remoteControlToken;
     bool alphaWorkflowEnabled = false;
     bool browserAlphaEnabled = false;
+    bool spoutPremultiplied = false;
     bool alphaBackgroundConfigured = false;
     versus::video::AlphaBackgroundMode alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
     std::array<uint8_t, 3> alphaBackgroundColor = {0, 255, 0};
@@ -433,6 +434,8 @@ int main(int argc, char *argv[]) {
             diagnosticsOutArg = arg.substr(18);
         } else if (arg == "--alpha-workflow") {
             alphaWorkflowEnabled = true;
+        } else if (arg == "--spout-premultiplied") {
+            spoutPremultiplied = true;
         } else if (arg == "--browser-alpha") {
             browserAlphaEnabled = true;
         } else if (arg.find("--alpha-background=") == 0) {
@@ -733,6 +736,10 @@ int main(int argc, char *argv[]) {
 
     if (alphaWorkflowEnabled) {
         encoderOverride.enableAlpha = true;
+        hasVideoConfigOverride = true;
+    }
+    if (spoutPremultiplied) {
+        encoderOverride.spoutPremultiplied = true;
         hasVideoConfigOverride = true;
     }
     if (browserAlphaEnabled) {
