@@ -57,6 +57,12 @@ Reports and screenshots stay on the runner by default. Explicitly enable
 These can contain temporary test session details, so review them before sharing.
 Release downloads remain separate from QA artifacts and are unaffected.
 
+**Packaged Windows transparency** is a separate manual workflow on a
+GitHub-hosted Windows runner. Its read-only job builds a release candidate or
+replays a previously built candidate. It uploads the candidate and selected OBS
+composite evidence for seven days. Clipboard contents, local control discovery
+files, and raw publisher diagnostics stay on the runner.
+
 Soak parameters are passed through environment variables, parsed as integers,
 and bounded before builds begin. Manual GitHub soaks allow 1-60 minutes with
 1-60 second playback holds. For longer runs, use the local QA scripts directly.
