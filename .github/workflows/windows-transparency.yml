@@ -61,6 +61,7 @@ jobs:
         working-directory: native-qt
         shell: pwsh
         run: |
+          Get-CimInstance Win32_VideoController | Format-Table Name, DriverVersion
           npm ci --ignore-scripts --no-audit --no-fund
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           py -3.12 -m venv .cache/desktop-ui-python
@@ -68,9 +69,18 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./qa/prepare-obs-transparency.ps1 -Root "$PWD/qa/reports/alpha-obs"
       - name: Packaged diagnostics and shutdown
+        if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
         shell: pwsh
         run: |
           py -3.12 native-qt/e2e/diagnostics-snapshot-packaged-e2e.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --reports "$env:RUNNER_TEMP/capture-diagnostics"
+      - name: Install, launch, quit and uninstall the candidate
+        if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
+        shell: pwsh
+        run: |
+          $root = if (Test-Path native-qt/candidate-replay) { 'native-qt/candidate-replay' } else { 'native-qt/dist' }
+          $setup = @(Get-ChildItem $root -Recurse -Filter 'game-capture-*-setup.exe')
+          if ($setup.Count -ne 1) { throw 'Expected one versioned candidate installer' }
+          ./native-qt/e2e/installer-firewall-e2e.ps1 -InstallerPath $setup[0].FullName -ReportDir "$env:RUNNER_TEMP/capture-installer"
       - name: Copy Link into OBS Browser Source (layered window)
         if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
         working-directory: native-qt

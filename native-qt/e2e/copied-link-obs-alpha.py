@@ -79,16 +79,21 @@ def main():
         window.maximize()
 
         def named(suffix):
-            return next(c for c in window.descendants() if
-                        (c.element_info.automation_id or "").endswith("." + suffix))
+            return next((c for c in window.descendants() if
+                         (c.element_info.automation_id or "").endswith("." + suffix)), None)
 
+        def available(suffix):
+            control = named(suffix)
+            return control is not None and control.is_enabled() and control.is_visible()
+
+        desktop.wait_for(lambda: available("refreshSourcesButton"), "source list controls")
+        named("refreshSourcesButton").invoke()
         item = window.child_window(title_re=".*" + re.escape(title) + ".*", control_type="ListItem")
         item.wait("exists", timeout=25)
         item.select()
-        desktop.wait_for(lambda: named("goLiveButton").is_enabled(), "source selected")
+        desktop.wait_for(lambda: available("goLiveButton"), "source selected")
         named("goLiveButton").invoke()
-        desktop.wait_for(lambda: named("shareCopyButton").is_enabled() and named("shareCopyButton").is_visible(),
-                         "Copy Link available", timeout=40)
+        desktop.wait_for(lambda: available("shareCopyButton"), "Copy Link available", timeout=40)
         named("shareCopyButton").invoke()
 
         def copied_url():
@@ -108,7 +113,7 @@ def main():
                         str(output), str(exe.parent / "ffmpeg/bin/ffmpeg.exe")],
                        input=link, text=True, check=True, timeout=240)
         named("goLiveButton").invoke()
-        desktop.wait_for(lambda: named("sourceModeSelect").is_enabled(), "stream stopped")
+        desktop.wait_for(lambda: available("sourceModeSelect"), "stream stopped")
         window.close()
         app.wait(15)
         assert app.returncode == 0
