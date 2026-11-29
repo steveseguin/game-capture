@@ -70,7 +70,11 @@ async function replaceSource(pattern, sourceWidth = width, sourceHeight = height
   source = launch(sender, ['--name=' + sourceName, '--width=' + sourceWidth, '--height=' + sourceHeight,
     '--fps=' + fps, '--pattern=' + pattern, '--duration-ms=600000'], 'source-' + report.stages.length);
   await sleep(2000);
-  assert(!source.launchError && source.exitCode === null, 'Spout source failed to start');
+  if (source.launchError) throw source.launchError;
+  if (source.exitCode !== null) {
+    const log = fs.readFileSync(path.join(output, 'source-' + report.stages.length + '.log'), 'utf8');
+    throw Error('Spout source exited with code ' + source.exitCode + ': ' + log.trim().slice(-1200));
+  }
 }
 async function sample() {
   return page.evaluate(async () => {
@@ -175,29 +179,9 @@ async function stage(label, pattern) {
       args: ['--autoplay-policy=no-user-gesture-required', '--mute-audio'] });
     report.browser = browser.version();
     page = await browser.newPage({ viewport: { width, height } });
+    await page.addInitScript(require('./drop-first-alpha-announcement'));
     await page.addInitScript(() => {
       window.reviewPackedDraws = 0;
-      // Discard the first announcement on one reload, as if the video
-      // transceiver had not been usable when the data channel opened.
-      if (sessionStorage.getItem('reviewDelayAnnouncement')) {
-        sessionStorage.removeItem('reviewDelayAnnouncement');
-        window.reviewAnnouncements = 0;
-        const observe = function (event) {
-          event.channel.addEventListener('message', e => {
-            if (typeof e.data !== 'string') return;
-            let message;
-            try { message = JSON.parse(e.data); } catch { return; }
-            if (message.alpha_send === 'packed-sbs-v1' && ++window.reviewAnnouncements === 1) {
-              e.stopImmediatePropagation();
-            }
-          }, true);
-        };
-        const setRemote = RTCPeerConnection.prototype.setRemoteDescription;
-        RTCPeerConnection.prototype.setRemoteDescription = function (...args) {
-          this.addEventListener('datachannel', observe, true);
-          return setRemote.apply(this, args);
-        };
-      }
       const draw = WebGLRenderingContext.prototype.drawArrays;
       WebGLRenderingContext.prototype.drawArrays = function (...args) {
         const result = draw.apply(this, args);

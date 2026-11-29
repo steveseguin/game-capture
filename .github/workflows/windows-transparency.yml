@@ -65,7 +65,7 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           py -3.12 -m venv .cache/desktop-ui-python
-          .cache/desktop-ui-python/Scripts/python -m pip install pywinauto==0.6.9 Pillow==12.3.0
+          .cache/desktop-ui-python/Scripts/python -m pip install pywinauto==0.6.9 Pillow==12.3.0 psutil==7.2.2
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           ./qa/prepare-obs-transparency.ps1 -Root "$PWD/qa/reports/alpha-obs"
       - name: Packaged diagnostics and shutdown
@@ -93,6 +93,18 @@ jobs:
         shell: pwsh
         run: |
           .cache/desktop-ui-python/Scripts/python e2e/copied-link-obs-alpha.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --obs "$PWD/qa/reports/alpha-obs" --sender "$env:CAPTURE_SENDER" --output "$env:RUNNER_TEMP/obs-spout"
+      - name: Ordinary window capture and Chrome playback
+        if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
+        working-directory: native-qt
+        shell: pwsh
+        run: |
+          .cache/desktop-ui-python/Scripts/python e2e/window-compatibility-packaged.py --normal-window --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --output "$env:RUNNER_TEMP/window-playback"
+      - name: Copy Link into Chrome and recover a missed alpha announcement
+        if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
+        working-directory: native-qt
+        shell: pwsh
+        run: |
+          .cache/desktop-ui-python/Scripts/python e2e/copied-link-obs-alpha.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --chrome --output "$env:RUNNER_TEMP/chrome-window"
       - name: Packaged Spout and browser playback
         if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
         shell: pwsh
@@ -113,5 +125,6 @@ jobs:
             ${{ runner.temp }}/obs-*/over-*.png
             ${{ runner.temp }}/obs-*/result.json
             ${{ runner.temp }}/obs-*/composite.json
+            ${{ runner.temp }}/chrome-window/result.json
           if-no-files-found: ignore
           retention-days: 7

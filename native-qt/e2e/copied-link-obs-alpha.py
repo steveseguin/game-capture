@@ -7,10 +7,12 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import Request, urlopen
 
 import win32clipboard
 from pywinauto import Desktop
@@ -33,10 +35,30 @@ def source_window(title):
     root.mainloop()
 
 
+def record_playback(discovery, report, done):
+    samples = report["playback"] = []
+    while not done.wait(2):
+        try:
+            control = json.loads(discovery.read_text(encoding="utf-8"))
+            req = Request(control["base_url"] + "/diagnostics",
+                          headers={"Authorization": "Bearer " + control["token"]})
+            with urlopen(req, timeout=2) as response:
+                diagnostics = json.load(response)
+            sample = {k: diagnostics["video"].get(k) for k in
+                      ("packed_alpha", "active_encoder", "frames_captured", "frames_sent")}
+            sample["peers"] = [{k: peer.get(k) for k in ("last_connection_state", "alpha_receive_mode")}
+                               for peer in diagnostics.get("peers", [])]
+            samples.append(sample)
+        except (OSError, ValueError, KeyError):
+            continue
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--publisher", type=Path, required=True)
-    parser.add_argument("--obs", type=Path, required=True)
+    receiver = parser.add_mutually_exclusive_group(required=True)
+    receiver.add_argument("--obs", type=Path)
+    receiver.add_argument("--chrome", action="store_true")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--sender", type=Path, help="Use a Spout checker sender instead of the layered window")
     args = parser.parse_args()
@@ -72,7 +94,9 @@ def main():
         else:
             time.sleep(2)
         assert source.poll() is None, "Source exited before publishing"
-        app = subprocess.Popen([str(exe)], cwd=exe.parent, env=dict(os.environ, LOCALAPPDATA=str(output),
+        discovery = output / "control.json"
+        app = subprocess.Popen([str(exe), "--local-control", "--local-control-port=0",
+                                "--local-control-discovery=" + str(discovery)], cwd=exe.parent, env=dict(os.environ, LOCALAPPDATA=str(output),
                                GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING="1"))
         processes.append(app)
         window = desktop.application_window(app.pid)
@@ -109,9 +133,17 @@ def main():
 
         desktop.wait_for(copied_url, "newly published stream on clipboard")
         link = copied_url()
-        subprocess.run(["node", str(HERE / "obs-browser-alpha-composite.js"), str(args.obs.resolve()),
-                        str(output), str(exe.parent / "ffmpeg/bin/ffmpeg.exe")],
-                       input=link, text=True, check=True, timeout=240)
+        receiver_command = (["node", str(HERE / "copied-link-chrome-alpha.js")] if args.chrome else
+                            ["node", str(HERE / "obs-browser-alpha-composite.js"), str(args.obs.resolve()),
+                             str(output), str(exe.parent / "ffmpeg/bin/ffmpeg.exe")])
+        done = threading.Event()
+        observer = threading.Thread(target=record_playback, args=(discovery, report, done))
+        observer.start()
+        try:
+            subprocess.run(receiver_command, input=link, text=True, check=True, timeout=240)
+        finally:
+            done.set()
+            observer.join()
         named("goLiveButton").invoke()
         desktop.wait_for(lambda: available("sourceModeSelect"), "stream stopped")
         window.close()
