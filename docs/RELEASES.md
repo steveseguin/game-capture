@@ -131,6 +131,17 @@ Both use the software encoder. The run stores the candidate and available OBS
 composite evidence for seven days. Use the full release-readiness procedure
 before publishing.
 
+The Windows 0.2.69 candidate built from `fe1728d` has manifest SHA-256
+`1b1e78dd10217bad790f05f3c860ec3ca40f48166df2bcd4729a373ba62ab0f0`.
+Installation and removal, diagnostics export, ordinary window playback,
+copied-link window transparency in Chrome and Edge, and both 30-minute
+software playback soaks passed. The hosted Hyper-V adapter could not start
+the Spout OpenGL context. OBS Browser Source connected but its WebGL probe
+failed both with default settings and with software rendering requested.
+Spout and OBS compositing on a graphics-capable Windows host remain open.
+[Candidate artifacts](https://github.com/steveseguin/game-capture/actions/runs/46321972052)
+and [packaged playback results](https://github.com/steveseguin/game-capture/actions/runs/46322824197).
+
 ## 2.5) Configure VirusTotal key (optional but recommended)
 
 Use one of:
