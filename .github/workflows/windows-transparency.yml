@@ -6,6 +6,10 @@ on:
         description: Existing workflow run ID to replay its packaged candidate (optional)
         type: string
         required: false
+      run_soaks:
+        description: Run both 30-minute release playback soaks on the replayed candidate
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -141,3 +145,61 @@ jobs:
             ${{ runner.temp }}/msedge-window/result.json
           if-no-files-found: ignore
           retention-days: 7
+  playback-soak:
+    if: inputs.run_soaks && inputs.candidate_run != ''
+    runs-on: windows-2022
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - script: stream-soak.js
+            hold: 15000
+          - script: dual-quality-soak.js
+            hold: 4000
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+          pattern: windows-candidate-*
+          merge-multiple: true
+          path: native-qt/candidate-replay
+      - name: Run packaged playback soak
+        working-directory: native-qt
+        shell: pwsh
+        env:
+          SOAK_SCRIPT: ${{ matrix.script }}
+          SOAK_HOLD_MS: ${{ matrix.hold }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $zip = @(Get-ChildItem candidate-replay -Recurse -Filter '*-win64.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one candidate archive' }
+          $package = Join-Path $env:RUNNER_TEMP 'soak-package'
+          Expand-Archive $zip[0].FullName $package
+          $manifest = Get-Content "$package/release-artifact-manifest.json" -Raw | ConvertFrom-Json
+          foreach ($item in $manifest.payload.files) {
+            if ((Get-FileHash (Join-Path $package $item.relativePath)).Hash -ne $item.sha256) { throw $item.relativePath }
+          }
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx --no-install playwright install chromium
+          $env:GAME_CAPTURE_WINDOW_FILTER = "Game Capture Soak " + [guid]::NewGuid().ToString('N')
+          $env:GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING = '1'
+          $source = Start-Process powershell.exe -ArgumentList "-NoProfile -STA -File `"$PWD/qa/e2e-capture-source.ps1`" -Title `"$env:GAME_CAPTURE_WINDOW_FILTER`"" -PassThru
+          try {
+            $deadline = (Get-Date).AddSeconds(20)
+            do {
+              $source.Refresh()
+              if ($source.HasExited) { throw 'Capture source exited before playback' }
+              if ($source.MainWindowTitle -eq $env:GAME_CAPTURE_WINDOW_FILTER) { break }
+              Start-Sleep -Milliseconds 200
+            } until ((Get-Date) -gt $deadline)
+            if ($source.MainWindowTitle -ne $env:GAME_CAPTURE_WINDOW_FILTER) { throw 'Capture source window did not open' }
+            node "e2e/$env:SOAK_SCRIPT" "--publisher-path=$package/game-capture.exe" --duration-min=30 "--hold-ms=$env:SOAK_HOLD_MS" --video-encoder=software
+          } finally {
+            if (!$source.HasExited) { $source.Kill() }
+          }
