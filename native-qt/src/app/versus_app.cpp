@@ -2559,23 +2559,33 @@ bool VersusApp::writeDiagnosticsJson(const std::string &path) const {
             }
         }
 
-#ifdef _WIN32
-        QSaveFile out(QString::fromStdWString(outputPath.native()));
-#else
-        QSaveFile out(QString::fromStdString(outputPath.native()));
-#endif
-        if (!out.open(QIODevice::WriteOnly)) {
-            spdlog::warn("[Diagnostics] Failed to open diagnostics output '{}'", path);
-            return false;
-        }
+        const auto fileName = QString::fromStdU16String(outputPath.u16string());
         const std::string bytes = buildDiagnosticsJson() + '\n';
-        if (out.write(bytes.data(), static_cast<qint64>(bytes.size())) != static_cast<qint64>(bytes.size()) ||
-            !out.commit()) {
-            spdlog::warn("[Diagnostics] Failed while writing diagnostics output '{}'", path);
-            return false;
+#ifdef _WIN32
+        // Windows can reject replacement while an observer reads the previous
+        // snapshot. Give short-lived handles time to close, even during quit.
+        constexpr int maxAttempts = 16;
+#else
+        constexpr int maxAttempts = 1;
+#endif
+        for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+            QSaveFile out(fileName);
+            if (!out.open(QIODevice::WriteOnly) ||
+                out.write(bytes.data(), static_cast<qint64>(bytes.size())) != static_cast<qint64>(bytes.size())) {
+                spdlog::warn("[Diagnostics] Could not write '{}': {}", path, out.errorString().toStdString());
+                return false;
+            }
+            if (out.commit()) {
+                spdlog::info("[Diagnostics] Wrote diagnostics to {}", path);
+                return true;
+            }
+            if (out.error() != QFileDevice::RenameError || attempt == maxAttempts) {
+                spdlog::warn("[Diagnostics] Could not replace '{}': {}", path, out.errorString().toStdString());
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        spdlog::info("[Diagnostics] Wrote diagnostics to {}", path);
-        return true;
+        return false;
     } catch (const std::exception &e) {
         spdlog::warn("[Diagnostics] Failed to write diagnostics '{}': {}", path, e.what());
     } catch (...) {
