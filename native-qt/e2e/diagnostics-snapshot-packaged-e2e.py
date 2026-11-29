@@ -58,11 +58,12 @@ def main():
         results.append(dict(name=name, passed=passed, **details))
         print(name, passed, details)
 
-    for locked in (False, True):
-        output = run / ('locked.json' if locked else 'snapshot.json')
+    for mode in ('idle', 'shared-reader', 'locked'):
+        locked = mode == 'locked'
+        output = run / (mode + '.json')
         original = '{"previous":"retain this snapshot"}'
         output.write_text(original, encoding='utf-8')
-        discovery = run / ('locked-control.json' if locked else 'control.json')
+        discovery = run / (mode + '-control.json')
         process = subprocess.Popen([str(publisher), '--local-control',
             f'--local-control-discovery={discovery}', f'--diagnostics-out={output}'],
             env=dict(os.environ, LOCALAPPDATA=str(run)), creationflags=subprocess.CREATE_NO_WINDOW)
@@ -84,7 +85,7 @@ def main():
                 if handle == wintypes.HANDLE(-1).value:
                     handle = None
                     raise ctypes.WinError(ctypes.get_last_error())
-            else:
+            elif mode == 'shared-reader':
                 def observe():
                     while not stop.is_set():
                         try:
@@ -104,16 +105,23 @@ def main():
             with urlopen(req, timeout=5) as response:
                 json.load(response)
             process.wait(timeout=15)
+            record('quit-exits-cleanly', process.returncode == 0, exitCode=process.returncode, mode=mode)
             stop.set()
             if observer:
                 observer.join()
             if locked:
                 record('failed-replacement-preserves-snapshot', output.read_text(encoding='utf-8') == original)
             else:
-                record('readers-see-complete-json', bool(reads) and not invalid,
-                       reads=len(reads), incomplete=len(invalid))
+                if observer:
+                    record('readers-see-complete-json', bool(reads) and not invalid,
+                           reads=len(reads), incomplete=len(invalid))
                 content = json.loads(output.read_text(encoding='utf-8'))
-                record('shutdown-exports-current-diagnostics', bool(content) and 'previous' not in content)
+                record('shutdown-exports-current-diagnostics', bool(content) and 'previous' not in content, mode=mode)
+                if 'previous' in content:
+                    for log in (run / 'GameCapture/logs').glob('*.log'):
+                        for line in log.read_text(encoding='utf-8', errors='replace').splitlines():
+                            if '[Diagnostics]' in line:
+                                print(line)
         finally:
             stop.set()
             if observer:

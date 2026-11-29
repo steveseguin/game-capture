@@ -80,7 +80,8 @@ def main():
             ("video", "ffmpegOptions", ""), ("video", "ffmpegPath", ""),
             ("audio", "source", "none"), ("audio", "includeMicrophone", "false"),
             ("stream", "target", stream), ("stream", "room", ""), ("stream", "password", "false"),
-            ("output", "protocol", "vdo"), ("ui", "advancedVisible", "false")]:
+            ("output", "protocol", "vdo"), ("ui", "advancedVisible", "false"),
+            ("ui", "minimizeToTrayOnClose", "false")]:
             desktop.setting(group, key, value)
         if args.sender:
             cmd = [str(args.sender.resolve()), "--name=" + title, "--pattern=alpha-checker",

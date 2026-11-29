@@ -54,7 +54,27 @@ async function measure(client, scene, label, background) {
       inputSettings: { url: viewerUrl, width: 1280, height: 720 }, sceneItemEnabled: true });
     const actual = await client.request('GetInputSettings', { inputName: source });
     assert.equal(actual.inputSettings.url, viewerUrl);
-    const green = await measure(client, scene, 'over-green', [0, 255, 0]);
+    let green;
+    try {
+      green = await measure(client, scene, 'over-green', [0, 255, 0]);
+    } catch (error) {
+      // Distinguish a missing receiver picture from unavailable WebGL in
+      // the same OBS browser renderer. Keep the failed composite as evidence.
+      const probe = path.join(output, 'renderer.html');
+      fs.writeFileSync(probe, `<body style="margin:0"><script>
+        document.body.style.background = document.createElement('canvas').getContext('webgl') ? '#00ff00' : '#ff00ff';
+      </script></body>`);
+      await client.request('SetInputSettings', { inputName: source, inputSettings: { is_local_file: true, local_file: probe } });
+      await sleep(4000);
+      const { imageData } = await client.request('GetSourceScreenshot', {
+        sourceName: source, imageFormat: 'png', imageWidth: 160, imageHeight: 90
+      });
+      const pixel = execFileSync(ffmpeg, ['-v', 'error', '-i', 'pipe:0', '-vf', 'crop=2:2',
+        '-frames:v', '1', '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'],
+        { input: Buffer.from(imageData.split(',')[1], 'base64'), windowsHide: true }).subarray(0, 3);
+      console.log('OBS WebGL probe (green=available, magenta=unavailable):', [...pixel]);
+      throw error;
+    }
     await client.request('SetInputSettings', { inputName: background, inputSettings: { color: 0xffff00ff } });
     const magenta = await measure(client, scene, 'over-magenta', [255, 0, 255]);
     fs.writeFileSync(path.join(output, 'composite.json'), JSON.stringify({ green, magenta }, null, 2));

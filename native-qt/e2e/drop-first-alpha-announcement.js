@@ -1,30 +1,19 @@
-// Run as a Playwright initialization script on the reload selected by the workflow.
+// Skip the receiver's first protocol dispatch on one reload. Hooking the DOM
+// message event is too late when the receiver's own listener runs first.
 module.exports = function dropFirstAlphaAnnouncement() {
   if (!sessionStorage.getItem('reviewDelayAnnouncement')) return;
   sessionStorage.removeItem('reviewDelayAnnouncement');
   window.reviewAnnouncements = 0;
-  const seen = new WeakSet();
-  function watch(channel) {
-    if (seen.has(channel)) return;
-    seen.add(channel);
-    channel.addEventListener('message', event => {
-      if (typeof event.data !== 'string') return;
-      let msg;
-      try { msg = JSON.parse(event.data); } catch { return; }
-      if (msg?.alpha_send === 'packed-sbs-v1' && ++window.reviewAnnouncements === 1) {
-        event.stopImmediatePropagation();
-      }
-    }, true);
-  }
   const setRemote = RTCPeerConnection.prototype.setRemoteDescription;
   RTCPeerConnection.prototype.setRemoteDescription = function (...args) {
-    this.addEventListener('datachannel', event => watch(event.channel), { capture: true, once: true });
+    const receive = window.receiveIncomingPackedAlpha;
+    if (typeof receive === 'function') {
+      window.receiveIncomingPackedAlpha = function (uuid, message) {
+        if (message.alpha_send === 'packed-sbs-v1' && ++window.reviewAnnouncements === 1) return;
+        return receive.apply(this, arguments);
+      };
+      RTCPeerConnection.prototype.setRemoteDescription = setRemote;
+    }
     return setRemote.apply(this, args);
-  };
-  const createChannel = RTCPeerConnection.prototype.createDataChannel;
-  RTCPeerConnection.prototype.createDataChannel = function (...args) {
-    const channel = createChannel.apply(this, args);
-    watch(channel);
-    return channel;
   };
 };
