@@ -35,4 +35,5 @@ foreach ($item in $manifest.payload.files) {
         throw "Extracted file differs from release manifest: $($item.relativePath)"
     }
 }
+Add-Content $env:GITHUB_ENV "CAPTURE_SENDER=$build/bin/spout_test_sender.exe"
 Add-Content $env:GITHUB_ENV 'CAPTURE_PACKAGE_READY=1'

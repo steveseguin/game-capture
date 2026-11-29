@@ -177,6 +177,27 @@ async function stage(label, pattern) {
     page = await browser.newPage({ viewport: { width, height } });
     await page.addInitScript(() => {
       window.reviewPackedDraws = 0;
+      // Discard the first announcement on one reload, as if the video
+      // transceiver had not been usable when the data channel opened.
+      if (sessionStorage.getItem('reviewDelayAnnouncement')) {
+        sessionStorage.removeItem('reviewDelayAnnouncement');
+        window.reviewAnnouncements = 0;
+        const observe = function (event) {
+          event.channel.addEventListener('message', e => {
+            if (typeof e.data !== 'string') return;
+            let message;
+            try { message = JSON.parse(e.data); } catch { return; }
+            if (message.alpha_send === 'packed-sbs-v1' && ++window.reviewAnnouncements === 1) {
+              e.stopImmediatePropagation();
+            }
+          }, true);
+        };
+        const setRemote = RTCPeerConnection.prototype.setRemoteDescription;
+        RTCPeerConnection.prototype.setRemoteDescription = function (...args) {
+          this.addEventListener('datachannel', observe, true);
+          return setRemote.apply(this, args);
+        };
+      }
       const draw = WebGLRenderingContext.prototype.drawArrays;
       WebGLRenderingContext.prototype.drawArrays = function (...args) {
         const result = draw.apply(this, args);
@@ -192,6 +213,11 @@ async function stage(label, pattern) {
     }
     await replaceSource('alpha-half', width === 1920 ? 1280 : 1920, width === 1920 ? 720 : 1080); await stage('source-resize', 'alpha-half');
     await page.reload({ waitUntil: 'domcontentloaded' }); await stage('reload', 'alpha-half');
+    await page.evaluate(() => sessionStorage.setItem('reviewDelayAnnouncement', '1'));
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await stage('missed-first-announcement', 'alpha-half');
+    report.announcementsAfterDelay = await page.evaluate(() => window.reviewAnnouncements);
+    assert(report.announcementsAfterDelay >= 2, 'Missed announcement was not retried');
     const beforeRefresh = await api('/diagnostics');
     report.refreshRequest = await api('/commands', { command: 'refresh_peer_transports' });
     assert(report.refreshRequest.accepted_peer_count > 0);

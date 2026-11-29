@@ -1,8 +1,14 @@
 name: Packaged Windows transparency
 on:
   workflow_dispatch:
+    inputs:
+      candidate_run:
+        description: Existing workflow run ID to replay its packaged candidate (optional)
+        type: string
+        required: false
 permissions:
   contents: read
+  actions: read
 jobs:
   windows:
     runs-on: windows-2022
@@ -12,9 +18,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Build and package candidate
+        if: inputs.candidate_run == ''
         shell: pwsh
         run: ./native-qt/qa/build-transparency-candidate.ps1
       - name: Preserve exact candidate and Spout fixture
+        if: inputs.candidate_run == ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-candidate-${{ github.sha }}
@@ -26,15 +34,74 @@ jobs:
             native-qt/build-transparency/bin/spout_test_sender.exe
           if-no-files-found: error
           retention-days: 7
+      - name: Download existing candidate
+        if: inputs.candidate_run != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          run-id: ${{ inputs.candidate_run }}
+          github-token: ${{ github.token }}
+          pattern: windows-candidate-*
+          merge-multiple: true
+          path: native-qt/candidate-replay
+      - name: Verify and extract replay
+        if: inputs.candidate_run != ''
+        shell: pwsh
+        run: |
+          $zip = @(Get-ChildItem native-qt/candidate-replay -Recurse -Filter '*-win64.zip')
+          $sender = @(Get-ChildItem native-qt/candidate-replay -Recurse -Filter spout_test_sender.exe)
+          if ($zip.Count -ne 1 -or $sender.Count -ne 1) { throw 'Expected a single candidate and Spout fixture' }
+          Expand-Archive $zip[0].FullName "$env:RUNNER_TEMP/capture-package"
+          $manifest = Get-Content "$env:RUNNER_TEMP/capture-package/release-artifact-manifest.json" -Raw | ConvertFrom-Json
+          foreach ($file in $manifest.payload.files) {
+            if ((Get-FileHash (Join-Path "$env:RUNNER_TEMP/capture-package" $file.relativePath)).Hash -ne $file.sha256) { throw $file.relativePath }
+          }
+          Add-Content $env:GITHUB_ENV ("CAPTURE_SENDER=" + $sender[0].FullName)
+          Add-Content $env:GITHUB_ENV 'CAPTURE_PACKAGE_READY=1'
+      - name: Prepare desktop and browser observers
+        working-directory: native-qt
+        shell: pwsh
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          py -3.12 -m venv .cache/desktop-ui-python
+          .cache/desktop-ui-python/Scripts/python -m pip install pywinauto==0.6.9 Pillow==12.3.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./qa/prepare-obs-transparency.ps1 -Root "$PWD/qa/reports/alpha-obs"
       - name: Packaged diagnostics and shutdown
         shell: pwsh
         run: |
           py -3.12 native-qt/e2e/diagnostics-snapshot-packaged-e2e.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --reports "$env:RUNNER_TEMP/capture-diagnostics"
+      - name: Copy Link into OBS Browser Source (layered window)
+        if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
+        working-directory: native-qt
+        shell: pwsh
+        run: |
+          .cache/desktop-ui-python/Scripts/python e2e/copied-link-obs-alpha.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --obs "$PWD/qa/reports/alpha-obs" --output "$env:RUNNER_TEMP/obs-window"
+      - name: Copy Link into OBS Browser Source (Spout)
+        if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
+        working-directory: native-qt
+        shell: pwsh
+        run: |
+          .cache/desktop-ui-python/Scripts/python e2e/copied-link-obs-alpha.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --obs "$PWD/qa/reports/alpha-obs" --sender "$env:CAPTURE_SENDER" --output "$env:RUNNER_TEMP/obs-spout"
       - name: Packaged Spout and browser playback
         if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
         shell: pwsh
         working-directory: native-qt
         run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          node e2e/browser-alpha-packaged-e2e.js "--publisher=$env:RUNNER_TEMP/capture-package/game-capture.exe" "--sender=build-transparency/bin/spout_test_sender.exe" "--output=$env:RUNNER_TEMP/capture-browser" --encoder=software --width=640 --height=360 --fps=30 --premultiplied=true
+          $failed = $false
+          foreach ($profile in @(@('chrome', 'true'), @('msedge', 'false'))) {
+            node e2e/browser-alpha-packaged-e2e.js "--publisher=$env:RUNNER_TEMP/capture-package/game-capture.exe" "--sender=$env:CAPTURE_SENDER" "--output=$env:RUNNER_TEMP/capture-browser-$($profile[0])" --encoder=software --width=640 --height=360 --fps=30 "--premultiplied=$($profile[1])" "--browser=$($profile[0])"
+            if ($LASTEXITCODE) { $failed = $true }
+          }
+          if ($failed) { throw 'Packaged browser playback failed' }
+      - name: Save OBS composite evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: obs-composites-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/obs-*/over-*.png
+            ${{ runner.temp }}/obs-*/result.json
+            ${{ runner.temp }}/obs-*/composite.json
+          if-no-files-found: ignore
+          retention-days: 7
