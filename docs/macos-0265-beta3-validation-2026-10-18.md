@@ -146,8 +146,8 @@ public Beta 3 ZIP matched its published SHA-256,
 `aae737d3f63490280feea6054f0c2e345b08ef51b676d6bda4d1cc736e5b537b`.
 
 * Straight and premultiplied Syphon sources and transparent windows reached
-  the native OBS receiver. The runs exercised H.264 VideoToolbox, H.264 x264
-  and software VP9. All 3,022 sampled native frames across eight publishing
+  the native OBS receiver. Each source passed with H.264 VideoToolbox, H.264
+  x264 and software VP9. All 4,173 sampled native frames across 11 publishing
   cycles passed the alpha checks, including two GUI Go Live/Stop cycles.
 * One native receiver remained subscribed through three publisher launches.
   Window and Syphon resizing each passed eight observation phases. The Syphon
