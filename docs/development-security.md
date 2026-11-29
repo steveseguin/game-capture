@@ -61,7 +61,9 @@ Release downloads remain separate from QA artifacts and are unaffected.
 GitHub-hosted Windows runner. Its read-only job builds a release candidate or
 replays a previously built candidate. It uploads the candidate and selected OBS
 composite evidence for seven days. Clipboard contents, local control discovery
-files, and raw publisher diagnostics stay on the runner.
+files, and raw publisher diagnostics stay on the runner. Selecting `run_soaks`
+with an existing candidate run starts two additional hosted jobs. Each runs a
+fixed 30-minute playback workflow with a 55-minute job timeout.
 
 Soak parameters are passed through environment variables, parsed as integers,
 and bounded before builds begin. Manual GitHub soaks allow 1-60 minutes with

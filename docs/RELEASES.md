@@ -119,10 +119,17 @@ starting Game Capture.
 
 The desktop workflows use Copy Link in the packaged GUI, open that exact URL in
 an OBS Browser Source, and measure the foreground over green and magenta
-backgrounds. Separate Chrome and Edge workflows check straight and premultiplied
-Spout input, including recovery after a missed announcement. The run stores the
-candidate and available OBS composite images for seven days. Use the full
-release-readiness procedure above before publishing.
+backgrounds. Chrome and Edge also open the copied link and exercise recovery
+after a missed alpha announcement. The Spout workflows check straight and
+premultiplied input. Spout requires an OpenGL-capable Windows graphics driver,
+and the OBS Browser Source needs WebGL. A failed OBS composite includes a
+renderer capability probe in the job log.
+
+When replaying an existing build, enable `run_soaks` to run the 30-minute
+single-stream and dual-quality playback workflows on separate Windows hosts.
+Both use the software encoder. The run stores the candidate and available OBS
+composite evidence for seven days. Use the full release-readiness procedure
+before publishing.
 
 ## 2.5) Configure VirusTotal key (optional but recommended)
 
