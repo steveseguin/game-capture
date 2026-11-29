@@ -162,6 +162,14 @@
       <li>Set its width and height to match your stream.</li>
       <li>Check picture and sound. Close duplicate viewers to avoid hearing the same feed twice.</li>
     </ol>
+    <details id="native-transparency"><summary>Keep a transparent window or Syphon background in OBS</summary>
+      <p>Mac 0.2.65 Beta 3 sends the color picture and a separate alpha mask. The VDO.Ninja OBS plugin’s <strong>Native Receiver</strong> composites them. The ordinary Browser Source steps above display the color picture.</p>
+      <ol>
+        <li>Select a window with a transparent background, or select a Syphon sender. For Syphon, match <strong>Straight alpha</strong> or <strong>Premultiplied alpha</strong> to the sending app.</li>
+        <li>Under <strong>Show advanced settings</strong>, choose <strong>H.264</strong> and <strong>Apple VideoToolbox</strong>. Check <strong>Enable OBS alpha workflow (H.264 + VP9 mask)</strong> and click <strong>Go Live</strong>.</li>
+        <li>In the VDO.Ninja OBS plugin, enable <strong>Native Receiver</strong> for the stream. Place a color source below it in the scene. Switch the background between light and dark to check translucent edges.</li>
+      </ol>
+    </details>
     <details><summary>WHIP, SRT, RTMP and other destinations</summary>
       <ol>
         <li>Open <strong>Show advanced settings → Output</strong> and choose the destination.</li>
