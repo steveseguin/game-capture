@@ -82,11 +82,18 @@ jobs:
           if ($setup.Count -ne 1) { throw 'Expected one versioned candidate installer' }
           ./native-qt/e2e/installer-firewall-e2e.ps1 -InstallerPath $setup[0].FullName -ReportDir "$env:RUNNER_TEMP/capture-installer"
       - name: Copy Link into OBS Browser Source (layered window)
+        id: obs_window
         if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
         working-directory: native-qt
         shell: pwsh
         run: |
           .cache/desktop-ui-python/Scripts/python e2e/copied-link-obs-alpha.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --obs "$PWD/qa/reports/alpha-obs" --output "$env:RUNNER_TEMP/obs-window"
+      - name: Repeat failed OBS composite using software WebGL
+        if: ${{ !cancelled() && steps.obs_window.outcome == 'failure' }}
+        working-directory: native-qt
+        shell: pwsh
+        run: |
+          .cache/desktop-ui-python/Scripts/python e2e/copied-link-obs-alpha.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --obs "$PWD/qa/reports/alpha-obs" --software-webgl --output "$env:RUNNER_TEMP/obs-warp"
       - name: Copy Link into OBS Browser Source (Spout)
         if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
         working-directory: native-qt
@@ -99,12 +106,17 @@ jobs:
         shell: pwsh
         run: |
           .cache/desktop-ui-python/Scripts/python e2e/window-compatibility-packaged.py --normal-window --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --output "$env:RUNNER_TEMP/window-playback"
-      - name: Copy Link into Chrome and recover a missed alpha announcement
+      - name: Copy Link into Chrome and Edge and recover a missed alpha announcement
         if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
         working-directory: native-qt
         shell: pwsh
         run: |
-          .cache/desktop-ui-python/Scripts/python e2e/copied-link-obs-alpha.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --chrome --output "$env:RUNNER_TEMP/chrome-window"
+          $failed = $false
+          foreach ($browser in 'chrome', 'msedge') {
+            .cache/desktop-ui-python/Scripts/python e2e/copied-link-obs-alpha.py --publisher "$env:RUNNER_TEMP/capture-package/game-capture.exe" --browser $browser --output "$env:RUNNER_TEMP/$browser-window"
+            if ($LASTEXITCODE) { $failed = $true }
+          }
+          if ($failed) { throw 'Copied link browser playback failed' }
       - name: Packaged Spout and browser playback
         if: ${{ !cancelled() && env.CAPTURE_PACKAGE_READY == '1' }}
         shell: pwsh
@@ -126,5 +138,6 @@ jobs:
             ${{ runner.temp }}/obs-*/result.json
             ${{ runner.temp }}/obs-*/composite.json
             ${{ runner.temp }}/chrome-window/result.json
+            ${{ runner.temp }}/msedge-window/result.json
           if-no-files-found: ignore
           retention-days: 7

@@ -38,7 +38,9 @@ async function measure(client, scene, label, background) {
 }
 
 (async () => {
-  const obs = await portable.start(root, output, { requireNinjaPlugin: false });
+  const obs = await portable.start(root, output, {
+    requireNinjaPlugin: false, softwareWebGL: process.argv.includes('--software-webgl')
+  });
   try {
     const client = obs.client;
     const scene = 'Browser Alpha ' + Date.now(), background = scene + ' background';

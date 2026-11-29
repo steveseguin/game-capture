@@ -58,7 +58,8 @@ def main():
     parser.add_argument("--publisher", type=Path, required=True)
     receiver = parser.add_mutually_exclusive_group(required=True)
     receiver.add_argument("--obs", type=Path)
-    receiver.add_argument("--chrome", action="store_true")
+    receiver.add_argument("--browser", choices=("chrome", "msedge"))
+    parser.add_argument("--software-webgl", action="store_true", help="Request the ANGLE WARP renderer in portable OBS")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--sender", type=Path, help="Use a Spout checker sender instead of the layered window")
     args = parser.parse_args()
@@ -134,9 +135,11 @@ def main():
 
         desktop.wait_for(copied_url, "newly published stream on clipboard")
         link = copied_url()
-        receiver_command = (["node", str(HERE / "copied-link-chrome-alpha.js")] if args.chrome else
+        receiver_command = (["node", str(HERE / "copied-link-chrome-alpha.js"), args.browser] if args.browser else
                             ["node", str(HERE / "obs-browser-alpha-composite.js"), str(args.obs.resolve()),
                              str(output), str(exe.parent / "ffmpeg/bin/ffmpeg.exe")])
+        if args.obs and args.software_webgl:
+            receiver_command.append("--software-webgl")
         done = threading.Event()
         observer = threading.Thread(target=record_playback, args=(discovery, report, done))
         observer.start()

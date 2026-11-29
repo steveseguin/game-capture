@@ -29,7 +29,8 @@ async function readPlayback(page) {
 
 (async () => {
   const url = fs.readFileSync(0, 'utf8').trim();
-  const browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
+  const channel = process.argv[2] || 'chrome';
+  const browser = await chromium.launch({ channel, args: ['--autoplay-policy=no-user-gesture-required'] });
   try {
     const page = await browser.newPage();
     await page.addInitScript(require('./drop-first-alpha-announcement'));
@@ -46,7 +47,7 @@ async function readPlayback(page) {
         if (result.foreground > .25 && result.transparent > .25 && result.frames >= 10) break;
         await page.waitForTimeout(500);
       } while (Date.now() < deadline);
-      console.log(JSON.stringify({ dropFirst, ...result }));
+      console.log(JSON.stringify({ channel, dropFirst, ...result }));
       assert(result.foreground > .25 && result.transparent > .25 && result.frames >= 10, 'Layered window must decode with blue and transparent pixels');
       if (dropFirst) assert(result.announcements >= 2, 'Sender must recover after the first announcement is lost');
     }

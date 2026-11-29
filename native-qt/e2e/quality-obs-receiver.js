@@ -31,7 +31,7 @@ function setIni(text,section,key,value){
   if(!regex.test(text))return text+'\n['+section+']\n'+key+'='+value+'\n';
   return text.replace(regex,(_,heading,body)=>heading+(new RegExp('^'+key+'=.*$','m').test(body)?body.replace(new RegExp('^'+key+'=.*$','m'),key+'='+value):body+'\n'+key+'='+value));
 }
-async function start(root,output,{paired=false,fps=30,requireNinjaPlugin=true}={}){
+async function start(root,output,{paired=false,fps=30,requireNinjaPlugin=true,softwareWebGL=false}={}){
   root=path.resolve(root);fs.mkdirSync(output,{recursive:true});
   const config=path.join(root,'config/obs-studio'),configFile=path.join(config,'plugin_config/obs-websocket/config.json');
   // This helper only owns the disposable portable copy under the QA report.
@@ -62,7 +62,8 @@ async function start(root,output,{paired=false,fps=30,requireNinjaPlugin=true}={
     fs.writeFileSync(file,settings);
   }
   const exe=path.join(root,'bin/64bit/obs64.exe'),log=fs.createWriteStream(path.join(output,'obs-process.log'));
-  const proc=spawn(exe,['--portable','--profile',profileName,'--disable-shutdown-check','--disable-updater'],{cwd:path.dirname(exe),windowsHide:true,stdio:['ignore','pipe','pipe']});
+  const graphicsArgs = softwareWebGL ? ['--use-gl=angle', '--use-angle=d3d11-warp', '--enable-webgl', '--ignore-gpu-blocklist'] : [];
+  const proc=spawn(exe,['--portable','--profile',profileName,'--disable-shutdown-check','--disable-updater',...graphicsArgs],{cwd:path.dirname(exe),windowsHide:true,stdio:['ignore','pipe','pipe']});
   proc.stdout.pipe(log);proc.stderr.pipe(log);const closed=new Promise(r=>proc.once('close',r));
   let client;
   try{
