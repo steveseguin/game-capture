@@ -6602,6 +6602,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
 
     std::vector<std::shared_ptr<PeerSession>> hqPeers;
     std::vector<std::shared_ptr<PeerSession>> lqPeers;
+    bool waitingForPackedViewer = false;
     {
         std::lock_guard<std::mutex> peersLock(peerSessionsMutex_);
         hqPeers.reserve(candidates.size());
@@ -6618,7 +6619,10 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             // Dispatch below also checks the exact generation under the client lock.
             if (videoConfig_.packedAlpha &&
                 (!peer->packedAlphaReadyGeneration.load(std::memory_order_relaxed) ||
-                 !peer->dataChannelOpen.load(std::memory_order_relaxed))) continue;
+                 !peer->dataChannelOpen.load(std::memory_order_relaxed))) {
+                waitingForPackedViewer = true;
+                continue;
+            }
             const PeerRouteState route{
                 peer->roomMode,
                 lqRoutingAllowed,
@@ -6653,7 +6657,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     const bool externalVideo = external && external->wantsVideo();
     if (hqPeers.empty() && lqPeers.empty() && !externalVideo) {
         shutdownLqEncoderLocked();
-        return false;
+        // A scheduled slot is intentionally skipped while the renderer negotiates.
+        return waitingForPackedViewer && outputTimestamp != std::numeric_limits<int64_t>::min();
     }
 
     const int64_t nowMs = steadyNowMs();
@@ -8232,6 +8237,7 @@ void VersusApp::startEncodeThread() {
         using Clock = std::chrono::steady_clock;
         video::detail::FrameWaiter frameWaiter;
         auto nextFrameDue = Clock::now();
+        uint64_t sendFailCount = 0;
         while (encodeThreadRunning_.load()) {
             const VideoStateSnapshot videoState = videoStateSnapshot();
             const auto frameInterval = outputFrameInterval(
@@ -8322,7 +8328,6 @@ void VersusApp::startEncodeThread() {
                     *frame,
                     false,
                     outputTimestamp)) {
-                static int sendFailCount = 0;
                 if (++sendFailCount % 100 == 1) {
                     spdlog::warn("[EncodeThread] encodeAndSendVideoFrame failed (count={})", sendFailCount);
                 }

@@ -526,6 +526,10 @@ if(VERSUS_BUILD_TESTS)
         target_link_libraries(test_macos_encoder PRIVATE versus-lib Qt6::Test)
         add_test(NAME MacEncoderGate COMMAND test_macos_encoder)
         versus_set_qt_test_environment(MacEncoderGate)
+        if(EXISTS "${VERSUS_MAC_FFMPEG_ROOT}/bin/ffmpeg")
+            set_property(TEST MacEncoderGate APPEND PROPERTY ENVIRONMENT
+                "VERSUS_GATE_FFMPEG=${VERSUS_MAC_FFMPEG_ROOT}/bin/ffmpeg")
+        endif()
         add_executable(macos_audio_tone e2e/macos-audio-tone.mm)
         set_target_properties(macos_audio_tone PROPERTIES OUTPUT_NAME "macos-audio-tone")
         add_executable(macos_audio_input_fixture e2e/macos-audio-input-fixture.mm)
@@ -710,7 +714,8 @@ if(VERSUS_BUILD_TESTS)
     versus_set_qt_test_environment(WebRtcClientTest)
     # Concurrency regressions must fail the gate instead of hanging ctest/CI
     # indefinitely if a future is blocked by a real transport deadlock.
-    set_tests_properties(WebRtcClientTest PROPERTIES TIMEOUT 30)
+    # Two real remote-close rows can each wait up to 45 seconds for ICE.
+    set_tests_properties(WebRtcClientTest PROPERTIES TIMEOUT 150)
 
     # Test: ICE config helpers
     add_executable(test_ice_config tests/test_ice_config.cpp)
@@ -734,6 +739,10 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_main_window PRIVATE versus-lib Qt6::Test)
     add_test(NAME MainWindowTest COMMAND test_main_window)
     versus_set_qt_test_environment(MainWindowTest)
+    if(APPLE AND EXISTS "${VERSUS_MAC_FFMPEG_ROOT}/bin/ffmpeg")
+        set_property(TEST MainWindowTest APPEND PROPERTY ENVIRONMENT
+            "VERSUS_FFMPEG_PATH=${VERSUS_MAC_FFMPEG_ROOT}/bin/ffmpeg")
+    endif()
 
     # Test: LocalControlServer
     add_executable(test_local_control_server tests/test_local_control_server.cpp)

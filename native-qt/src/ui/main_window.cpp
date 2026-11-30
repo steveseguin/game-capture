@@ -3094,6 +3094,17 @@ bool MainWindow::alphaWorkflowEffectiveForSelectedCodec() const {
     return codecSupportsAlphaWorkflow(selectedCodec);
 }
 
+QString MainWindow::textureAlphaPreviewText() const {
+    if (browserAlphaEffectiveForSelectedCodec()) return "Browser alpha: use an updated VDO.Ninja viewer";
+    if (alphaWorkflowEffectiveForSelectedCodec()) {
+        if (codecSelect_->currentData().toString() == "av1") return "Experimental AV1 alpha";
+        return "True alpha requires VDO.Ninja OBS plugin";
+    }
+    if (alphaBackgroundModeSelect_ && alphaBackgroundModeSelect_->currentData().toString() == "chroma")
+        return QString("Chroma output over %1").arg(colorToHex(alphaBackgroundColor_));
+    return "For transparency: enable alpha or a chroma background";
+}
+
 bool MainWindow::browserAlphaEffectiveForSelectedCodec() const {
 #ifdef __APPLE__
     if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() != "window" &&
@@ -3189,7 +3200,8 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
 #ifdef __APPLE__
     // Keep saved software tuning without passing it to native H.264/HEVC encoders,
     // including destinations which select H.264 above.
-    if (config.codec != versus::video::VideoCodec::VP9 && config.codec != versus::video::VideoCodec::AV1)
+    if (!config.packedAlpha && config.codec != versus::video::VideoCodec::VP9 &&
+        config.codec != versus::video::VideoCodec::AV1)
         config.ffmpegOptions.clear();
 #endif
     return config;
@@ -4168,6 +4180,7 @@ void MainWindow::syncCodecUiState() {
                                                        selectedCodec == versus::video::VideoCodec::AV1);
         ffmpegOptionsInput_->setEnabled(configControlsEnabled_ && (browserAlphaActive ? leftoverOptions : softwareCodec));
         setFormRowVisible(advancedForm_, ffmpegOptionsInput_, softwareCodec || (browserAlphaActive && leftoverOptions));
+        ffmpegPathInput_->setEnabled(configControlsEnabled_ && (muxedOutput || softwareCodec || alphaWorkflowSelected));
         setFormRowVisible(advancedForm_, ffmpegPathInput_, muxedOutput || softwareCodec || alphaWorkflowSelected);
         setFormRowVisible(advancedForm_, ffmpegStatusLabel_, muxedOutput || softwareCodec || alphaWorkflowSelected);
 #endif
@@ -4760,6 +4773,10 @@ void MainWindow::refreshSelectedWindowPreview() {
     }
 
     const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
+    // Texture previews contain instructions. Let Qt expose their current text
+    // to assistive technology and retain the image label for thumbnail previews.
+    const bool texturePreview = sourceMode == "spout" || sourceMode == "syphon";
+    previewLabel_->setAccessibleName(texturePreview ? QString() : QStringLiteral("Selected source preview"));
     if (selectedWindowId_.isEmpty()) {
         previewLabel_->setPixmap(QPixmap());
         previewLabel_->setText(
@@ -4839,7 +4856,8 @@ void MainWindow::refreshSelectedWindowPreview() {
             }
         }
         lines << "Video only; choose audio separately";
-        lines << "For transparency: OBS alpha workflow or chroma background";
+        lines << textureAlphaPreviewText();
+        lines << "Output uses selected stream resolution";
         previewLabel_->setText(lines.join('\n'));
         return;
     }
@@ -4882,17 +4900,7 @@ void MainWindow::refreshSelectedWindowPreview() {
             }
         }
 
-        const bool vp9Selected = codecSelect_ && codecSelect_->currentData().toString() == "vp9";
-        const bool alphaEnabled = alphaWorkflowEffectiveForSelectedCodec();
-        const bool chromaBackground =
-            alphaBackgroundModeSelect_ &&
-            alphaBackgroundModeSelect_->currentData().toString() == "chroma" &&
-            !alphaEnabled;
-        lines << (browserAlphaEffectiveForSelectedCodec() ? "Browser alpha: use an updated VDO.Ninja viewer" : (vp9Selected && alphaEnabled
-            ? "True alpha requires VDO.Ninja OBS plugin"
-            : (chromaBackground
-                ? QString("Chroma output over %1").arg(colorToHex(alphaBackgroundColor_))
-                : "For transparency: enable alpha or a chroma background")));
+        lines << textureAlphaPreviewText();
         lines << "Video only; choose audio separately";
         lines << "Output uses selected stream resolution";
         previewLabel_->setText(lines.join('\n'));

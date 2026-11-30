@@ -84,6 +84,7 @@ class MainWindow : public QMainWindow {
     void refreshSelectedWindowPreview();
     void refreshPublisherCameraPreview();
     bool alphaWorkflowEffectiveForSelectedCodec() const;
+    QString textureAlphaPreviewText() const;
     bool browserAlphaEffectiveForSelectedCodec() const;
     void syncCodecUiState();
     void syncRoomModeLqUiState();

@@ -8,6 +8,7 @@
 #import <CoreAudio/CATapDescription.h>
 #include <libproc.h>
 #include <array>
+#include <system_error>
 #include <algorithm>
 #include <cmath>
 #include <condition_variable>
@@ -92,6 +93,7 @@ struct AudioState {
     std::atomic<uint64_t> written{0}, read{0}, dropped{0};
     std::atomic<bool> active{false};
     dispatch_semaphore_t available = dispatch_semaphore_create(0);
+    dispatch_semaphore_t stopMonitoring = dispatch_semaphore_create(0);
     WindowAudioCaptureCore::StreamCallback callback;
     std::mutex bufferMutex;
     std::vector<float> buffered;
@@ -160,6 +162,7 @@ struct WindowAudioCaptureCore::MacImpl {
     AudioDeviceIOProcID io = nullptr;
     CATapDescription *description = nil;
     std::thread worker;
+    std::thread processMonitor;
     pid_t selectedPid = 0;
     proc_bsdinfo selectedIdentity{};
 
@@ -227,28 +230,41 @@ struct WindowAudioCaptureCore::MacImpl {
               AudioBufferList *, const AudioTimeStamp *) { generation->receive(input, inputTime); });
         if (status) return failure("Attaching the audio callback", status);
         generation->active = true;
-        worker = std::thread([this, generation] {
-            auto refreshed = std::chrono::steady_clock::now();
-            try {
-                while (generation->active) {
-                    dispatch_semaphore_wait(generation->available, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC));
-                    generation->drain();
-                    const auto now = std::chrono::steady_clock::now();
-                    if (now - refreshed > std::chrono::milliseconds(500)) {
+        try {
+            worker = std::thread([generation] {
+                try {
+                    while (generation->active) {
+                        dispatch_semaphore_wait(generation->available, DISPATCH_TIME_FOREVER);
+                        generation->drain();
+                    }
+                } catch (const std::exception &error) {
+                    generation->active = false;
+                    spdlog::error("[MacAudio] Delivery failed: {}", error.what());
+                }
+            });
+            // HAL enumeration and tap updates can block. Keep them off the thread
+            // that must drain incoming audio before the capture queue fills.
+            processMonitor = std::thread([this, generation] {
+                try {
+                    while (generation->active) {
+                        if (dispatch_semaphore_wait(generation->stopMonitoring,
+                                dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC)) == 0) break;
                         @autoreleasepool {
-                            if (!refreshProcesses()) {
-                                generation->active = false;
+                            if (generation->active && !refreshProcesses()) {
                                 spdlog::warn("[MacAudio] Selected audio process disappeared or its tap could not be updated; audio stopped");
+                                break;
                             }
                         }
-                        refreshed = now;
                     }
+                } catch (const std::exception &error) {
+                    spdlog::error("[MacAudio] Process monitoring failed: {}", error.what());
                 }
-            } catch (const std::exception &error) {
                 generation->active = false;
-                spdlog::error("[MacAudio] Delivery failed: {}", error.what());
-            }
-        });
+                dispatch_semaphore_signal(generation->available);
+            });
+        } catch (const std::system_error &error) {
+            return {false, false, 0, 0, std::string("Could not start audio capture threads: ") + error.what()};
+        }
         status = AudioDeviceStart(device, io);
         if (status) return failure("Starting the audio device", status);
         spdlog::info("[MacAudio] Started {} process tap (pid={}, audioClients={}, {} Hz stereo)",
@@ -260,6 +276,8 @@ struct WindowAudioCaptureCore::MacImpl {
         const auto generation = std::atomic_load(&state);
         generation->active = false;
         dispatch_semaphore_signal(generation->available);
+        dispatch_semaphore_signal(generation->stopMonitoring);
+        if (processMonitor.joinable()) processMonitor.join();
         if (worker.joinable()) worker.join();
         // Joining delivery is the callback barrier. Core Audio's copied block
         // independently retains its inactive generation until IO destruction.
