@@ -17,7 +17,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--publisher', required=True, type=Path)
     parser.add_argument('--reports', required=True, type=Path)
+    parser.add_argument('--iterations', type=int, default=1)
     args = parser.parse_args()
+    if args.iterations < 1:
+        parser.error('--iterations must be positive')
     publisher = args.publisher.resolve()
     if not (publisher.parent / 'platforms/qwindows.dll').is_file():
         raise RuntimeError('A complete packaged application is required')
@@ -58,12 +61,12 @@ def main():
         results.append(dict(name=name, passed=passed, **details))
         print(name, passed, details)
 
-    for mode in ('idle', 'shared-reader', 'locked'):
+    for iteration, mode in ((i, mode) for i in range(args.iterations) for mode in ('idle', 'shared-reader', 'locked')):
         locked = mode == 'locked'
-        output = run / (mode + '.json')
+        output = run / f'{mode}-{iteration}.json'
         original = '{"previous":"retain this snapshot"}'
         output.write_text(original, encoding='utf-8')
-        discovery = run / (mode + '-control.json')
+        discovery = run / f'{mode}-{iteration}-control.json'
         process = subprocess.Popen([str(publisher), '--local-control',
             f'--local-control-discovery={discovery}', f'--diagnostics-out={output}'],
             env=dict(os.environ, LOCALAPPDATA=str(run)), creationflags=subprocess.CREATE_NO_WINDOW)
