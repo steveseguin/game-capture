@@ -18,6 +18,19 @@ The native OBS receiver also received the separate mask from the extracted app. 
 
 The first OBS run launched minimized and produced a blank Browser Source, including for a local color page. Relaunching OBS with its window visible rendered the local page and the published stream.
 
+## Recorded A/V synchronization
+
+The app captured a moving window and its application audio. Separate source and browser-receiver recordings provided matched flash and tone pulses. The target was at most 50 ms of additional absolute skew for every matched pulse. A negative median means that audio arrived earlier relative to video in the receiver recording. Each run lasted 30 seconds at 30 fps.
+
+| Encoder and resolution | Matched pulses | Median additional skew | Worst absolute skew | Result |
+| --- | ---: | ---: | ---: | --- |
+| VideoToolbox 640×360, first run | 13 | −32 ms | 42.5 ms | Pass |
+| VideoToolbox 640×360, second run | 13 | −18.5 ms | 42.5 ms | Pass |
+| x264 640×360 | 12 | −38.5 ms | 52 ms | Exceeded target. Four silent 100 ms intervals at the receiver. |
+| VideoToolbox 1280×720 | 13 | −46 ms | 117 ms | Exceeded target. No silent 100 ms intervals at the receiver. |
+
+The app logged 147 dropped capture packets on the x264 run and 25 on the 720p run. A separate recording attempt exhausted local disk space and was excluded. These short runs do not establish long-run drift or physical display-to-speaker latency.
+
 ## Release checks and coverage
 
 Apple accepted the notarization submission. The stapled app passed Gatekeeper after ZIP extraction. The source archive manifest matched all 16 packaged binaries. Minimum deployment target is macOS 14.2. This release was exercised on one M1 running macOS 26.4.1. [Earlier beta coverage, including the 14.8.9 VM and recorded-media timing](macos-0265-beta3-validation-2026-10-18.md)
