@@ -63,17 +63,17 @@
     <h1>Game Capture on Mac</h1>
     <p class="intro">Share an app window or camera through VDO.Ninja, then watch it in a browser or bring it into OBS.</p>
     <div class="actions">
-      <a class="button" href="https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.65-beta.3/game-capture-macos-arm64-0.2.65-beta.3.zip">Download Mac 0.2.65 Beta 3</a>
-      <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.65-beta.3">Release notes, source &amp; checksums</a>
+      <a class="button" href="https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.69-beta.1/game-capture-macos-arm64-0.2.69-beta.1.zip">Download Mac 0.2.69 Beta 1</a>
+      <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.1">Release notes, source &amp; checksums</a>
     </div>
     <p class="note">Requires an <strong>Apple Silicon (M-series) Mac</strong> and <strong>macOS 14.2+</strong>. Intel Macs are not supported. This Mac release is experimental; Windows remains the stable version.</p>
     <details><summary>What has been tested in this beta?</summary>
       <ul>
         <li>Packaged workflows passed on an M1 with macOS 26.4.1.</li>
-        <li>Fresh macOS 14.8.9 ARM64 VMs passed bounded startup and x264 workflows.</li>
+        <li>Chrome and OBS Studio 32.2.2 received the same viewer link. The earlier 0.2.65 beta also had startup coverage on macOS 14.8.9 ARM64 VMs.</li>
         <li>Physical minimum-OS, permissions and device transitions still need broader qualification.</li>
       </ul>
-      <p><a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0265-beta3-validation-2026-10-18.md">Full results and remaining limits</a></p>
+      <p><a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta1-validation.md">Full results and remaining limits</a></p>
     </details>
   </header>
   <nav aria-label="Guide sections">
@@ -143,7 +143,7 @@
       <article class="card"><h3>x264 software</h3><p>Select <strong>H.264</strong> with <strong>Software (x264 / VP9 / AV1)</strong>. This uses the CPU and is useful when comparing a hardware-encoder problem. Lower resolution or FPS if the Mac cannot keep up.</p></article>
     </div>
     <p><strong>Auto</strong> tries hardware and then software. The software menu lists other codecs, but H.264 is the straightforward starting point for this guide.</p>
-    <p class="note">1080p60 is not yet production-qualified across machines and workloads. Start at 720p30, verify received video and audio, and increase settings gradually. See the <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0265-beta3-validation-2026-10-18.md">qualification record</a> for measured results and remaining limits.</p>
+    <p class="note">1080p60 is not yet production-qualified across machines and workloads. Start at 720p30, verify received video and audio, and increase settings gradually. See the <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta1-validation.md">qualification record</a> for measured results and remaining limits.</p>
   </section>
   <section id="rooms-obs">
     <h2>5. Use a room or OBS</h2>
@@ -163,12 +163,12 @@
       <li>Check picture and sound. Close duplicate viewers to avoid hearing the same feed twice.</li>
     </ol>
     <details id="native-transparency"><summary>Keep a transparent window or Syphon background in OBS</summary>
-      <p>Mac 0.2.65 Beta 3 sends the color picture and a separate alpha mask. The VDO.Ninja OBS plugin’s <strong>Native Receiver</strong> composites them. The ordinary Browser Source steps above display the color picture.</p>
       <ol>
-        <li>Select a window with a transparent background, or select a Syphon sender. For Syphon, match <strong>Straight alpha</strong> or <strong>Premultiplied alpha</strong> to the sending app.</li>
-        <li>Under <strong>Show advanced settings</strong>, choose <strong>H.264</strong> and <strong>Apple VideoToolbox</strong>. Check <strong>Enable OBS alpha workflow (H.264 + VP9 mask)</strong> and click <strong>Go Live</strong>.</li>
-        <li>In the VDO.Ninja OBS plugin, enable <strong>Native Receiver</strong> for the stream. Place a color source below it in the scene. Switch the background between light and dark to check translucent edges.</li>
+        <li>Select a transparent window or a Syphon sender. For Syphon, match <strong>Straight alpha</strong> or <strong>Premultiplied alpha</strong> to the sender.</li>
+        <li>Open <strong>Show advanced settings</strong> and choose <strong>H.264</strong>. Under <strong>Alpha Playback</strong>, choose <strong>Browser / OBS Browser Source (H.264)</strong> and select <strong>Enable browser alpha (H.264)</strong>.</li>
+        <li>Click <strong>Go Live</strong> and paste the generated viewer link into the browser or an OBS Browser Source. Set the OBS source to the displayed width and height. Place a color source underneath to check transparent edges.</li>
       </ol>
+      <p>For the VDO.Ninja OBS plugin, choose <strong>OBS native receiver</strong> under <strong>Alpha Playback</strong>, enable the OBS alpha workflow, and turn on <strong>Native Receiver</strong> in the plugin. This sends a separate mask. Ordinary browser viewers of that stream see the color picture.</p>
     </details>
     <details><summary>WHIP, SRT, RTMP and other destinations</summary>
       <ol>
@@ -213,17 +213,17 @@
   <section id="updates">
     <h2>Updates and support</h2>
     <ol>
-      <li>Download the new beta from the <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.65-beta.3">Mac release page</a>.</li>
+      <li>Download the new beta from the <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.1">Mac release page</a>.</li>
       <li>Stop streaming and quit Game Capture.</li>
       <li>Replace the app in <strong>Applications</strong>.</li>
     </ol>
-    <p class="note">The stable update check excludes betas. This beta reports version <strong>0.2.65</strong>; include the ZIP’s beta number in issue reports.</p>
+    <p class="note">The stable update check excludes betas. This beta reports version <strong>0.2.69</strong>. Include the ZIP’s beta number in issue reports.</p>
     <details><summary>What to include in a problem report</summary><ul>
       <li>Your Mac model, macOS version, and beta download.</li>
       <li>Video/audio source, encoder, and steps that reproduce the issue.</li>
       <li>Logs from <strong>Help → Open Log Folder</strong>. Remove credentials before sharing.</li>
     </ul></details>
-    <p><a href="https://github.com/steveseguin/game-capture/issues">Report an issue</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0265-beta3-validation-2026-10-18.md">Testing status and open findings</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-frame-timer-2026-10-17.md">Unreleased candidate results</a></p>
+    <p><a href="https://github.com/steveseguin/game-capture/issues">Report an issue</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta1-validation.md">Testing status and open findings</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-frame-timer-2026-10-17.md">Unreleased candidate results</a></p>
   </section>
   <footer>Game Capture · <a href="./gamecapture.html">All downloads</a> · <a href="https://github.com/steveseguin/game-capture">Source on GitHub</a></footer>
 </main>
