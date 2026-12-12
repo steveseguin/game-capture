@@ -5,9 +5,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
 
 namespace versus::app::detail {
@@ -21,24 +25,72 @@ class FrameTrace {
     void record(const char *stage, const video::CapturedFrame *frame, int64_t pts) {
         if (!enabled_) return;
         std::lock_guard<std::mutex> lock(mutex_);
-        if (rows_ >= 100000) return;
-        ++rows_;
+        if (rows_ >= maxRows) return;
         const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count() / 100;
-        file_ << stage << ',' << now << ',' << (frame ? frame->timestamp : 0)
-              << ',' << pts << ',' << (frame ? marker(*frame) : -1) << ','
-              << std::chrono::duration_cast<std::chrono::milliseconds>(
-                     std::chrono::system_clock::now().time_since_epoch()).count() << '\n';
+        const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+        // Keep the timestamp order and read the marker while the image is owned
+        // by the caller. Never hold a capture or encoder lock across a CSV write.
+        pending_.push_back({stage, now, frame ? frame->timestamp : 0, pts,
+                            frame ? marker(*frame) : -1, wall});
+        ++rows_;
+        if (pending_.size() == batchSize || rows_ == maxRows) ready_.notify_one();
     }
   private:
+    struct Row {
+        std::string stage;
+        int64_t now, capture, output;
+        int id;
+        int64_t wall;
+    };
+    static constexpr size_t batchSize = 64;
+    static constexpr size_t maxRows = 100000;
+
     FrameTrace() {
         rejectedFrames_ = qEnvironmentVariableIntValue("VERSUS_TRACE_REJECTED_CAPTURE") == 1;
         movingEdge_ = qEnvironmentVariable("VERSUS_FRAME_TRACE_PATTERN") == "alpha-moving-edge";
         const auto path = qEnvironmentVariable("VERSUS_FRAME_TRACE");
         if (!path.isEmpty()) {
             file_.open(std::filesystem::path(path.toStdWString()));
-            enabled_ = file_.is_open();
-            file_ << "stage,now100ns,capture100ns,output100ns,id,wallMs\n";
+            if (!file_.is_open()) return;
+            try {
+                writer_ = std::thread([this] { writeBatches(); });
+                enabled_ = true;
+            } catch (const std::system_error &) {
+                file_.close(); // Optional tracing must not prevent capture.
+            }
+        }
+    }
+    ~FrameTrace() {
+        if (!writer_.joinable()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_one();
+        writer_.join();
+    }
+    void writeBatches() {
+        file_ << "stage,now100ns,capture100ns,output100ns,id,wallMs\n";
+        std::vector<Row> batch;
+        for (;;) {
+            bool last;
+            {
+                std::unique_lock<std::mutex> lock(mutex_);
+                ready_.wait_for(lock, std::chrono::milliseconds(250), [this] {
+                    return stopping_ || rows_ == maxRows || pending_.size() >= batchSize;
+                });
+                batch.swap(pending_);
+                last = stopping_ || rows_ == maxRows;
+            }
+            for (const auto &row : batch) {
+                file_ << row.stage << ',' << row.now << ',' << row.capture << ',' << row.output
+                      << ',' << row.id << ',' << row.wall << '\n';
+            }
+            if (!batch.empty()) file_.flush();
+            if (last) return;
+            batch.clear();
         }
     }
     int marker(const video::CapturedFrame &f) {
@@ -113,6 +165,10 @@ class FrameTrace {
     bool movingEdge_ = false;
     std::ofstream file_;
     std::mutex mutex_;
+    std::condition_variable ready_;
+    std::vector<Row> pending_;
+    std::thread writer_;
+    bool stopping_ = false;
     unsigned rows_ = 0;
     double x_ = 0, y_ = 0, cell_ = 0;
     int height_ = 0;

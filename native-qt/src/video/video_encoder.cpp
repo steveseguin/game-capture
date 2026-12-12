@@ -4850,102 +4850,70 @@ class VideoEncoder::Impl {
         return conversionScratchBgra_.data();
     }
 
-    void convertBGRAtoNV12(const uint8_t* bgra, int srcW, int srcH, int srcStride,
-                          uint8_t* nv12, int dstW, int dstH) {
+    // Limited-range BT.601. With 8-bit inputs, luma is in [16, 235] and
+    // chroma in [16, 240]. Round the 2x2 RGB average before computing U and V.
+    static uint8_t luma601(const uint8_t *p) {
+        return static_cast<uint8_t>(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
+    }
+
+    template <bool interleaved>
+    static void convertPackedBgra420(const uint8_t *pixels, int w, int h,
+                                     uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane) {
+        const size_t stride = static_cast<size_t>(w) * 4;
+        const size_t chromaStride = interleaved ? w : w / 2;
+        int y = 0;
+        for (; y + 1 < h; y += 2) {
+            const auto *top = pixels + y * stride;
+            const auto *bottom = top + stride;
+            auto *yTop = yPlane + static_cast<size_t>(y) * w;
+            auto *yBottom = yTop + w;
+            auto *u = uPlane + (y / 2) * chromaStride;
+            auto *v = vPlane + (y / 2) * chromaStride;
+            int x = 0;
+            for (; x + 1 < w; x += 2, top += 8, bottom += 8) {
+                const int b = (top[0] + top[4] + bottom[0] + bottom[4] + 2) / 4;
+                const int g = (top[1] + top[5] + bottom[1] + bottom[5] + 2) / 4;
+                const int r = (top[2] + top[6] + bottom[2] + bottom[6] + 2) / 4;
+
+                yTop[x] = luma601(top);
+                yTop[x + 1] = luma601(top + 4);
+                yBottom[x] = luma601(bottom);
+                yBottom[x + 1] = luma601(bottom + 4);
+                const int i = interleaved ? x : x / 2;
+                u[i] = static_cast<uint8_t>(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                v[i] = static_cast<uint8_t>(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            }
+            if (x < w) {
+                yTop[x] = luma601(top);
+                yBottom[x] = luma601(bottom);
+            }
+        }
+        if (y < h) {
+            const auto *row = pixels + y * stride;
+            auto *dst = yPlane + static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) dst[x] = luma601(row + x * 4);
+        }
+    }
+
+    void convertBGRAtoNV12(const uint8_t *bgra, int srcW, int srcH, int srcStride,
+                           uint8_t *nv12, int dstW, int dstH) {
         const auto *pixels = packedBgraForConversion(bgra, srcW, srcH, srcStride, dstW, dstH);
-        uint8_t* yPlane = nv12;
-        uint8_t* uvPlane = nv12 + dstW * dstH;
-        if ((dstW & 1) != 0 || (dstH & 1) != 0) {
-            std::fill(uvPlane, uvPlane + (dstW * dstH / 2), static_cast<uint8_t>(128));
+        auto *uv = nv12 + dstW * dstH;
+        if ((dstW & 1) || (dstH & 1)) {
+            std::fill_n(uv, dstW * dstH / 2, static_cast<uint8_t>(128));
         }
-
-        for (int y = 0; y < dstH; y++) {
-            const uint8_t* srcRow = pixels + static_cast<size_t>(y) * dstW * 4;
-            uint8_t* yRow = yPlane + static_cast<size_t>(y) * dstW;
-            for (int x = 0; x < dstW; x++) {
-                const uint8_t* pixel = srcRow + static_cast<size_t>(x) * 4;
-                const int b = pixel[0];
-                const int g = pixel[1];
-                const int r = pixel[2];
-
-                // BT.601 conversion
-                const int yVal = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-                yRow[x] = static_cast<uint8_t>(std::clamp(yVal, 0, 255));
-            }
-        }
-
-        for (int y = 0; y + 1 < dstH; y += 2) {
-            const uint8_t* row0 = pixels + static_cast<size_t>(y) * dstW * 4;
-            const uint8_t* row1 = row0 + static_cast<size_t>(dstW) * 4;
-            uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * dstW;
-            for (int x = 0; x + 1 < dstW; x += 2) {
-                const uint8_t* p00 = row0 + static_cast<size_t>(x) * 4;
-                const uint8_t* p01 = row0 + static_cast<size_t>(std::min(x + 1, dstW - 1)) * 4;
-                const uint8_t* p10 = row1 + static_cast<size_t>(x) * 4;
-                const uint8_t* p11 = row1 + static_cast<size_t>(std::min(x + 1, dstW - 1)) * 4;
-
-                const int b = (static_cast<int>(p00[0]) + static_cast<int>(p01[0]) +
-                               static_cast<int>(p10[0]) + static_cast<int>(p11[0]) + 2) / 4;
-                const int g = (static_cast<int>(p00[1]) + static_cast<int>(p01[1]) +
-                               static_cast<int>(p10[1]) + static_cast<int>(p11[1]) + 2) / 4;
-                const int r = (static_cast<int>(p00[2]) + static_cast<int>(p01[2]) +
-                               static_cast<int>(p10[2]) + static_cast<int>(p11[2]) + 2) / 4;
-                const int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                const int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                uvRow[x] = static_cast<uint8_t>(std::clamp(u, 0, 255));
-                uvRow[x + 1] = static_cast<uint8_t>(std::clamp(v, 0, 255));
-            }
-        }
+        convertPackedBgra420<true>(pixels, dstW, dstH, nv12, uv, dstW > 1 ? uv + 1 : uv);
     }
 
     void convertBGRAtoI420(const uint8_t *bgra, int srcW, int srcH, int srcStride,
                            uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane,
                            int dstW, int dstH) {
         const auto *pixels = packedBgraForConversion(bgra, srcW, srcH, srcStride, dstW, dstH);
-
-        if ((dstW & 1) != 0 || (dstH & 1) != 0) {
-            std::fill(uPlane, uPlane + (dstW * dstH / 4), static_cast<uint8_t>(128));
-            std::fill(vPlane, vPlane + (dstW * dstH / 4), static_cast<uint8_t>(128));
+        if ((dstW & 1) || (dstH & 1)) {
+            std::fill_n(uPlane, dstW * dstH / 4, static_cast<uint8_t>(128));
+            std::fill_n(vPlane, dstW * dstH / 4, static_cast<uint8_t>(128));
         }
-
-        for (int y = 0; y < dstH; ++y) {
-            const uint8_t *srcRow = pixels + static_cast<size_t>(y) * dstW * 4;
-            uint8_t *yRow = yPlane + static_cast<size_t>(y) * dstW;
-            for (int x = 0; x < dstW; ++x) {
-                const uint8_t *pixel = srcRow + static_cast<size_t>(x) * 4;
-                const int b = pixel[0];
-                const int g = pixel[1];
-                const int r = pixel[2];
-                const int yVal = ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16;
-                yRow[x] = static_cast<uint8_t>(std::clamp(yVal, 0, 255));
-            }
-        }
-
-        for (int y = 0; y + 1 < dstH; y += 2) {
-            const uint8_t *srcRow0 = pixels + static_cast<size_t>(y) * dstW * 4;
-            const uint8_t *srcRow1 = srcRow0 + static_cast<size_t>(dstW) * 4;
-            uint8_t *uRow = uPlane + static_cast<size_t>(y / 2) * (dstW / 2);
-            uint8_t *vRow = vPlane + static_cast<size_t>(y / 2) * (dstW / 2);
-            for (int x = 0; x + 1 < dstW; x += 2) {
-                const uint8_t *p00 = srcRow0 + static_cast<size_t>(x) * 4;
-                const uint8_t *p01 = srcRow0 + static_cast<size_t>(std::min(x + 1, dstW - 1)) * 4;
-                const uint8_t *p10 = srcRow1 + static_cast<size_t>(x) * 4;
-                const uint8_t *p11 = srcRow1 + static_cast<size_t>(std::min(x + 1, dstW - 1)) * 4;
-
-                const int b = (static_cast<int>(p00[0]) + static_cast<int>(p01[0]) +
-                               static_cast<int>(p10[0]) + static_cast<int>(p11[0]) + 2) / 4;
-                const int g = (static_cast<int>(p00[1]) + static_cast<int>(p01[1]) +
-                               static_cast<int>(p10[1]) + static_cast<int>(p11[1]) + 2) / 4;
-                const int r = (static_cast<int>(p00[2]) + static_cast<int>(p01[2]) +
-                               static_cast<int>(p10[2]) + static_cast<int>(p11[2]) + 2) / 4;
-
-                const int u = ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128;
-                const int v = ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128;
-                const int chromaX = x / 2;
-                uRow[chromaX] = static_cast<uint8_t>(std::clamp(u, 0, 255));
-                vRow[chromaX] = static_cast<uint8_t>(std::clamp(v, 0, 255));
-            }
-        }
+        convertPackedBgra420<false>(pixels, dstW, dstH, yPlane, uPlane, vPlane);
     }
 
     static void copyOpaqueBgra(const CapturedFrame &input, uint8_t *dst) {
