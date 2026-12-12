@@ -227,6 +227,7 @@ class VideoEncoder {
                                    int64_t sourceTimestamp,
                                    int64_t presentationTimestamp);
     void setBitrate(int kbps);
+    bool tryLiveBitrate(int kbps);
     void requestKeyframe();
     bool guaranteesEveryFrameKeyframe() const;
     VideoCodec activeCodec() const;

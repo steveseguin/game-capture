@@ -9,6 +9,10 @@ Detailed setup and troubleshooting for the stable Windows app. For downloads and
 3. Enter a stream ID (or paste a full VDO.Ninja URL) and go live.
 4. Open a generated viewer link in a browser or OBS. For transparent playback, follow the [alpha workflow](#alpha-workflow).
 
+Use **Test stream** to check your source privately for eight seconds. It decodes video and Opus on this PC and reports frame rate, encoding time, local delay and audio activity. Turn off transparency for this check. To check the connection too, open the viewer link after going live.
+
+Save reusable resolution, bitrate, encoder, audio and delivery settings under **Profiles**. Loading a profile keeps your selected source, microphone and destination. While live, use **View > Compact live view** for controls or **View > Viewer statistics** to compare connections.
+
 While streaming, capture/encoder settings are intentionally locked to prevent mid-stream drift between UI and runtime state. Stop first to change advanced settings.
 Logs are available via `Help -> Open Log Folder` (`%LOCALAPPDATA%\GameCapture\logs`).
 
@@ -140,6 +144,15 @@ VP9 alpha is CPU-encoded and software-heavy because Game Capture encodes both th
 ## Streaming defaults, direct receivers and microphones
 
 If viewers see glitches during sudden scene changes, try **Advanced > Video pacing** for VDO.Ninja. This optional setting spreads video packets over a few milliseconds and can add delay. Use `--video-pacing` for headless publishing. Hover over the live media stats for reported loss, resends and pacing delay.
+
+Try one change at a time in advanced settings. These VDO.Ninja options start off.
+
+| Option | When to try it | Headless flag |
+| --- | --- | --- |
+| Prefer newest frame | Reduce capture delay by skipping older queued frames. Motion may be less even. | `--fresh-frames` |
+| Protect audio | Limit video resends and combine repeated keyframe requests when audio breaks up. Some video may take longer to recover. | `--protect-audio` |
+| Adaptive bitrate | Let a compatible Windows H.264 encoder lower its target during sustained congestion across all high-quality viewers, then restore it gradually. | `--adaptive-bitrate` |
+| Video FEC | Send extra recovery packets to compatible H.264 viewers during light loss. Allow extra upload bandwidth. | `--video-fec` |
 
 New streaming sessions default to **4,000 kbps video**. The encoder ceiling follows the selected target instead of allowing an extra 4,000 kbps. Saved bitrate choices and explicit CLI/API overrides are retained. This is a video encoding target, not a total upload cap: audio, transport headers, retransmissions and extra VDO.Ninja viewers add traffic. Independent Studio recording keeps its separate quality settings. Higher streaming bitrates remain in advanced settings.
 

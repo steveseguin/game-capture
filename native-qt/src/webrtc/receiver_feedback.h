@@ -33,17 +33,63 @@ class ReceiverFeedback {
     }
     VideoTransportStats videoStats() const {
         std::lock_guard lock(mutex_);
-        VideoTransportStats result;
+        auto result = sample_;
         result.retransmissions = retransmissions_;
+        result.repairsLimited = limited_;
+        result.fecPackets = fecPackets_;
+        if (mediaTime100ns() / 10000 - windowMs_ > 2000) {
+            result.sampled = result.congested = result.fecActive = false;
+            result.videoKbps = 0;
+            result.repairPercent = 0;
+        }
         if (videoReportMs_ && mediaTime100ns() / 10000 - videoReportMs_ < 10000) {
             result.rttMs = rttMs_;
             result.lossPercent = lossPercent_;
         }
         return result;
     }
-    void videoRetransmitted() {
+    // Count packetized video before pacing. Keep the repair allowance per
+    // viewer and earn it with fresh media, so a stalled link cannot accumulate it.
+    void videoSent(size_t bytes, size_t packets) {
+        const auto now = mediaTime100ns() / 10000;
         std::lock_guard lock(mutex_);
+        repairBudget_ = std::min<size_t>(24000, repairBudget_ + bytes / 8);
+        if (!windowMs_ || now - windowMs_ > 2500) {
+            windowMs_ = now;
+            bytes_ = packets_ = requests_ = 0;
+            sample_ = {};
+        }
+        bytes_ += bytes;
+        packets_ += packets;
+        const auto elapsed = now - windowMs_;
+        if (elapsed < 1000) return;
+        sample_.videoKbps = int(bytes_ * 8 / elapsed);
+        sample_.repairPercent = 100.0 * requests_ / std::max<size_t>(1, packets_);
+        const bool fresh = videoReportMs_ && now - videoReportMs_ < 3000;
+        const auto loss = fresh ? lossPercent_ : 0.0;
+        const auto pressure = std::max(loss, sample_.repairPercent);
+        sample_.sampled = fresh || requests_ >= 3;
+        const bool rising = fresh && previousRtt_ >= 0 && rttMs_ > previousRtt_ + 40;
+        previousRtt_ = fresh ? rttMs_ : -1;
+        sample_.congested = sample_.sampled && (pressure >= 4 || (pressure >= 1 && rising));
+        sample_.fecActive = fresh && !sample_.congested && !rising && pressure >= 0.25;
+        bytes_ = packets_ = requests_ = 0;
+        windowMs_ = now;
+    }
+    bool allowRepair(size_t bytes, bool limit) {
+        std::lock_guard lock(mutex_);
+        ++requests_;
+        if (limit && bytes > repairBudget_) {
+            ++limited_;
+            return false;
+        }
+        if (limit) repairBudget_ -= bytes;
         ++retransmissions_;
+        return true;
+    }
+    void protectedPackets(size_t count) {
+        std::lock_guard lock(mutex_);
+        fecPackets_ += count;
     }
     ReceiverFeedbackStatus status() const {
         std::lock_guard lock(mutex_);
@@ -58,7 +104,11 @@ class ReceiverFeedback {
     mutable std::mutex mutex_;
     int64_t firstMs_ = 0, lastMs_ = 0, longestGapMs_ = 0;
     uint64_t reports_ = 0;
-    uint64_t retransmissions_ = 0;
+    uint64_t retransmissions_ = 0, limited_ = 0, fecPackets_ = 0;
+    size_t repairBudget_ = 12000, bytes_ = 0, packets_ = 0, requests_ = 0;
+    int64_t windowMs_ = 0;
+    VideoTransportStats sample_;
+    double previousRtt_ = -1;
     int64_t videoReportMs_ = 0;
     double rttMs_ = -1, lossPercent_ = -1;
 };

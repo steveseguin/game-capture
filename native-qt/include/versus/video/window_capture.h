@@ -30,6 +30,7 @@ struct CapturedFrame {
     int stride = 0;
     int64_t timestamp = 0;
     enum class Format { BGRA, NV12, I420, Gray } format = Format::BGRA;
+    int64_t published100ns = 0; // Local delivery clock, independent of the device's presentation timestamp.
 };
 
 namespace detail {

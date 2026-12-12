@@ -94,6 +94,7 @@ function summary(d) {
   return { app: d.app, source: d.source, signaling: d.signaling,
     video: Object.fromEntries(Object.entries(d.video || {}).filter(([key]) => !key.startsWith('ffmpeg_'))),
     audio: d.audio, peers: d.peers, metrics: d.metrics, room_quality: d.room_quality,
+    pipeline: d.pipeline, streamTest: d.stream_test,
     output: d.output, platform_capabilities: d.platform_capabilities };
 }
 function brief(d) {
@@ -107,6 +108,7 @@ function brief(d) {
     captured: video.frames_captured, sent: video.frames_sent, dropped: video.frames_dropped,
     encodeFailures: video.encode_failures, sendFailures: video.send_failures,
     audio: audio.source_mode, audioPeak: audio.peak, videoPeers: metrics.active_video_peers,
+    pipeline: d.pipeline, streamTest: d.stream_test,
     waitingForAlpha: metrics.packed_alpha_waiting_peers, browserAlpha: video.packed_alpha
   };
 }
@@ -189,6 +191,48 @@ register('firewall', 'Read Windows Firewall installer-rule status for GAME_CAPTU
     '-File', script, '-ExecutablePath', executable], { windowsHide: true, timeout: 20000, maxBuffer: 1024 * 1024 });
   return JSON.parse(stdout.replace(/^\uFEFF/, ''));
 });
+register('diagnose', 'Compare capture, encoder and viewer activity over a short interval. Receiver playback requires independent evidence.', {
+  seconds: z.number().int().min(1).max(10).default(3)
+}, true, async ({ seconds }) => {
+  const c = await current();
+  const before = await request(c, '/diagnostics');
+  await delay(seconds * 1000);
+  await health(c);
+  const after = await request(c, '/diagnostics');
+  const findings = [];
+  const report = (stage, observation, action) => findings.push({ stage, observation, action });
+  const delta = key => after.video[key] - before.video[key];
+  const viewers = (after.peers || []).map(({ uuid, transport: t = {} }) => ({
+    uuid, kbps: t.video_kbps, lossPercent: t.video_loss_percent, rttMs: t.video_rtt_ms,
+    retransmissions: t.video_retransmissions, repairPercent: t.repair_percent, limited: t.repairs_limited,
+    fecPackets: t.fec_packets, congested: t.congested, pacing: t.video_pacing
+  }));
+  if (!after.app.live) report('session', 'Idle', 'Select a source and run a local stream check.');
+  else if (!before.app.live || before.source.source_id !== after.source.source_id || delta('frames_sent') < 0)
+    report('session', 'Session changed while sampling', 'Sample again once the stream is stable.');
+  else {
+    if (!after.source.has_frame || after.source.suspended)
+      report('capture', 'No current source image', 'Check that the selected source is running and visible.');
+    else if (!delta('frames_captured'))
+      report('capture', 'No fresh images observed', 'Move something in the source to distinguish a static image from a stalled capture.');
+    if (delta('encode_failures') > 0 || after.pipeline?.encode_ms > 1000 / after.video.configured_fps)
+      report('encoder', 'Encoding failed or exceeded the frame budget', 'Check the active encoder and try a lower resolution or frame rate.');
+    if (after.output?.state === 4 || delta('send_failures') > 0)
+      report('output', 'Output or send failure', 'Check the destination and connection status.');
+    if (!after.output && !after.metrics.active_video_peers)
+      report('receiver', 'No active video track', 'Open the viewer link and check that video is requested.');
+    for (const v of viewers) {
+      if (v.congested || v.lossPercent >= 2)
+        report('network', 'Loss or high repair demand for ' + v.uuid, 'Compare viewers before lowering the shared bitrate.');
+    }
+    if (after.metrics.active_video_peers && delta('frames_captured') > 0 && !delta('frames_sent'))
+      report('output', 'Fresh images arrived without outgoing video', 'Check encoder failures, track readiness and viewer video requests.');
+    if (!findings.length && delta('frames_sent') > 0 && !after.stream_test)
+      report('receiver', 'Sender is producing video', 'Check decoded frames and freezes on the receiving device.');
+  }
+  return { seconds, findings, viewers, state: brief(after), captured: delta('frames_captured'), sent: delta('frames_sent'),
+    encodeFailures: delta('encode_failures'), sendFailures: delta('send_failures') };
+});
 register('monitor', 'Sample diagnostics over a bounded interval. Publisher state is not proof of receiver playback; inspect receiver statistics when diagnosing quality.', {
   brief: z.boolean().default(false),
   seconds: z.number().int().min(1).max(20).default(5)
@@ -249,6 +293,10 @@ const streamOptions = {
   height: z.number().int().min(240).max(2160).multipleOf(2).default(720),
   fps: z.number().int().min(1).max(120).default(30),
   bitrateKbps: z.number().int().min(250).max(100000).default(6000),
+  freshFrames: z.boolean().optional().describe('Skip older queued frames to reduce capture delay. Motion may be less smooth. Off by default.'),
+  protectAudio: z.boolean().optional().describe('Limit video repairs and combine repeated keyframe requests to leave more bandwidth for audio. Off by default.'),
+  adaptiveBitrate: z.boolean().optional().describe('Reduce video bitrate when all high quality viewers have sustained congestion. Requires a compatible Windows H.264 encoder. Off by default.'),
+  videoFec: z.boolean().optional().describe('Add recovery packets for H.264 viewers with light packet loss. Uses extra upload bandwidth. Off by default.'),
   videoPacing: z.boolean().optional().describe('Spread video packet bursts on busy connections. May add a few milliseconds of video delay. Off by default.'),
   audio: z.enum(['none', 'selected-window', 'default-output', 'communications-output', 'default-microphone']).default('none'),
   alpha: z.boolean().default(false).describe('OBS native receiver with H.264 or VP9 plus a separate mask.'),
@@ -292,7 +340,14 @@ register('launch', 'Open the app in inspect mode or start a VDO.Ninja stream. Pr
   temporarySettings: z.boolean().default(false).describe('Inspect without reading or saving GUI preferences.'),
   password: z.string().max(512).refine(s => !/[\u0000-\u001f]/u.test(s)).optional(),
   brief: z.boolean().default(false)
-}, false, async opts => {
+}, false, opts => launch(opts, false));
+
+const { source, sourceId, sourcePid, codec, encoder, width, height, fps, bitrateKbps, audio, freshFrames } = streamOptions;
+register('test_stream', 'Capture and decode the selected source locally for eight seconds without publishing. Checks video, Opus and local output delay. No network playback check.', {
+  source, sourceId, sourcePid, codec, encoder, width, height, fps, bitrateKbps, audio, freshFrames
+}, false, opts => launch({ ...opts, mode: 'stream', streamId: 'local-test', durationSeconds: 12 }, true));
+
+async function launch(opts, localTest) {
   if (owned) throw new Error('An MCP-owned app is already running. Quit it before launching another.');
   if (opts.mode === 'stream') validateStream(opts);
   await checkPackage();
@@ -308,6 +363,7 @@ register('launch', 'Open the app in inspect mode or start a VDO.Ninja stream. Pr
   const discovery = path.join(runDir, 'control.json');
   const token = randomBytes(32).toString('hex'); secrets.add(token);
   const args = ['--local-control', '--local-control-port=0', `--local-control-discovery=${discovery}`];
+  if (localTest) args.push('--output=local-test');
   if (opts.mode === 'inspect' && opts.temporarySettings) args.push('--temporary-settings');
   if (opts.mode === 'stream') {
     if (opts.password && opts.password !== 'false') secrets.add(opts.password);
@@ -319,6 +375,10 @@ register('launch', 'Open the app in inspect mode or start a VDO.Ninja stream. Pr
       `--duration-ms=${opts.durationSeconds * 1000}`, ...(opts.alpha ? ['--alpha-workflow'] : []));
     if (opts.source === 'window' && selected?.processId > 0) args.push(`--source-pid=${selected.processId}`);
     if (opts.browserAlpha) args.push('--browser-alpha');
+    if (opts.freshFrames) args.push('--fresh-frames');
+    if (opts.protectAudio) args.push('--protect-audio');
+    if (opts.adaptiveBitrate) args.push('--adaptive-bitrate');
+    if (opts.videoFec) args.push('--video-fec');
     if (opts.videoPacing) args.push('--video-pacing');
     if (opts.spoutPremultiplied) args.push('--spout-premultiplied');
   }
@@ -353,6 +413,23 @@ register('launch', 'Open the app in inspect mode or start a VDO.Ninja stream. Pr
         throw error;
       }
       if (opts.mode === 'inspect' || (d.app?.live && d.app?.capturing && d.source?.has_frame)) {
+        if (localTest) {
+          if (!d.stream_test) throw new Error('Local decoder unavailable in this build.');
+          try {
+            for (let i = 0; i < 8 && !closing; ++i) {
+              await delay(1000);
+              d = await request(c, '/diagnostics');
+              if (d.output?.state === 4) break;
+            }
+            return { ...d.stream_test, pipeline: d.pipeline, encoder: d.video.active_encoder,
+              codec: d.video.active_codec, captured: d.video.frames_captured, dropped: d.video.frames_dropped,
+              encodeFailures: d.video.encode_failures, error: d.output?.state === 4 ? d.output.message : undefined };
+          } finally {
+            try { await request(c, '/commands', { command: 'quit' }); } catch {}
+            for (let i = 0; i < 50 && child.exitCode === null && child.signalCode === null; i++) await delay(100);
+            if (child.exitCode === null && child.signalCode === null) throw new Error('Local decoder did not exit.');
+          }
+        }
         target = c;
         return { pid: child.pid, owned: true, mode: opts.mode, discovery, diagnostics: opts.brief ? brief(d) : summary(d) };
       }
@@ -365,7 +442,7 @@ register('launch', 'Open the app in inspect mode or start a VDO.Ninja stream. Pr
     if (owned === child && (spawnError || child.exitCode !== null || child.signalCode !== null)) owned = undefined;
     throw error;
   }
-});
+}
 
 async function shutdown() {
   if (closing) return;

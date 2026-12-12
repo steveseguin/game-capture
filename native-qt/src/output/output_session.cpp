@@ -2,6 +2,10 @@
 #include "matroska_stream.h"
 #include "versus/webrtc/media_clock.h"
 
+#include <opus_multistream.h>
+#include <QtEndian>
+#include <cmath>
+#include <cstring>
 #include <QCoreApplication>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -199,6 +203,112 @@ struct Session::Impl {
             return result;
         }
         throw OutputError("WHIP exceeded the redirect limit.", true);
+    }
+
+    void runLocal() {
+        // Pipe only encoded bytes to a local decoder. No URL, file, user
+        // arguments, signaling, ICE, or reconnect path is used here.
+        QProcess decoder;
+#ifdef _WIN32
+        decoder.setCreateProcessArgumentsModifier([](QProcess::CreateProcessArguments *args) {
+            args->flags |= CREATE_NO_WINDOW;
+        });
+#endif
+        const bool ivf = media.localCodec == "vp9" || media.localCodec == "av1";
+        const auto demux = ivf ? QString("ivf") : QString::fromStdString(media.localCodec);
+        decoder.start(QString::fromStdString(media.ffmpegPath), {
+            "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe",
+            "-threads", "2", "-filter_threads", "1", "-flags", "low_delay",
+            "-probesize", "32", "-analyzeduration", "0", "-f", demux, "-i", "pipe:0",
+            "-an", "-vf", "scale=32:18", "-pix_fmt", "gray", "-fps_mode", "passthrough",
+            "-threads", "1", "-flush_packets", "1", "-f", "rawvideo", "pipe:1"});
+        if (!decoder.waitForStarted(3000)) {
+            setState(State::Error, "Cannot start the local FFmpeg decoder.");
+            return;
+        }
+        const int channels = media.audioChannels;
+        const unsigned char stereo[] = {0, 1}, surround[] = {0, 4, 1, 2, 3, 5};
+        int error = 0;
+        std::unique_ptr<OpusMSDecoder, decltype(&opus_multistream_decoder_destroy)> audio(
+            media.audioEnabled ? opus_multistream_decoder_create(48000, channels, channels == 6 ? 4 : 1,
+                channels == 6 ? 2 : channels - 1, channels == 6 ? surround : stereo, &error) : nullptr,
+            opus_multistream_decoder_destroy);
+        std::vector<float> pcm(5760 * 6);
+        std::deque<int64_t> timestamps;
+        int64_t first = 0;
+        int buffered = 0;
+        uint64_t index = 0;
+        setState(State::Live, "Testing locally...");
+        while (!stopping.load()) {
+            Packet packet;
+            if (pop(packet, 3)) {
+                if (packet.kind == Packet::Kind::Video) {
+                    if (timestamps.size() >= 240 || decoder.bytesToWrite() > qint64(kMaximumQueueBytes)) {
+                        setState(State::Error, "Local video decoder fell behind.");
+                        break;
+                    }
+                    if (ivf) {
+                        if (!index) {
+                            QByteArray header(32, 0);
+                            std::memcpy(header.data(), "DKIF", 4);
+                            header[6] = 32;
+                            std::memcpy(header.data() + 8, media.localCodec == "vp9" ? "VP90" : "AV01", 4);
+                            qToLittleEndian<quint16>(packet.width, header.data() + 12);
+                            qToLittleEndian<quint16>(packet.height, header.data() + 14);
+                            qToLittleEndian<quint32>(media.fps, header.data() + 16);
+                            header[20] = 1;
+                            decoder.write(header);
+                        }
+                        char frame[12];
+                        qToLittleEndian<quint32>(packet.data.size(), frame);
+                        qToLittleEndian<quint64>(index++, frame + 4);
+                        decoder.write(frame, 12);
+                    }
+                    if (decoder.write(packet.data) != packet.data.size()) {
+                        setState(State::Error, "Local video decoder stopped.");
+                        break;
+                    }
+                    if (!first) first = webrtc::mediaTime100ns();
+                    timestamps.push_back(packet.pts);
+                } else {
+                    const int n = audio ? opus_multistream_decode_float(audio.get(),
+                        reinterpret_cast<const unsigned char *>(packet.data.constData()),
+                        int(packet.data.size()), pcm.data(), 5760, 0) : -1;
+                    if (n <= 0) { setState(State::Error, "Local Opus decode failed."); break; }
+                    double peak = 0;
+                    for (int i = 0; i < n * channels; ++i) peak = std::max(peak, std::abs(double(pcm[i])));
+                    std::lock_guard lock(mutex);
+                    ++current.decodedAudio;
+                    current.decodedPeak = std::max(current.decodedPeak, peak);
+                }
+                count(packet);
+            }
+            decoder.waitForReadyRead(1);
+            decoder.readAllStandardError();
+            if (decoder.state() == QProcess::NotRunning) {
+                setState(State::Error, "FFmpeg could not decode the local video.");
+                break;
+            }
+            buffered += int(decoder.readAllStandardOutput().size());
+            while (buffered >= 32 * 18 && !timestamps.empty()) {
+                buffered -= 32 * 18;
+                const auto now = webrtc::mediaTime100ns();
+                const double delay = std::max(0.0, (now - timestamps.front()) / 10000.0);
+                timestamps.pop_front();
+                std::lock_guard lock(mutex);
+                ++current.decodedVideo;
+                current.decodeDelayMs += (delay - current.decodeDelayMs) / current.decodedVideo;
+                // Include decoder startup. The first read can return a burst
+                // of buffered frames and is not a useful rate by itself.
+                if (now - first >= 5000000)
+                    current.decodedFps = (current.decodedVideo - 1) * 1e7 / (now - first);
+            }
+        }
+        decoder.closeWriteChannel();
+        if (decoder.state() != QProcess::NotRunning && !decoder.waitForFinished(600)) {
+            decoder.kill();
+            decoder.waitForFinished(1000);
+        }
     }
 
     void runWhip() {
@@ -553,6 +663,25 @@ Session::Session(Config config, MediaConfig media, std::function<void()> request
     : impl_(std::make_unique<Impl>(std::move(config), std::move(media), std::move(requestKeyframe))) {}
 Session::~Session() { stop(); }
 bool Session::start() {
+    if (!impl_->media.localCodec.empty()) {
+        if (impl_->media.audioChannels != 1 && impl_->media.audioChannels != 2 && impl_->media.audioChannels != 6) {
+            impl_->setState(State::Error, "Unsupported local audio layout.");
+            return false;
+        }
+        if (impl_->config.protocol != Protocol::VdoNinja ||
+            !QFileInfo::exists(QString::fromStdString(impl_->media.ffmpegPath))) {
+            impl_->setState(State::Error, "Local stream check requires FFmpeg.");
+            return false;
+        }
+        if (!impl_->stopping.exchange(false)) return true;
+        impl_->current.localTest = true;
+        impl_->setState(State::Connecting, "Starting local decoder...");
+        impl_->worker = std::thread([this] {
+            try { impl_->runLocal(); }
+            catch (...) { impl_->setState(State::Error, "Local stream check stalled."); }
+        });
+        return true;
+    }
     const auto error = validateConfig(impl_->config);
     if (!error.empty()) { impl_->setState(State::Error, error); return false; }
     if (impl_->config.protocol == Protocol::VdoNinja) return false;
@@ -580,6 +709,10 @@ bool Session::sendVideo(const webrtc::EncodedVideoPacket &packet, int width, int
 }
 bool Session::sendOpus(const webrtc::EncodedAudioPacket &packet) {
     if (usesPcmInput() || packet.pcm) return false;
+    // The six-channel sender also produces a stereo fallback for peers.
+    // The local receiver decodes only the selected multichannel stream.
+    if (!impl_->media.localCodec.empty() && impl_->media.audioChannels == 6 && packet.channels == 2)
+        return true;
     return impl_->push({Packet::Kind::Opus, QByteArray(reinterpret_cast<const char *>(packet.data.data()), packet.data.size()),
         packet.pts, 0, 0, false, packet.channels});
 }

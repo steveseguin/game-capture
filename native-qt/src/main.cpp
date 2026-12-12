@@ -243,7 +243,11 @@ int main(int argc, char *argv[]) {
     int maxViewers = 10;
     bool remoteControlEnabled = false;
     bool roomModeLqEnabled = true;
-    bool videoPacing = false;
+    bool freshFrames = false;
+    bool protectAudio = false;
+    bool adaptiveBitrate = false;
+    bool videoFec = false;
+    bool videoPacing = false, testStream = false;
     std::string remoteControlToken;
     bool alphaWorkflowEnabled = false;
     bool browserAlphaEnabled = false;
@@ -282,6 +286,8 @@ int main(int argc, char *argv[]) {
             sourcePid = parsePositiveInteger(arg.substr(13));
             if (!sourcePid) { spdlog::error("--source-pid requires a positive process ID"); return 2; }
 #endif
+        } else if (arg == "--output=local-test") {
+            testStream = true;
         } else if (arg.rfind("--output=", 0) == 0) {
             try { outputConfig.protocol = versus::output::parseProtocol(arg.substr(9)); }
             catch (const std::exception &error) { spdlog::error("{}", error.what()); return 2; }
@@ -490,6 +496,14 @@ int main(int argc, char *argv[]) {
             remoteControlEnabled = true;
         } else if (arg == "--disable-room-lq") {
             roomModeLqEnabled = false;
+        } else if (arg == "--fresh-frames") {
+            freshFrames = true;
+        } else if (arg == "--protect-audio") {
+            protectAudio = true;
+        } else if (arg == "--adaptive-bitrate") {
+            adaptiveBitrate = true;
+        } else if (arg == "--video-fec") {
+            videoFec = true;
         } else if (arg == "--video-pacing") {
             videoPacing = true;
         } else if (arg.find("--remote-token=") == 0) {
@@ -605,6 +619,10 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    if (testStream) {
+        if (!headless || outputConfig.protocol != versus::output::Protocol::VdoNinja) return 2;
+        durationMs = 12000;
+    }
     // Set up logging - console for headless, file otherwise
     std::string logPath = resolveLogFilePath();
     // Preserve the conventional log name for the first publisher. Other
@@ -1052,6 +1070,7 @@ int main(int argc, char *argv[]) {
         // Configure
         versus::app::StartOptions options;
         options.output = outputConfig;
+        options.testStream = testStream;
         options.server = server;
         options.streamId = streamId;
         options.password = password;
@@ -1062,9 +1081,13 @@ int main(int argc, char *argv[]) {
         options.remoteControlEnabled = remoteControlEnabled;
         options.remoteControlToken = remoteControlToken;
         options.roomModeLqEnabled = roomModeLqEnabled;
+        options.freshFrames = freshFrames && outputConfig.protocol == versus::output::Protocol::VdoNinja;
+        options.protectAudio = protectAudio && outputConfig.protocol == versus::output::Protocol::VdoNinja;
+        options.adaptiveBitrate = adaptiveBitrate && outputConfig.protocol == versus::output::Protocol::VdoNinja;
+        options.videoFec = videoFec && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.videoPacing = videoPacing && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.iceMode = iceMode;
-        if (outputConfig.protocol != versus::output::Protocol::VdoNinja) {
+        if (testStream || outputConfig.protocol != versus::output::Protocol::VdoNinja) {
             options.streamId.clear(); options.room.clear(); options.password.clear();
             options.remoteControlEnabled = false; options.remoteControlToken.clear(); options.roomModeLqEnabled = false;
         }
@@ -1280,7 +1303,8 @@ int main(int argc, char *argv[]) {
                 QApplication::exit(3);
                 return;
             }
-            spdlog::info("[Headless] Stream started, waiting for connections...");
+            if (options.testStream) spdlog::info("[Headless] Testing local decode");
+            else spdlog::info("[Headless] Stream started, waiting for connections...");
             spdlog::default_logger()->flush();
         });
 

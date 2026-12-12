@@ -147,6 +147,10 @@ class MainWindow : public QMainWindow {
     QSpinBox *customBitrateSpin_ = nullptr;
     QSpinBox *viewerLimitSpin_ = nullptr;
     QCheckBox *roomModeLqCheck_ = nullptr;
+    QCheckBox *freshFramesCheck_ = nullptr;
+    QCheckBox *protectAudioCheck_ = nullptr;
+    QCheckBox *adaptiveBitrateCheck_ = nullptr;
+    QCheckBox *videoFecCheck_ = nullptr;
     QCheckBox *videoPacingCheck_ = nullptr;
     QLabel *roomModeLqAvailabilityLabel_ = nullptr;
     QComboBox *iceModeSelect_ = nullptr;
@@ -225,6 +229,15 @@ class MainWindow : public QMainWindow {
     QLabel *systemResourceLabel_ = nullptr;
     QLabel *connectionIssueLabel_ = nullptr;
     QLabel *encoderStatusLabel_ = nullptr;
+    void togglePublishing(bool localTest);
+    void rebuildProfilesMenu();
+    void showLivePanel(bool details);
+    QMenu *profilesMenu_ = nullptr;
+    QAction *compactAction_ = nullptr;
+    QAction *viewersAction_ = nullptr;
+    QPushButton *testStreamButton_ = nullptr;
+    QString localTestReport_;
+    bool testingLocally_ = false;
     QPushButton *goLiveButton_ = nullptr;
     StatsPanel *statsPanel_ = nullptr;
 

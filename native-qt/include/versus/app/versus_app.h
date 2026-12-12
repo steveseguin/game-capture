@@ -173,6 +173,8 @@ struct StartOptions {
     bool remoteControlEnabled = false;
     std::string remoteControlToken;
     webrtc::IceMode iceMode = webrtc::IceMode::All;
+    bool freshFrames = false, protectAudio = false, adaptiveBitrate = false, videoFec = false;
+    bool testStream = false;
     bool videoPacing = false;
 };
 
@@ -473,6 +475,8 @@ class VersusApp {
     void shutdownLqEncoderLocked();
     bool isControlMessageAuthorized(const std::shared_ptr<PeerSession> &peer, const std::string &token) const;
     void recordPeerVideoSendFailure(PeerSession &peer, webrtc::VideoSendFailure reason);
+    bool admitViewerKeyframe(int64_t nowMs);
+    void adjustVideoRateLocked(const std::vector<std::shared_ptr<PeerSession>> &peers, int64_t nowMs);
     bool encodeAndSendVideoFrame(
         const versus::video::CapturedFrame &frame,
         bool forceKeyframe,
@@ -521,6 +525,14 @@ class VersusApp {
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> reconnecting_{false};
     std::atomic<bool> videoTrackActive_{false};
+    std::atomic<bool> freshFrames_{false}, protectAudio_{false}, adaptiveBitrate_{false};
+    std::atomic<int64_t> lastViewerRequestMs_{0};
+    std::atomic<uint64_t> combinedRequests_{0}, encodeSamples_{0}, encodeUs_{0}, frameWaitUs_{0}, freshSamples_{0};
+    std::atomic<int> adaptiveTarget_{0};
+    // Owned by the serialized HQ encode path.
+    int64_t nextRateSampleMs_ = 0;
+    int congestedSeconds_ = 0, clearSeconds_ = 0;
+    uint64_t adaptiveRevision_ = 0;
     std::atomic<bool> pendingGlobalKeyframe_{false};
     std::atomic<bool> captureBackendFailureNotified_{false};
     std::atomic<int64_t> lastKeyframeSendMs_{0};

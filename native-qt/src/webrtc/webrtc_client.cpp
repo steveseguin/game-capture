@@ -4,6 +4,7 @@
 #include "capture_sr_reporter.h"
 #include "video_recovery.h"
 #include "video_pacer.h"
+#include "video_fec.h"
 #include "versus/video/video_encoder.h"
 #include "video_send_failure.h"
 
@@ -52,20 +53,23 @@ constexpr size_t kMaxVp9RtpPayload = 1150;
 // only when the requested packet was available and handed to the transport.
 class VideoNackResponder final : public rtc::MediaHandler {
   public:
-    explicit VideoNackResponder(std::shared_ptr<ReceiverFeedback> feedback)
-        : feedback_(std::move(feedback)) {}
+    explicit VideoNackResponder(std::shared_ptr<ReceiverFeedback> feedback, bool limit)
+        : feedback_(std::move(feedback)), limit_(limit) {}
     void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override {
+        size_t bytes = 0;
+        for (const auto &packet : messages) bytes += packet->size();
+        feedback_->videoSent(bytes, messages.size());
         responder_.outgoing(messages, send);
     }
     void incoming(rtc::message_vector &messages, const rtc::message_callback &send) override {
         responder_.incoming(messages, [&](rtc::message_ptr packet) {
-            send(std::move(packet));
-            feedback_->videoRetransmitted();
+            if (feedback_->allowRepair(packet->size(), limit_)) send(std::move(packet));
         });
     }
   private:
     rtc::RtcpNackResponder responder_;
     std::shared_ptr<ReceiverFeedback> feedback_;
+    const bool limit_;
 };
 
 std::string newMediaIdentity() {
@@ -216,6 +220,7 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
     struct TransportState {
         const std::string mediaIdentity = newMediaIdentity();
         const std::shared_ptr<MediaClock> mediaClock = std::make_shared<MediaClock>();
+        std::atomic<bool> fecNegotiated{false};
         const std::shared_ptr<ReceiverFeedback> receiverFeedback = std::make_shared<ReceiverFeedback>();
         uint64_t generation = 0;
         IceMode mode = IceMode::All;
@@ -369,7 +374,7 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
     bool configuredPackedAlpha = false;
     int configuredVideoHeight = 1080;
     int configuredVideoFps = 60;
-    bool configuredVideoPacing = false;
+    bool configuredVideoPacing = false, protectAudio = false, videoFec = false;
     int configuredAudioChannels = 2;
     bool configuredPcmAudio = false;
     bool configuredAudioRed = false;
@@ -765,6 +770,11 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
                 break;
             }
         }
+        const bool offerFec = videoFec && codec == PeerConfig::VideoCodec::H264 && !target->packedAlpha;
+        if (offerFec) {
+            video.addVideoCodec(116, "red");
+            video.addVideoCodec(117, "ulpfec");
+        }
         video.addSSRC(target->videoSsrc, target->mediaIdentity, target->mediaIdentity, "video");
         if (configuredVideoBitrateKbps > 0) {
             if (configuredPlayoutMs > 0) video.addAttribute("extmap:4 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay");
@@ -826,11 +836,16 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
                 }
                 self->invokeCallback(generation, &Impl::keyframeCallback, generation);
             });
+            if (offerFec) packetizer->addToChain(std::make_shared<VideoFec>(
+                rtpConfig, target->receiverFeedback, [weakTarget] {
+                    auto state = weakTarget.lock();
+                    return state && state->fecNegotiated.load();
+                }));
             packetizer->addToChain(reporter);
             if (configuredVideoBitrateKbps > 0) {
                 target->videoRecovery = std::make_shared<VideoRecovery>(target->videoSsrc, 5555555, configuredHistoryMs, configuredVideoBitrateKbps, target->mediaClock, target->mediaIdentity);
                 packetizer->addToChain(target->videoRecovery);
-            } else packetizer->addToChain(std::make_shared<VideoNackResponder>(target->receiverFeedback));
+            } else packetizer->addToChain(std::make_shared<VideoNackResponder>(target->receiverFeedback, protectAudio));
             packetizer->addToChain(pli);
             if (configuredVideoBitrateKbps > 0) {
                 target->videoPacer = std::make_shared<VideoPacer>(configuredVideoBitrateKbps);
@@ -842,7 +857,7 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
             // packets directly so receiver NACKs can recover a missing fragment
             // without discarding the entire independently decodable frame.
             auto reporter = std::make_shared<CaptureSrReporter>(rtpConfig, target->mediaClock, target->receiverFeedback, true);
-            reporter->addToChain(std::make_shared<VideoNackResponder>(target->receiverFeedback));
+            reporter->addToChain(std::make_shared<VideoNackResponder>(target->receiverFeedback, protectAudio));
             reporter->addToChain(std::make_shared<rtc::PliHandler>([weakSelf, weakTarget, generation]() {
                 auto self = weakSelf.lock();
                 auto state = weakTarget.lock();
@@ -1154,6 +1169,8 @@ bool WebRtcClient::initialize(const PeerConfig &config) {
         impl_->configuredPcmAudio = config.pcmAudio && config.audioChannels != 6;
         impl_->configuredAudioRed = config.audioRed && !config.pcmAudio && config.audioChannels != 6;
         impl_->configuredVideoBitrateKbps = std::clamp(config.videoBitrateKbps, 0, 100000);
+        impl_->protectAudio = config.protectAudio && !impl_->configuredVideoBitrateKbps;
+        impl_->videoFec = config.videoFec && !impl_->configuredVideoBitrateKbps;
         impl_->configuredVideoPacing = config.videoPacing && !impl_->configuredVideoBitrateKbps;
         impl_->configuredHistoryMs = std::clamp(config.recoveryHistoryMs, 250, 3000);
         impl_->configuredPlayoutMs = std::clamp(config.playoutDelayMs, 0, 1000);
@@ -1349,6 +1366,7 @@ bool WebRtcClient::setRemoteDescription(const std::string &sdp, const std::strin
     if (!impl_->isCurrentTransport(target)) return false;
     if (type == "answer") {
         configureAudioFromDescription(sdp);
+        if (impl_->videoFec) target->fecNegotiated = VideoFec::accepted(sdp);
         if (target->videoRecovery) {
             target->videoRecovery->negotiate(sdp);
             std::lock_guard lock(target->videoSendMutex);
@@ -1420,6 +1438,8 @@ VideoTransportStats WebRtcClient::videoTransportStats() const {
     auto target = impl_->transportSnapshot();
     if (!target) return {};
     auto result = target->receiverFeedback->videoStats();
+    result.fecNegotiated = target->fecNegotiated.load();
+    result.fecActive &= result.fecNegotiated;
     if (target->videoPacer) result.pacing = target->videoPacer->stats();
     return result;
 }

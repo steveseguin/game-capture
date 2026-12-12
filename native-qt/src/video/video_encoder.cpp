@@ -2249,6 +2249,11 @@ class VideoEncoder::Impl {
         return produced;
     }
 
+    bool tryLiveBitrate(int kbps) {
+        if (usingExternalFfmpeg_ || !codecApi_) return false;
+        return setCodecApiUi4(CODECAPI_AVEncCommonMeanBitRate, ULONG(kbps) * 1000);
+    }
+
     void setBitrate(int kbps) {
         config_.bitrate = kbps;
         if (usingExternalFfmpeg_) {
@@ -5364,6 +5369,17 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
         packetCallback_(packet);
     }
     return ok;
+}
+
+// Temporary rate overrides must never restart the encoder or change the
+// configured ceiling used for manual changes and encoder recovery.
+bool VideoEncoder::tryLiveBitrate(int kbps) {
+#if defined(_WIN32) && !defined(VERSUS_HAS_FFMPEG)
+    return impl_->tryLiveBitrate(kbps);
+#else
+    (void)kbps;
+    return false;
+#endif
 }
 
 void VideoEncoder::setBitrate(int kbps) {

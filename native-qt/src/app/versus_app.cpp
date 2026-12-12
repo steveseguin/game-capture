@@ -1394,6 +1394,15 @@ bool VersusApp::goLive(const StartOptions &options) {
         transitionRoomQualityLifecycle(&options, sessionSalt);
     stopRequested_.store(false);
     resetDuplicateOfferRecheckSchedulerForLive();
+    const bool direct = options.output.protocol == output::Protocol::VdoNinja && !options.testStream;
+    freshFrames_ = options.freshFrames && (direct || options.testStream);
+    protectAudio_ = direct && options.protectAudio;
+    adaptiveBitrate_ = direct && options.adaptiveBitrate;
+    adaptiveTarget_ = 0;
+    lastViewerRequestMs_ = combinedRequests_ = 0;
+    encodeSamples_ = encodeUs_ = freshSamples_ = frameWaitUs_ = 0;
+    nextRateSampleMs_ = 0;
+    congestedSeconds_ = clearSeconds_ = 0;
     reconnecting_.store(false);
     videoTrackActive_.store(false);
     pendingGlobalKeyframe_.store(true);
@@ -1440,16 +1449,29 @@ bool VersusApp::goLive(const StartOptions &options) {
 
     maxViewers_.store(std::max(0, options.maxViewers), std::memory_order_relaxed);
     remoteControlEnabled_.store(options.remoteControlEnabled, std::memory_order_relaxed);
-    if (options.output.protocol != output::Protocol::VdoNinja) {
+    if (options.testStream || options.output.protocol != output::Protocol::VdoNinja) {
         const auto error = output::validateConfig(options.output);
         const auto videoState = videoStateSnapshot();
-        if (!error.empty() || videoState.config.codec != video::VideoCodec::H264 || videoState.config.enableAlpha || videoState.config.packedAlpha ||
-            pcmAudio_.load() || audioRed_.load()) {
+        if (options.testStream && (options.output.protocol != output::Protocol::VdoNinja ||
+            videoState.config.enableAlpha || videoState.config.packedAlpha || pcmAudio_.load())) {
+            emitRuntimeEvent("For a local stream check, turn off alpha and use Opus or no audio.", true);
+            stopLive(); return false;
+        }
+        if (!options.testStream && (!error.empty() || videoState.config.codec != video::VideoCodec::H264 || videoState.config.enableAlpha || videoState.config.packedAlpha ||
+            pcmAudio_.load() || audioRed_.load())) {
             emitRuntimeEvent(error.empty() ? "External outputs require H.264 video and Opus/AAC audio without alpha or RED." : error, true);
             stopLive(); return false;
         }
         const auto lifecycle = lifecycleStateSnapshot();
         output::MediaConfig media;
+        if (options.testStream) {
+            switch (videoState.config.codec) {
+                case video::VideoCodec::H265: media.localCodec = "hevc"; break;
+                case video::VideoCodec::VP9: media.localCodec = "vp9"; break;
+                case video::VideoCodec::AV1: media.localCodec = "av1"; break;
+                default: media.localCodec = "h264"; break;
+            }
+        }
         media.width = videoState.config.width; media.height = videoState.config.height; media.fps = videoState.config.frameRate;
         media.videoBitrateKbps = videoState.config.bitrate;
         media.audioChannels = audioOutputChannels_.load();
@@ -1467,7 +1489,7 @@ bool VersusApp::goLive(const StartOptions &options) {
         externalOutput_.store(std::move(destination));
         live_ = true;
         startVideoMaintenanceThread();
-        spdlog::info("[Output] Starting {}", output::destinationLabel(options.output));
+        spdlog::info("[Output] Starting {}", options.testStream ? "local decoder" : output::destinationLabel(options.output));
         return true;
     }
     webrtc::ResolvedIceConfig resolvedIce;
@@ -1621,6 +1643,14 @@ void VersusApp::stopLive() {
     pendingGlobalKeyframe_.store(false);
     stopSignalingRecoveryThread();
     stopVideoMaintenanceThread();
+    freshFrames_ = false;
+    protectAudio_ = false;
+    if (adaptiveBitrate_.exchange(false)) {
+        std::lock_guard lock(videoSendMutex_);
+        if (adaptiveTarget_ > 0 && adaptiveRevision_ == videoEncoder_.configurationRevision())
+            videoEncoder_.tryLiveBitrate(videoConfig_.bitrate);
+        adaptiveTarget_ = 0;
+    }
     if (external) {
         external->stop();
         if (!external->usesPcmInput()) {
@@ -2513,6 +2543,15 @@ std::string VersusApp::buildDiagnosticsJson() const {
     }
 
     root["pending_remote_candidate_queues"] = std::move(pendingRemoteCandidateQueues);
+    const auto fresh = freshSamples_.load(), encoded = encodeSamples_.load();
+    root["pipeline"] = {
+        {"fresh_frames", freshFrames_.load()}, {"protect_audio", protectAudio_.load()},
+        {"adaptive_bitrate", adaptiveBitrate_.load()}, {"adaptive_target_kbps", adaptiveTarget_.load()},
+        {"combined_keyframe_requests", combinedRequests_.load()},
+        {"fresh_samples", fresh}, {"encode_samples", encoded},
+        {"capture_to_worker_ms", fresh ? frameWaitUs_.load() * 0.001 / fresh : 0},
+        {"encode_ms", encoded ? encodeUs_.load() * 0.001 / encoded : 0}
+    };
     root["peers"] = nlohmann::json::array();
     for (const auto &peerSnapshot : roomQualitySnapshot.peers) {
         const auto &peer = peerSnapshot.peer;
@@ -2633,6 +2672,13 @@ std::string VersusApp::buildDiagnosticsJson() const {
             {"stats_continuous", peer->statsContinuous.load(std::memory_order_relaxed)},
             {"selected_ice_path", selectedIcePath}
         };
+        item["transport"]["video_kbps"] = videoTransport.videoKbps;
+        item["transport"]["repair_percent"] = videoTransport.repairPercent;
+        item["transport"]["repairs_limited"] = videoTransport.repairsLimited;
+        item["transport"]["congested"] = videoTransport.congested;
+        item["transport"]["fec_negotiated"] = videoTransport.fecNegotiated;
+        item["transport"]["fec_active"] = videoTransport.fecActive;
+        item["transport"]["fec_packets"] = videoTransport.fecPackets;
         item["transport"]["video_retransmissions"] = videoTransport.retransmissions;
         if (videoTransport.rttMs >= 0) item["transport"]["video_rtt_ms"] = videoTransport.rttMs;
         if (videoTransport.lossPercent >= 0) item["transport"]["video_loss_percent"] = videoTransport.lossPercent;
@@ -2686,6 +2732,18 @@ std::string VersusApp::buildDiagnosticsJson() const {
             {"retransmitted_packets", status.retransmitted}, {"repair_cache_misses", status.repairMisses},
             {"audio_codec", audioEnabled ? (external->usesPcmInput() ? "AAC" : "Opus") : "none"},
             {"configured_aac_bitrate_kbps", config.aacBitrateKbps}};
+        if (status.localTest) {
+            root["output"]["protocol"] = "local-test";
+            root["output"]["destination"] = "Local decoder";
+            root["stream_test"] = {
+                {"decoded_frames", status.decodedVideo}, {"decoded_fps", status.decodedFps},
+                {"output_to_decode_ms", status.decodeDelayMs}, {"audio_enabled", audioEnabled},
+                {"decoded_audio_packets", status.decodedAudio}, {"audio_peak", status.decodedPeak},
+                {"audio_silent", audioEnabled && status.decodedAudio && status.decodedPeak < 0.0001},
+                {"media_decoded", status.state == output::State::Live && status.decodedVideo >= 2 &&
+                    (!audioEnabled || status.decodedAudio > 0)}
+            };
+        }
     }
     return root.dump(2);
 }
@@ -3818,6 +3876,8 @@ void VersusApp::setupSignalingCallbacks() {
         peerConfig.audioChannels = audioOutputChannels_.load(std::memory_order_relaxed);
         peerConfig.pcmAudio = pcmAudio_.load(std::memory_order_relaxed);
         peerConfig.audioRed = audioRed_.load(std::memory_order_relaxed);
+        peerConfig.protectAudio = lifecycleState.startOptions.protectAudio;
+        peerConfig.videoFec = lifecycleState.startOptions.videoFec;
         peerConfig.videoPacing = lifecycleState.startOptions.videoPacing;
         // Reserve the optional alpha transceiver in the first offer. Adding it
         // behind an already-negotiated data m-line and then rebuilding a fresh
@@ -3938,11 +3998,13 @@ void VersusApp::setupSignalingCallbacks() {
             }
             if (videoStateSnapshot().config.packedAlpha &&
                 peerPtr->packedAlphaReadyGeneration.load(std::memory_order_relaxed) != clientTransportGeneration) return;
-            spdlog::info("[App] Browser requested keyframe via PLI/FIR");
-            pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
-            lastKeyframeSendMs_.store(0, std::memory_order_relaxed);
-
             const int64_t nowMs = steadyNowMs();
+            if (admitViewerKeyframe(nowMs)) {
+                spdlog::info("[App] Browser requested keyframe via PLI/FIR");
+                pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                lastKeyframeSendMs_.store(0, std::memory_order_relaxed);
+            }
+
             const int64_t windowStartMs = pliWindowStartMs_.load(std::memory_order_relaxed);
             if (windowStartMs == 0 || (nowMs - windowStartMs) > 10000) {
                 pliWindowStartMs_.store(nowMs, std::memory_order_relaxed);
@@ -6124,7 +6186,7 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
     const bool requestKeyframe = (msg.contains("keyframe") ? jsonBoolLike(msg["keyframe"], false) : false) ||
                                  (msg.contains("requestKeyframe") ? jsonBoolLike(msg["requestKeyframe"], false) : false) ||
                                  action == "forcekeyframe";
-    if (requestKeyframe) {
+    if (requestKeyframe && admitViewerKeyframe(steadyNowMs())) {
         pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
     }
 
@@ -6542,6 +6604,66 @@ void VersusApp::recordPeerVideoSendFailure(PeerSession &peer, webrtc::VideoSendF
     }
 }
 
+// Only unsolicited viewer requests share a cooldown. Initial joins, source
+// changes and transport recovery still request immediate keyframes.
+bool VersusApp::admitViewerKeyframe(int64_t nowMs) {
+    if (!protectAudio_) return true;
+    auto previous = lastViewerRequestMs_.load();
+    if ((!previous || nowMs - previous >= 250) &&
+        lastViewerRequestMs_.compare_exchange_strong(previous, nowMs)) return true;
+    ++combinedRequests_;
+    return false;
+}
+
+void VersusApp::adjustVideoRateLocked(const std::vector<std::shared_ptr<PeerSession>> &peers,
+                                      int64_t nowMs) {
+    const int ceiling = videoConfig_.bitrate;
+    if (adaptiveRevision_ != videoEncoder_.configurationRevision()) {
+        adaptiveRevision_ = videoEncoder_.configurationRevision();
+        adaptiveTarget_ = 0;
+        clearSeconds_ = congestedSeconds_ = 0;
+    }
+    if (peers.empty() || nowMs < nextRateSampleMs_ || adaptiveTarget_ < 0) return;
+    if (nowMs - nextRateSampleMs_ > 1500) {
+        clearSeconds_ = congestedSeconds_ = 0;
+        // After a gap, start the next viewer at the configured quality.
+        if (adaptiveTarget_ > 0 && adaptiveTarget_ < ceiling && videoEncoder_.tryLiveBitrate(ceiling))
+            adaptiveTarget_ = 0;
+    }
+    nextRateSampleMs_ = nowMs + 1000;
+    if (videoConfig_.codec != video::VideoCodec::H264 || videoConfig_.enableAlpha || videoConfig_.packedAlpha) {
+        adaptiveTarget_ = -1;
+        return;
+    }
+    // One shared HQ encoder. A single struggling receiver must not pull
+    // down a healthy viewer. Never block an encode waiting on negotiation.
+    bool allCongested = true;
+    for (const auto &peer : peers) {
+        std::unique_lock lock(peer->clientOperationMutex, std::try_to_lock);
+        if (!lock || !peer->client) { clearSeconds_ = congestedSeconds_ = 0; return; }
+        const auto stats = peer->client->videoTransportStats();
+        if (!stats.sampled) { clearSeconds_ = congestedSeconds_ = 0; return; }
+        allCongested &= stats.congested;
+    }
+    congestedSeconds_ = allCongested ? congestedSeconds_ + 1 : 0;
+    clearSeconds_ = allCongested ? 0 : clearSeconds_ + 1;
+    const int current = adaptiveTarget_ > 0 ? adaptiveTarget_.load() : ceiling;
+    int next = current;
+    if (congestedSeconds_ >= 2) {
+        next = std::max(std::max(1, ceiling / 3), current * 4 / 5);
+        congestedSeconds_ = 0;
+    } else if (clearSeconds_ >= 5) {
+        next = std::min(ceiling, current + std::max(1, ceiling / 10));
+        clearSeconds_ = 2;
+    }
+    if (next == current) return;
+    if (videoEncoder_.tryLiveBitrate(next)) {
+        adaptiveTarget_ = next == ceiling ? 0 : next;
+    } else if (current == ceiling) {
+        adaptiveTarget_ = -1;
+    }
+}
+
 bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                                         bool forceKeyframe,
                                         int64_t outputTimestamp) {
@@ -6701,6 +6823,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         }
     }
 
+    if (adaptiveBitrate_) adjustVideoRateLocked(hqPeers, nowMs);
     bool requestKeyframe = forceKeyframe || pendingGlobalKeyframe_.exchange(false, std::memory_order_relaxed);
 
     video::EncodedPacket hqPacket;
@@ -6829,6 +6952,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         hqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - encodeStart)
                                  .count();
+        encodeUs_ += std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - encodeStart).count();
+        ++encodeSamples_;
         video::EncodeFailureKind encodeFailureKind = videoEncoder_.lastEncodeFailureKind();
         if (!encodeOk && encodeFailureKind == video::EncodeFailureKind::None) {
             encodeFailureKind = video::EncodeFailureKind::Timeout;
@@ -7243,7 +7369,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         packet.data = hqPacket.data;
         packet.pts = hqPacket.sourceTimestamp;
         packet.isKeyframe = hqPacket.isKeyframe;
-        packet.pacingBitrateKbps = videoConfig_.bitrate;
+        packet.pacingBitrateKbps = adaptiveTarget_ > 0 ? adaptiveTarget_.load() : videoConfig_.bitrate;
         if (externalVideo) {
             if (external->sendVideo(packet, primaryFrameWidth, primaryFrameHeight)) {
                 sentAny = true; videoBytesSentThisCall += packet.data.size();
@@ -7651,6 +7777,7 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
     const video::EncoderConfig config = videoStateSnapshot().config;
     compositeAlphaBackground(frame, config);
 
+    frame.published100ns = outputFrameTimestamp100ns(std::chrono::steady_clock::now());
     detail::FrameTrace::instance().record("capture", &frame, 0);
 
     const auto sharedFrame = std::make_shared<const video::CapturedFrame>(std::move(frame));
@@ -7658,7 +7785,7 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
     {
         std::lock_guard<std::mutex> notifyLock(encodeNotifyMutex_);
         std::lock_guard<std::mutex> lock(latestVideoFrameMutex_);
-        if (pendingVideoFrames_.size() >= 2) {
+        while (pendingVideoFrames_.size() >= (freshFrames_ ? 1u : 2u)) {
             pendingVideoFrames_.pop_front();
             videoFramesDropped_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -8283,6 +8410,7 @@ void VersusApp::startEncodeThread() {
             const auto frameInterval = outputFrameInterval(
                 std::max(1, videoState.config.frameRate));
             auto scheduledFrameDue = nextFrameDue;
+            std::chrono::nanoseconds phaseAdvance{};
             std::shared_ptr<const video::CapturedFrame> frame;
             frameWaiter.waitUntil(scheduledFrameDue);
             {
@@ -8320,6 +8448,18 @@ void VersusApp::startEncodeThread() {
                 } else {
                     frame = std::move(pendingVideoFrames_.front());
                     pendingVideoFrames_.pop_front();
+                    const auto age = outputFrameTimestamp100ns(Clock::now()) - frame->published100ns;
+                    if (age >= 0 && age < 100000000) {
+                        frameWaitUs_ += age / 10;
+                        ++freshSamples_;
+                        // Move the next slot toward a regularly arriving source
+                        // in small steps. Keep current PTS and cached repeats on
+                        // their existing clock, including after encoder stalls.
+                        if (freshFrames_ && age > 20000 && age < frameInterval.count() / 100) {
+                            phaseAdvance = std::min(frameInterval / 12,
+                                std::chrono::nanoseconds((age - 20000) * 100));
+                        }
+                    }
                 }
                 encodeFrameReady_ = !pendingVideoFrames_.empty();
             }
@@ -8376,6 +8516,9 @@ void VersusApp::startEncodeThread() {
             // must not be followed by a backlog of stale scheduled frames.
             nextFrameDue = outputFrameDeadlineAfterEncode(
                 scheduledFrameDue, Clock::now(), frameInterval);
+            if (phaseAdvance.count() && nextFrameDue == scheduledFrameDue + frameInterval) {
+                nextFrameDue -= std::chrono::duration_cast<Clock::duration>(phaseAdvance);
+            }
         }
         spdlog::info("[EncodeThread] Stopped");
     });

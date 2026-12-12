@@ -15,6 +15,10 @@
 #include <QAccessible>
 #include <QApplication>
 #include <QClipboard>
+#include <QDialog>
+#include <QInputDialog>
+#include <QTableWidget>
+#include <QHeaderView>
 #include <QColorDialog>
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -1038,6 +1042,10 @@ void MainWindow::loadPersistedSettings() {
     }
     roomModeLqPreference_ =
         settings.value("stream/roomModeLqEnabled", true).toBool();
+    freshFramesCheck_->setChecked(settings.value("stream/freshFrames", false).toBool());
+    protectAudioCheck_->setChecked(settings.value("stream/protectAudio", false).toBool());
+    adaptiveBitrateCheck_->setChecked(settings.value("stream/adaptiveBitrate", false).toBool());
+    videoFecCheck_->setChecked(settings.value("stream/videoFec", false).toBool());
     videoPacingCheck_->setChecked(settings.value("stream/videoPacing", false).toBool());
     if (remoteControlTokenInput_) {
         remoteControlTokenInput_->setText(settings.value("control/token").toString());
@@ -1200,6 +1208,10 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("stream/label", labelInput_ ? labelInput_->text() : QString());
     settings.setValue("stream/maxViewers", viewerLimitSpin_ ? viewerLimitSpin_->value() : 10);
     settings.setValue("stream/roomModeLqEnabled", roomModeLqPreference_);
+    settings.setValue("stream/freshFrames", freshFramesCheck_->isChecked());
+    settings.setValue("stream/protectAudio", protectAudioCheck_->isChecked());
+    settings.setValue("stream/adaptiveBitrate", adaptiveBitrateCheck_->isChecked());
+    settings.setValue("stream/videoFec", videoFecCheck_->isChecked());
     settings.setValue("stream/videoPacing", videoPacingCheck_->isChecked());
     settings.setValue("ui/advancedVisible", advancedToggle_ ? advancedToggle_->isChecked() : false);
     settings.setValue("ui/minimizeToTrayOnClose", minimizeToTrayOnClose_);
@@ -1408,6 +1420,10 @@ void MainWindow::connectPersistedSettingSignals() {
     if (viewerLimitSpin_) {
         connect(viewerLimitSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
     }
+    connect(freshFramesCheck_, &QCheckBox::toggled, this, saveNow);
+    connect(protectAudioCheck_, &QCheckBox::toggled, this, saveNow);
+    connect(adaptiveBitrateCheck_, &QCheckBox::toggled, this, saveNow);
+    connect(videoFecCheck_, &QCheckBox::toggled, this, saveNow);
     connect(videoPacingCheck_, &QCheckBox::toggled, this, saveNow);
     if (roomModeLqCheck_) {
         connect(roomModeLqCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
@@ -1537,7 +1553,18 @@ void MainWindow::setupMenuBar() {
         requestQuit();
     });
 
+    profilesMenu_ = menuBar()->addMenu("&Profiles");
+    profilesMenu_->setEnabled(runtimeOptions_.persistedSettingsEnabled);
+    connect(profilesMenu_, &QMenu::aboutToShow, this, &MainWindow::rebuildProfilesMenu);
+
     auto *viewMenu = menuBar()->addMenu("&View");
+    compactAction_ = viewMenu->addAction("Compact live view");
+    viewersAction_ = viewMenu->addAction("Viewer statistics");
+    compactAction_->setEnabled(false);
+    viewersAction_->setEnabled(false);
+    connect(compactAction_, &QAction::triggered, this, [this] { showLivePanel(false); });
+    connect(viewersAction_, &QAction::triggered, this, [this] { showLivePanel(true); });
+    viewMenu->addSeparator();
     auto *refreshAction = viewMenu->addAction("Refresh Windows");
     connect(refreshAction, &QAction::triggered, this, [this]() {
         onRefreshWindows();
@@ -2309,6 +2336,22 @@ void MainWindow::setupUI() {
     ffmpegOptionsInput_->setEnabled(false);
     advancedForm->addRow("FFmpeg Options", ffmpegOptionsInput_);
 
+    freshFramesCheck_ = new QCheckBox("Prefer newest frame", this);
+    freshFramesCheck_->setObjectName("freshFramesCheck");
+    freshFramesCheck_->setToolTip("Skip older queued frames to reduce capture delay. Motion may be less smooth.");
+    advancedForm->addRow(freshFramesCheck_);
+    protectAudioCheck_ = new QCheckBox("Protect audio", this);
+    protectAudioCheck_->setObjectName("protectAudioCheck");
+    protectAudioCheck_->setToolTip("Limit video repairs and combine repeated keyframe requests to leave more bandwidth for audio.");
+    advancedForm->addRow(protectAudioCheck_);
+    adaptiveBitrateCheck_ = new QCheckBox("Adaptive bitrate", this);
+    adaptiveBitrateCheck_->setObjectName("adaptiveBitrateCheck");
+    adaptiveBitrateCheck_->setToolTip("Reduce video bitrate when all high quality viewers have sustained congestion. Requires a compatible Windows H.264 encoder.");
+    advancedForm->addRow(adaptiveBitrateCheck_);
+    videoFecCheck_ = new QCheckBox("Video FEC", this);
+    videoFecCheck_->setObjectName("videoFecCheck");
+    videoFecCheck_->setToolTip("Add recovery packets for H.264 viewers with light packet loss. Uses extra upload bandwidth.");
+    advancedForm->addRow(videoFecCheck_);
     videoPacingCheck_ = new QCheckBox("Video pacing", this);
     videoPacingCheck_->setObjectName("videoPacingCheck");
     videoPacingCheck_->setToolTip("Spread packets from large frames over a few milliseconds to reduce bursts "
@@ -2346,6 +2389,12 @@ void MainWindow::setupUI() {
     // GO LIVE button
     auto *buttonLayout = new QHBoxLayout();
     buttonLayout->addStretch();
+
+    testStreamButton_ = new QPushButton("Test stream", this);
+    testStreamButton_->setObjectName("testStreamButton");
+    testStreamButton_->setToolTip("Check video and audio locally for eight seconds without publishing.");
+    connect(testStreamButton_, &QPushButton::clicked, this, [this] { togglePublishing(true); });
+    buttonLayout->addWidget(testStreamButton_);
 
     goLiveButton_ = new QPushButton("GO LIVE", this);
     goLiveButton_->setObjectName("goLiveButton");
@@ -2847,6 +2896,14 @@ void MainWindow::applyDarkTheme() {
             color: #708399;
             border: 1px solid #3c4c5b;
         }
+        QPushButton#testStreamButton:enabled {
+            background-color: %3;
+            color: %2;
+            border-color: #50667b;
+        }
+        QPushButton#testStreamButton:hover:enabled, QPushButton#testStreamButton:focus:enabled {
+            border-color: %4;
+        }
         QPushButton#goLiveButton {
             font-size: 14px;
         }
@@ -3241,6 +3298,10 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     options.label = labelInput_ ? labelInput_->text().toStdString() : std::string();
     options.maxViewers = viewerLimitSpin_ ? viewerLimitSpin_->value() : 10;
     options.roomModeLqEnabled = roomModeLqPreference_;
+    options.freshFrames = options.output.protocol == output::Protocol::VdoNinja && freshFramesCheck_->isChecked();
+    options.protectAudio = options.output.protocol == output::Protocol::VdoNinja && protectAudioCheck_->isChecked();
+    options.adaptiveBitrate = options.output.protocol == output::Protocol::VdoNinja && adaptiveBitrateCheck_->isEnabled() && adaptiveBitrateCheck_->isChecked();
+    options.videoFec = options.output.protocol == output::Protocol::VdoNinja && videoFecCheck_->isEnabled() && videoFecCheck_->isChecked();
     options.videoPacing = options.output.protocol == output::Protocol::VdoNinja && videoPacingCheck_->isChecked();
     options.iceMode = iceModeFromUiValue(
         iceModeSelect_ ? iceModeSelect_->currentData().toString() : QString("all"));
@@ -3256,7 +3317,169 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     return options;
 }
 
+void MainWindow::rebuildProfilesMenu() {
+    profilesMenu_->clear();
+    // Only media settings belong to a profile. Keep the selected source,
+    // microphone, destination, credentials and local executable paths intact.
+    const QList<QComboBox *> choices{fpsSelect_, cameraResolutionSelect_, cameraFpsSelect_,
+        bitrateSelect_, encoderSelect_, codecSelect_, audioChannelsSelect_, audioCodecSelect_};
+    const QList<QSpinBox *> numbers{customBitrateSpin_, audioBitrateSpin_, primaryAudioGainSpin_,
+        microphoneAudioGainSpin_};
+    const QList<QCheckBox *> switches{audioLimiterCheck_, audioRedCheck_, freshFramesCheck_,
+        protectAudioCheck_, adaptiveBitrateCheck_, videoFecCheck_, videoPacingCheck_};
+    auto profiles = makeUiSettings().value("streamProfiles").toMap();
+    auto *save = profilesMenu_->addAction("Save current settings...");
+    connect(save, &QAction::triggered, this, [this, choices, numbers, switches, profiles]() mutable {
+        const auto resolution = canonicalResolution(resolutionSelect_->currentText());
+        if (resolution.isEmpty()) { updateStatus("Enter a valid resolution first.", "error"); return; }
+        const auto name = QInputDialog::getText(this, "Save stream profile", "Profile name").trimmed();
+        if (name.isEmpty() || !configControlsEnabled_) return;
+        if (profiles.contains(name) && QMessageBox::question(this, "Replace profile",
+                "Replace the saved settings for this profile?", QMessageBox::Yes | QMessageBox::No,
+                QMessageBox::No) != QMessageBox::Yes) return;
+        QVariantMap values;
+        values.insert("resolution", resolution);
+        for (auto *box : choices) values.insert(box->objectName(), box->currentData());
+        for (auto *spin : numbers) values.insert(spin->objectName(), spin->value());
+        for (auto *box : switches) values.insert(box->objectName(), box->isChecked());
+        profiles.insert(name, values);
+        makeUiSettings().setValue("streamProfiles", profiles);
+        updateStatus("Stream profile saved", "ready");
+    });
+    if (profiles.isEmpty()) return;
+    profilesMenu_->addSeparator();
+    for (auto it = profiles.cbegin(); it != profiles.cend(); ++it) {
+        const auto values = it.value().toMap();
+        auto *action = profilesMenu_->addAction(QString(it.key()).replace("&", "&&"));
+        connect(action, &QAction::triggered, this, [this, choices, numbers, switches, values] {
+            if (!configControlsEnabled_) return;
+            const auto resolution = canonicalResolution(values.value("resolution").toString());
+            if (resolution.isEmpty()) return;
+            loadingPersistedSettings_ = true;
+            restoreComboByData(resolutionSelect_, resolution);
+            resolutionSelect_->setEditText(resolution);
+            for (auto *box : choices) restoreComboByData(box, values.value(box->objectName()));
+            for (auto *spin : numbers)
+                spin->setValue(values.value(spin->objectName(), spin->value()).toInt());
+            for (auto *box : switches)
+                box->setChecked(values.value(box->objectName(), box->isChecked()).toBool());
+            syncCodecUiState();
+            updateAudioEncodingControls();
+            loadingPersistedSettings_ = false;
+            savePersistedSettings();
+            updateStatus("Stream profile loaded", "ready");
+        });
+    }
+    profilesMenu_->addSeparator();
+    auto *remove = profilesMenu_->addAction("Delete profile...");
+    connect(remove, &QAction::triggered, this, [this, profiles]() mutable {
+        const auto name = QInputDialog::getItem(this, "Delete stream profile", "Delete profile",
+                                                profiles.keys(), 0, false);
+        if (!name.isEmpty() && configControlsEnabled_) {
+            profiles.remove(name);
+            makeUiSettings().setValue("streamProfiles", profiles);
+            updateStatus("Stream profile deleted", "ready");
+        }
+    });
+}
+
+void MainWindow::showLivePanel(bool details) {
+    if (!isLive_ || stopInProgress_ || !core_ || testingLocally_) return;
+    const auto name = details ? "viewerPanel" : "compactLivePanel";
+    if (auto *existing = findChild<QDialog *>(name)) {
+        existing->raise();
+        existing->activateWindow();
+        return;
+    }
+    auto *panel = new QDialog(this, Qt::Window | Qt::WindowCloseButtonHint | Qt::WindowTitleHint);
+    panel->setObjectName(name);
+    panel->setAttribute(Qt::WA_DeleteOnClose);
+    panel->setWindowTitle(details ? "Viewer statistics" : "Game Capture");
+    auto *layout = new QVBoxLayout(panel);
+    auto *label = new QLabel(panel);
+    label->setTextFormat(Qt::PlainText);
+    layout->addWidget(label);
+    QTableWidget *table = nullptr;
+    if (details) {
+        table = new QTableWidget(0, 8, panel);
+        table->setHorizontalHeaderLabels({"Viewer", "Path", "kbps", "RTT ms", "Loss %", "Resent", "FEC", "Pace ms"});
+        table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+        table->verticalHeader()->hide();
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->setSelectionBehavior(QAbstractItemView::SelectRows);
+        layout->addWidget(table);
+        panel->resize(760, 250);
+    } else {
+        auto *buttons = new QHBoxLayout;
+        layout->addLayout(buttons);
+        auto *full = new QPushButton("Full view", panel);
+        buttons->addWidget(full);
+        connect(full, &QPushButton::clicked, panel, &QDialog::close);
+        if (copyShareLinkAction_->isEnabled()) {
+            auto *copy = new QPushButton("Copy link", panel);
+            buttons->addWidget(copy);
+            connect(copy, &QPushButton::clicked, copyShareLinkAction_, &QAction::trigger);
+        }
+        if (microphoneMuteButton_->isEnabled()) {
+            auto *mute = new QPushButton(microphoneMuteButton_->text(), panel);
+            buttons->addWidget(mute);
+            connect(mute, &QPushButton::clicked, microphoneMuteButton_, &QPushButton::click);
+            connect(microphoneMuteButton_, &QPushButton::toggled, mute, [mute](bool muted) {
+                mute->setText(muted ? "Unmute" : "Mute");
+            });
+        }
+        auto *stop = new QPushButton("Stop", panel);
+        stop->setStyleSheet(QString("background: %1; color: white;").arg(COLOR_RED));
+        buttons->addWidget(stop);
+        connect(stop, &QPushButton::clicked, this, [this, panel] { panel->close(); requestStop(); });
+        connect(panel, &QDialog::finished, this, [this] { show(); raise(); });
+    }
+    auto refresh = [this, panel, label, table, session = startOpId_] {
+        if (!isLive_ || stopInProgress_ || session != startOpId_) { panel->close(); return; }
+        const auto metrics = core_->getStreamMetrics();
+        const auto state = core_->isExternalOutput() ? QString::fromStdString(core_->getOutputStatus().message) :
+            metrics.activeVideoPeers == 1 ? QString("1 video viewer") : QString("%1 video viewers").arg(metrics.activeVideoPeers);
+        label->setText(QString("%1   |   %2 fps   |   %3 kbps")
+            .arg(state).arg(metrics.frameRate, 0, 'f', 1).arg(metrics.videoBitrateKbps, 0, 'f', 0));
+        if (!table) return;
+        const auto data = QJsonDocument::fromJson(QByteArray::fromStdString(core_->buildDiagnosticsJson())).object();
+        const auto peers = data["peers"].toArray();
+        table->setRowCount(peers.size());
+        int row = 0;
+        for (const auto &value : peers) {
+            const auto peer = value.toObject();
+            const auto t = peer["transport"].toObject();
+            auto number = [](QJsonValue v, int digits = 0) {
+                return v.isDouble() ? QString::number(v.toDouble(), 'f', digits) : QString("-");
+            };
+            const auto id = peer["uuid"].toString();
+            const auto viewer = peer["peer_label"].toString().trimmed();
+            const QStringList fields{viewer.isEmpty() ? id.left(8) : viewer, t["selected_ice_path"].toString(),
+                number(t["video_kbps"]), number(t["video_rtt_ms"], 1), number(t["video_loss_percent"], 1),
+                number(t["video_retransmissions"]), t["fec_negotiated"].toBool() ? number(t["fec_packets"]) : "-",
+                number(t["video_pacing"].toObject()["mean_delay_ms"], 1)};
+            for (int col = 0; col < fields.size(); ++col) {
+                if (!table->item(row, col)) table->setItem(row, col, new QTableWidgetItem());
+                table->item(row, col)->setText(fields[col]);
+                if (col >= 2) table->item(row, col)->setTextAlignment(Qt::AlignCenter);
+            }
+            table->item(row, 0)->setToolTip(id.toHtmlEscaped());
+            ++row;
+        }
+    };
+    auto *timer = new QTimer(panel);
+    connect(timer, &QTimer::timeout, panel, refresh);
+    timer->start(1000);
+    refresh();
+    panel->show();
+    if (!details) hide();
+}
+
 void MainWindow::onGoLiveClicked() {
+    togglePublishing(false);
+}
+
+void MainWindow::togglePublishing(bool localTest) {
     if (!core_) {
         return;
     }
@@ -3311,7 +3534,10 @@ void MainWindow::onGoLiveClicked() {
                     self->previewTimer_->start();
                 }
 
-                self->updateStatus("Stopped", "idle");
+                if (self->testingLocally_) {
+                    self->updateStatus(self->localTestReport_.isEmpty() ? "Local test cancelled" : self->localTestReport_, "idle");
+                    self->testingLocally_ = false;
+                } else self->updateStatus("Stopped", "idle");
                 if (self->shareLabel_) {
                     self->shareLabel_->clear();
                 }
@@ -3484,7 +3710,7 @@ void MainWindow::onGoLiveClicked() {
             muxedOutput || codecUsesExternalFfmpeg(config.codec) || config.forceFfmpegNvenc || config.enableAlpha ||
             (config.explicitEncoderSelection && (config.preferredHardware == versus::video::HardwareEncoder::QuickSync || config.preferredHardware == versus::video::HardwareEncoder::AMF));
 
-        const QString streamTargetRaw = externalOutput ? QString() : streamIdInput_->text().trimmed();
+        const QString streamTargetRaw = (externalOutput || localTest) ? QString() : streamIdInput_->text().trimmed();
         const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);
         if (!streamTargetRaw.isEmpty() && !parsedTarget.valid) {
             updateStatus("Invalid stream target URL", "error");
@@ -3496,7 +3722,13 @@ void MainWindow::onGoLiveClicked() {
             resolvedStreamId = streamTargetRaw;
         }
 
-        versus::app::StartOptions options = buildStartOptionsFromUi();
+        if (localTest && (pcmAudio || config.enableAlpha || config.packedAlpha)) {
+            updateStatus("For a local check, turn off alpha and select Opus.", "error");
+            return;
+        }
+        versus::app::StartOptions options = localTest ? app::StartOptions{} : buildStartOptionsFromUi();
+        options.testStream = localTest;
+        if (localTest) options.freshFrames = !externalOutput && freshFramesCheck_->isChecked();
         const auto outputError = output::validateConfig(options.output);
         if (!outputError.empty()) { updateStatus(QString::fromStdString(outputError), "error"); return; }
 
@@ -3512,6 +3744,8 @@ void MainWindow::onGoLiveClicked() {
 
         reconnectNoticeActive_ = false;
         startInProgress_ = true;
+        testingLocally_ = localTest;
+        localTestReport_.clear();
         forceQuitEnabled_ = false;
         const quint64 startOpId = ++startOpId_;
         updateStatus("Starting...", "connecting");
@@ -3649,6 +3883,30 @@ void MainWindow::onGoLiveClicked() {
                 }
 
                 self->isLive_ = true;
+                if (self->testingLocally_) {
+                    QTimer::singleShot(8000, self, [self, startOpId] {
+                        if (!self || self->startOpId_ != startOpId || !self->testingLocally_ ||
+                            !self->isLive_ || self->stopInProgress_) return;
+                        const auto status = self->core_->getOutputStatus();
+                        const auto data = QJsonDocument::fromJson(
+                            QByteArray::fromStdString(self->core_->buildDiagnosticsJson())).object();
+                        const auto result = data["stream_test"].toObject();
+                        const auto audio = !result["audio_enabled"].toBool() ? "Audio off" :
+                            !status.decodedAudio ? "No audio decoded" :
+                            result["audio_silent"].toBool() ? "Silent audio" : "Audio detected";
+                        if (status.state == output::State::Error) {
+                            self->localTestReport_ = QString::fromStdString(status.message);
+                        } else if (status.decodedVideo < 2) {
+                            self->localTestReport_ = "Local test failed. No continuous video decoded.";
+                        } else {
+                            self->localTestReport_ = QString("Local test   %1 fps   |   %2 ms encode   |   %3 ms to decode   |   %4")
+                                .arg(status.decodedFps, 0, 'f', 1)
+                                .arg(data["pipeline"].toObject()["encode_ms"].toDouble(), 0, 'f', 1)
+                                .arg(status.decodeDelayMs, 0, 'f', 0).arg(audio);
+                        }
+                        self->requestStop();
+                    });
+                }
                 self->reconnectNoticeActive_ = false;
                 if (self->statsTimer_) {
                     self->statsTimer_->start();
@@ -3658,7 +3916,8 @@ void MainWindow::onGoLiveClicked() {
                 }
                 self->setConfigControlsEnabled(false);
 
-                self->updateStatus(self->core_->isExternalOutput() ? "Connecting to output..." : "LIVE",
+                self->updateStatus(self->testingLocally_ ? "Testing locally..." :
+                    self->core_->isExternalOutput() ? "Connecting to output..." : "LIVE",
                     self->core_->isExternalOutput() ? "connecting" : "live");
                 self->refreshPublisherCameraPreview();
 
@@ -3700,7 +3959,7 @@ void MainWindow::onGoLiveClicked() {
                 }
 
                 if (self->trayIcon_) {
-                    self->updateTrayLiveIndicator(true);
+                    self->updateTrayLiveIndicator(!self->testingLocally_);
                 }
 
                 const QString activeEncoder = QString::fromStdString(self->core_->getVideoEncoderName());
@@ -3765,6 +4024,11 @@ void MainWindow::updateGoLiveButton() {
         return;
     }
 
+    const bool running = isLive_ && !stopInProgress_ && !testingLocally_;
+    if (compactAction_) compactAction_->setEnabled(running);
+    if (viewersAction_) viewersAction_->setEnabled(running && core_ && !core_->isExternalOutput());
+    testStreamButton_->setVisible(!isLive_ && !startInProgress_ && !stopInProgress_);
+    testStreamButton_->setEnabled(!selectedWindowId_.isEmpty() && platform::capabilities().canPublish());
     if (startInProgress_) {
         goLiveButton_->setText("STARTING...");
         goLiveButton_->setAccessibleName("Starting stream");
@@ -3808,7 +4072,7 @@ void MainWindow::updateGoLiveButton() {
     }
 
     if (isLive_) {
-        goLiveButton_->setText("STOP");
+        goLiveButton_->setText(testingLocally_ ? "CANCEL TEST" : "STOP");
         goLiveButton_->setAccessibleName("Stop streaming");
         goLiveButton_->setAccessibleDescription("Stop the active stream.");
         goLiveButton_->setToolTip("Stop streaming");
@@ -4078,6 +4342,7 @@ void MainWindow::updateOutputControls() {
         ? "Share a game or app window with VDO.Ninja."
         : "Send a game or app window to your streaming server.");
     for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_, videoPacingCheck_,
+            freshFramesCheck_, protectAudioCheck_, adaptiveBitrateCheck_, videoFecCheck_,
              remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_, alphaTransportSelect_})
         setFormRowVisible(advancedForm_, field, vdo);
 #ifdef __APPLE__
@@ -4239,6 +4504,13 @@ void MainWindow::syncCodecUiState() {
         }
     }
     const bool alphaWorkflowEnabled = alphaWorkflowSelected || browserAlphaEffectiveForSelectedCodec();
+    const bool ordinaryH264 = !externalOutput && selectedCodec == video::VideoCodec::H264 && !alphaWorkflowEnabled;
+    videoFecCheck_->setEnabled(configControlsEnabled_ && ordinaryH264);
+#ifdef _WIN32
+    adaptiveBitrateCheck_->setEnabled(configControlsEnabled_ && ordinaryH264 && !enableFfmpegFields);
+#else
+    setFormRowVisible(advancedForm_, adaptiveBitrateCheck_, false);
+#endif
 #ifdef __APPLE__
     const bool supportsBackground = !sourceModeSelect_ || sourceModeSelect_->currentData().toString() == "window" ||
          sourceModeSelect_->currentData().toString() == "syphon";
@@ -4638,6 +4910,12 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
     }
     if (core_ && core_->isExternalOutput()) {
         const auto status = core_->getOutputStatus();
+        if (status.localTest) {
+            if (connectionHealthLabel_) connectionHealthLabel_->setText("Local test");
+            if (connectionMediaLabel_) connectionMediaLabel_->setText(
+                QString("%1 frames decoded   |   %2 audio packets").arg(status.decodedVideo).arg(status.decodedAudio));
+            return;
+        }
         const auto config = outputConfigFromUi();
         if (connectionHealthLabel_) connectionHealthLabel_->setText(QString::fromStdString(output::destinationLabel(config)) +
             QString(" | Reconnects: %1 | Queued: %2 KiB").arg(status.reconnects).arg(status.queuedBytes / 1024));
@@ -4661,6 +4939,7 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
 
     if (resetDefaultsAction_) {
         resetDefaultsAction_->setEnabled(enabled && runtimeOptions_.persistedSettingsEnabled);
+        profilesMenu_->setEnabled(enabled && runtimeOptions_.persistedSettingsEnabled);
     }
 
     if (windowListWidget_) {
@@ -4717,6 +4996,10 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     if (bitrateSelect_) {
         bitrateSelect_->setEnabled(enabled);
     }
+    freshFramesCheck_->setEnabled(enabled);
+    protectAudioCheck_->setEnabled(enabled);
+    adaptiveBitrateCheck_->setEnabled(enabled);
+    videoFecCheck_->setEnabled(enabled);
     videoPacingCheck_->setEnabled(enabled);
     if (customBitrateSpin_) {
         const bool customBitrateSelected = bitrateSelect_ && bitrateSelect_->currentData().toInt() <= 0;

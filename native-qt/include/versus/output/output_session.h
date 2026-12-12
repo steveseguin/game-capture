@@ -39,6 +39,8 @@ struct MediaConfig {
     bool audioEnabled = true;
     webrtc::IceMode iceMode = webrtc::IceMode::All;
     std::string ffmpegPath;
+    // Non-empty only for an isolated decoder session, never a destination.
+    std::string localCodec;
 };
 
 enum class State { Stopped, Connecting, Live, Reconnecting, Error };
@@ -51,6 +53,9 @@ struct Status {
     int64_t receiverReportAgeMs = -1, receiverReportTimeoutMs = 0;
     uint64_t receiverReports = 0;
     std::string icePath;
+    bool localTest = false;
+    uint64_t decodedVideo = 0, decodedAudio = 0;
+    double decodedFps = 0, decodeDelayMs = 0, decodedPeak = 0;
     int videoPlayoutMs = 0;
     bool videoNack = false, videoPli = false, videoRtx = false;
     uint64_t retransmitted = 0, repairMisses = 0;

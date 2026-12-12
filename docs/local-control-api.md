@@ -222,6 +222,12 @@ state are unknown rather than evidence that an encoder is missing.
 
 For VDO.Ninja, `peers[].transport` includes the count of primary video packets resent (`video_retransmissions`). Recent receiver reports supply `video_rtt_ms` and `video_loss_percent` for the latest reported interval. Unavailable measurements are omitted. A receiver can report zero loss after successful repairs.
 
+Compare `video_kbps` (packetized video before pacing), `repair_percent` (requested repairs per 100 video packets) and `congested` across viewers. The window is about one second. `repairs_limited` counts skipped retransmissions. `fec_negotiated` identifies compatible viewers and `fec_packets` counts parity packets sent.
+
+`pipeline` reports average `capture_to_worker_ms` for fresh frames and `encode_ms` for the main encoder. A positive `adaptive_target_kbps` overrides the configured target. Zero means no override and -1 means live adjustment is unavailable.
+
+Use `--headless --output=local-test` with a source and `--diagnostics-out=PATH` for a private check. Read `stream_test` for decoded frames, audio activity and delay from the scheduled video slot to local decode. This mode exits automatically without publishing.
+
 When `video.video_pacing` is on, each peer's `transport.video_pacing` shows the current queue in bytes, packets released, packets scheduled for later delivery, mean and maximum queue delay in milliseconds, largest encoded frame in bytes and failures. Counters reset when the transport is replaced. Queue delay excludes network transit and playback buffering.
 
 `video.send_failures` retains its existing meaning: an attempted video send

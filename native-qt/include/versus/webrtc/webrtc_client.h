@@ -77,6 +77,7 @@ struct PeerConfig {
     int videoWidth = 1920;
     int videoHeight = 1080;
     int videoFps = 60;
+    bool protectAudio = false, videoFec = false;
     bool videoPacing = false;
 };
 
@@ -89,7 +90,10 @@ struct VideoPacingStats {
 struct VideoTransportStats {
     VideoPacingStats pacing;
     double rttMs = -1, lossPercent = -1;
-    uint64_t retransmissions = 0;
+    uint64_t retransmissions = 0, repairsLimited = 0, fecPackets = 0;
+    int videoKbps = 0;
+    double repairPercent = 0;
+    bool congested = false, sampled = false, fecNegotiated = false, fecActive = false;
 };
 
 enum class ConnectionState {
