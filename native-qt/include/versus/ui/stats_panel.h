@@ -8,14 +8,16 @@ namespace versus::ui {
 
 struct StreamStats {
     double videoBitrate = 0.0;   // kbps
+    bool videoBitrateIsTarget = false;
     bool audioBitrateIsTarget = false;
     double audioBitrate = 0.0;   // kbps
     double frameRate = 0.0;      // fps
+    bool frameRateIsTarget = false;
     int width = 0;
     int height = 0;
     std::string codec;
     std::string encoder;
-    double rtt = 0.0;            // ms
+    double rtt = -1.0;           // ms, negative when unavailable
     int packetsLost = 0;
 };
 

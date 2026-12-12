@@ -79,10 +79,12 @@ void StatsPanel::setupUI() {
 }
 
 void StatsPanel::updateStats(const StreamStats &stats) {
-    videoBitrateValue_->setText(QString::number(static_cast<int>(stats.videoBitrate)) + " kbps");
-    audioBitrateValue_->setText(QString::number(static_cast<int>(stats.audioBitrate)) +
+    videoBitrateValue_->setText(QString::number(stats.videoBitrate, 'f', 0) +
+        (stats.videoBitrateIsTarget ? " kbps target" : " kbps"));
+    audioBitrateValue_->setText(QString::number(stats.audioBitrate, 'f', 0) +
         (stats.audioBitrateIsTarget ? " kbps target" : " kbps"));
-    frameRateValue_->setText(QString::number(stats.frameRate, 'f', 1) + " fps");
+    frameRateValue_->setText(QString::number(stats.frameRate, 'f', 1) +
+        (stats.frameRateIsTarget ? " fps target" : " fps"));
     resolutionValue_->setText(QString::number(stats.width) + "x" + QString::number(stats.height));
     codecValue_->setText(QString::fromStdString(stats.codec));
     encoderValue_->setText(QString::fromStdString(stats.encoder));
@@ -96,8 +98,7 @@ void StatsPanel::clear() {
     resolutionValue_->setText("-");
     codecValue_->setText("-");
     encoderValue_->setText("-");
-    rttValue_->setText("-");
-    rttValue_->setStyleSheet("");
+    updateRttColor(-1);
 }
 
 void StatsPanel::updateRttColor(double rtt) {
@@ -120,7 +121,7 @@ void StatsPanel::updateRttColor(double rtt) {
         severity = "Good";
     }
     rttValue_->setText(QString("%1 ms (%2)")
-        .arg(static_cast<int>(rtt))
+        .arg(rtt < 1.0 ? QStringLiteral("<1") : QString::number(rtt, 'f', 0))
         .arg(severity));
     rttValue_->setAccessibleDescription(QString("Network latency is %1.").arg(severity));
     rttValue_->setStyleSheet(QString("color: %1;").arg(color));

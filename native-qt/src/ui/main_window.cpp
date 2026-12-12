@@ -2983,10 +2983,10 @@ void MainWindow::refreshWindowList() {
             windowListWidget_->setHeaderText("Select Spout2 Sender:");
             windowListWidget_->setEmptyText(
                 "No Spout2 senders detected. Enable Spout output in the avatar app, keep it running, then Refresh.");
-            auto senders = core_->listSpoutSenders();
-            windowListWidget_->setWindowList(senders);
+            spoutSenders_ = core_->listSpoutSenders();
+            windowListWidget_->setWindowList(spoutSenders_);
             if (selectedWindowId_.isEmpty()) {
-                updateStatus(senders.empty() ? "Waiting for Spout2 sender" : "Select a Spout2 sender", "idle");
+                updateStatus(spoutSenders_.empty() ? "Waiting for Spout2 sender" : "Select a Spout2 sender", "idle");
             }
         } else if (sourceMode == "camera") {
             windowListWidget_->setSpoutModeEnabled(false);
@@ -3919,7 +3919,8 @@ void MainWindow::onStatsTimer() {
         StreamStats stats;
         const auto metrics = core_->getStreamMetrics();
         const auto health = core_->getConnectionHealth();
-        stats.videoBitrate = metrics.videoBitrateKbps > 0.0 ? metrics.videoBitrateKbps : selectedBitrateKbps();
+        stats.videoBitrateIsTarget = metrics.videoBitrateKbps <= 0.0;
+        stats.videoBitrate = stats.videoBitrateIsTarget ? selectedBitrateKbps() : metrics.videoBitrateKbps;
         stats.audioBitrate = metrics.audioBitrateKbps > 0.0 ? metrics.audioBitrateKbps : 0.0;
         if (core_->isExternalOutput()) {
             const auto state = core_->getOutputStatus();
@@ -3931,7 +3932,8 @@ void MainWindow::onStatsTimer() {
                 stats.audioBitrate = stats.audioBitrateIsTarget ? aacBitrateSpin_->value() : 0;
             }
         }
-        stats.frameRate = metrics.frameRate > 0.0 ? metrics.frameRate : fpsSelect_->currentData().toInt();
+        stats.frameRateIsTarget = metrics.frameRate <= 0.0;
+        stats.frameRate = stats.frameRateIsTarget ? fpsSelect_->currentData().toInt() : metrics.frameRate;
 #ifdef __APPLE__
         if (core_->getSourceHealth().suspended) {
             updateStatus("Window capture paused. Restore the source window to resume video.", "connecting");
@@ -3998,7 +4000,11 @@ void MainWindow::onStatsTimer() {
             microphoneAudioLevelLabel_,
             showAdditionalMicLevel ? core_->getAdditionalAudioLevelRms() : 0.0f,
             showAdditionalMicLevel ? core_->getAdditionalAudioPeak() : 0.0f);
-        refreshPublisherCameraPreview();
+        if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "spout") {
+            refreshSelectedWindowPreview();
+        } else {
+            refreshPublisherCameraPreview();
+        }
     } else {
         resetOperatorHealthUi();
     }
@@ -4795,6 +4801,7 @@ void MainWindow::refreshSelectedWindowPreview() {
     // Texture previews contain instructions. Let Qt expose their current text
     // to assistive technology and retain the image label for thumbnail previews.
     const bool texturePreview = sourceMode == "spout" || sourceMode == "syphon";
+    previewLabel_->setWordWrap(sourceMode == "spout");
     previewLabel_->setAccessibleName(texturePreview ? QString() : QStringLiteral("Selected source preview"));
     if (selectedWindowId_.isEmpty()) {
         previewLabel_->setPixmap(QPixmap());
@@ -4882,21 +4889,35 @@ void MainWindow::refreshSelectedWindowPreview() {
     }
 #endif
     if (sourceMode == "spout") {
-        previewLabel_->setPixmap(QPixmap());
         QStringList lines;
         lines << "Spout2 sender selected" << selectedWindowId_;
         if (core_) {
-            const auto senders = core_->listSpoutSenders();
-            const auto match = std::find_if(senders.begin(), senders.end(), [this](const auto &sender) {
-                return QString::fromStdString(sender.id) == selectedWindowId_;
-            });
-            if (match != senders.end() && match->width > 0 && match->height > 0) {
-                lines << QString("%1x%2").arg(match->width).arg(match->height);
-            }
             const auto sourceHealth = core_->getSourceHealth();
-            if (sourceHealth.mode == versus::app::VideoSourceMode::Spout &&
+            const bool hasFrame = sourceHealth.mode == versus::app::VideoSourceMode::Spout &&
                 QString::fromStdString(sourceHealth.sourceId) == selectedWindowId_ &&
-                sourceHealth.hasFrame) {
+                sourceHealth.hasFrame;
+            // Source discovery pauses while live. Keep the selected row and preview in sync.
+            if (isLive_ && hasFrame) {
+                lines << QString("%1x%2").arg(sourceHealth.width).arg(sourceHealth.height);
+                for (auto &sender : spoutSenders_) {
+                    if (sender.id != sourceHealth.sourceId) continue;
+                    if (sender.width != sourceHealth.width || sender.height != sourceHealth.height) {
+                        sender.width = sourceHealth.width;
+                        sender.height = sourceHealth.height;
+                        windowListWidget_->setWindowList(spoutSenders_);
+                    }
+                    break;
+                }
+            } else if (!isLive_) {
+                const auto senders = core_->listSpoutSenders();
+                const auto match = std::find_if(senders.begin(), senders.end(), [this](const auto &sender) {
+                    return QString::fromStdString(sender.id) == selectedWindowId_;
+                });
+                if (match != senders.end() && match->width > 0 && match->height > 0) {
+                    lines << QString("%1x%2").arg(match->width).arg(match->height);
+                }
+            }
+            if (hasFrame) {
                 if (sourceHealth.alphaDetected) {
                     lines << "Transparency detected";
                 } else if (sourceHealth.greenBackgroundLikely) {

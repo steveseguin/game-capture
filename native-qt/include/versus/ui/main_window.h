@@ -18,6 +18,7 @@
 #include <QColor>
 #include <QFormLayout>
 #include <QHash>
+#include <vector>
 
 #include "versus/app/versus_app.h"
 #include "versus/ui/window_list_widget.h"
@@ -271,6 +272,7 @@ class MainWindow : public QMainWindow {
     QFuture<void> startFuture_;
     QFuture<void> stopFuture_;
     QString selectedWindowId_;
+    std::vector<versus::video::WindowInfo> spoutSenders_;
     QColor alphaBackgroundColor_ = QColor(0, 255, 0);
 };
 
