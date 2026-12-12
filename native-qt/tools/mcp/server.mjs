@@ -249,6 +249,7 @@ const streamOptions = {
   height: z.number().int().min(240).max(2160).multipleOf(2).default(720),
   fps: z.number().int().min(1).max(120).default(30),
   bitrateKbps: z.number().int().min(250).max(100000).default(6000),
+  videoPacing: z.boolean().optional().describe('Spread video packet bursts on busy connections. May add a few milliseconds of video delay. Off by default.'),
   audio: z.enum(['none', 'selected-window', 'default-output', 'communications-output', 'default-microphone']).default('none'),
   alpha: z.boolean().default(false).describe('OBS native receiver with H.264 or VP9 plus a separate mask.'),
   browserAlpha: z.boolean().default(false).describe('H.264 transparency in a compatible browser or OBS Browser Source.'),
@@ -318,6 +319,7 @@ register('launch', 'Open the app in inspect mode or start a VDO.Ninja stream. Pr
       `--duration-ms=${opts.durationSeconds * 1000}`, ...(opts.alpha ? ['--alpha-workflow'] : []));
     if (opts.source === 'window' && selected?.processId > 0) args.push(`--source-pid=${selected.processId}`);
     if (opts.browserAlpha) args.push('--browser-alpha');
+    if (opts.videoPacing) args.push('--video-pacing');
     if (opts.spoutPremultiplied) args.push('--spout-premultiplied');
   }
   const child = spawn(executable, args, { shell: false, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],

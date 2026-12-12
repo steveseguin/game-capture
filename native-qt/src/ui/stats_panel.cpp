@@ -72,6 +72,7 @@ void StatsPanel::setupUI() {
     rttValue_ = createValue();
     rttValue_->setObjectName("rttValue");
     rttValue_->setAccessibleName("Round-trip network latency");
+    rttValue_->setToolTip("Highest round-trip time from recent viewer video reports.");
     gridLayout->addWidget(rttValue_, row++, 1);
 
     mainLayout->addLayout(gridLayout);
@@ -100,6 +101,12 @@ void StatsPanel::clear() {
 }
 
 void StatsPanel::updateRttColor(double rtt) {
+    if (rtt < 0) {
+        rttValue_->setText("-");
+        rttValue_->setStyleSheet("");
+        rttValue_->setAccessibleDescription("No recent round-trip measurement.");
+        return;
+    }
     QString color;
     QString severity;
     if (rtt > 200) {

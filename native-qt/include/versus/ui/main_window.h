@@ -146,6 +146,7 @@ class MainWindow : public QMainWindow {
     QSpinBox *customBitrateSpin_ = nullptr;
     QSpinBox *viewerLimitSpin_ = nullptr;
     QCheckBox *roomModeLqCheck_ = nullptr;
+    QCheckBox *videoPacingCheck_ = nullptr;
     QLabel *roomModeLqAvailabilityLabel_ = nullptr;
     QComboBox *iceModeSelect_ = nullptr;
     QCheckBox *remoteControlCheck_ = nullptr;

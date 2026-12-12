@@ -47,6 +47,8 @@ Ask your assistant to "Find windows matching OBS. Show me a 720p stream plan wit
 
 The stream defaults to H.264, automatic encoder selection, 1280x720 at 30 fps, 6 Mbps and no audio. `durationSeconds` defaults to one hour and accepts 10 seconds to 24 hours. For transparent video, use `browserAlpha: true` with H.264 up to 1080p60 or `alpha: true` with H.264 or VP9 for the native OBS receiver. Use `spoutPremultiplied: true` only for premultiplied Spout2 input. See the [transparency guide](https://steveseguin.github.io/game-capture/transparency-guide/).
 
+To smooth video bursts, set `videoPacing` to `true` in a plan or launch. It can add a few milliseconds of delay. Use full status to compare [network measurements](local-control-api.md#video-send-diagnostics) under `peers[].transport`.
+
 An omitted password keeps the app's default behavior. The string `"false"` disables it. Stream passwords passed at launch can be visible in local process listings.
 
 ## Inspect or attach

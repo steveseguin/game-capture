@@ -2067,7 +2067,7 @@ void VersusApp::populateSystemResourceUsage(ConnectionHealth &health) const {
 #endif
 }
 
-webrtc::SelectedIcePath VersusApp::selectedIcePathSnapshot() const {
+webrtc::SelectedIcePath VersusApp::selectedIcePathSnapshot(ConnectionHealth *health) const {
     std::vector<std::shared_ptr<PeerSession>> peers;
     {
         std::lock_guard<std::mutex> lock(peerSessionsMutex_);
@@ -2101,6 +2101,14 @@ webrtc::SelectedIcePath VersusApp::selectedIcePathSnapshot() const {
             continue;
         }
         const webrtc::SelectedIcePath candidate = peer->client->selectedIcePath();
+        if (health) {
+            const auto video = peer->client->videoTransportStats();
+            health->videoRttMs = std::max(health->videoRttMs, video.rttMs);
+            health->videoLossPercent = std::max(health->videoLossPercent, video.lossPercent);
+            health->videoRetransmissions += video.retransmissions;
+            if (video.pacing.packets)
+                health->pacingDelayMs = std::max(health->pacingDelayMs, video.pacing.meanDelayMs);
+        }
         if (rank(candidate) > rank(selected)) {
             selected = candidate;
         }
@@ -2157,7 +2165,7 @@ ConnectionHealth VersusApp::getConnectionHealth() const {
     if (health.peerCount <= 0) {
         health.candidatePath = "No peers";
     } else {
-        health.candidatePath = webrtc::selectedIcePathName(selectedIcePathSnapshot());
+        health.candidatePath = webrtc::selectedIcePathName(selectedIcePathSnapshot(&health));
     }
     return health;
 }
@@ -2227,6 +2235,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
     std::string diagnosticsStreamId;
     bool diagnosticsPasswordSet = false;
     bool diagnosticsPasswordDisabled = false;
+    bool diagnosticsVideoPacing = false;
     int diagnosticsRemoteControlTokenLength = 0;
     AudioSourceMode diagnosticsAudioSourceMode = AudioSourceMode::None;
     bool diagnosticsIncludeMicrophone = false;
@@ -2234,6 +2243,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
     {
         std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
         diagnosticsServer = startOptions_.server;
+        diagnosticsVideoPacing = startOptions_.videoPacing;
         diagnosticsStreamId = streamId_;
         diagnosticsPasswordSet = !password_.empty();
         diagnosticsPasswordDisabled = password_ == "false" || password_ == "0" || password_ == "off";
@@ -2333,6 +2343,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"configured_height", videoState.config.height},
         {"configured_fps", videoState.config.frameRate},
         {"configured_bitrate_kbps", videoState.config.bitrate},
+        {"video_pacing", diagnosticsVideoPacing},
         {"configured_codec", videoCodecName(roomQualitySnapshot.codec)},
         {"active_codec", videoState.codecName},
         {"requested_encoder", videoState.requestedEncoderMode},
@@ -2529,6 +2540,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         uint64_t activeTransportGeneration = 0;
         uint64_t clientTransportGeneration = 0;
         std::string selectedIcePath;
+        webrtc::VideoTransportStats videoTransport;
         {
             std::lock_guard<std::mutex> lock(peer->negotiationMutex);
             bufferedLocalCandidateCount = static_cast<int>(peer->pendingCandidates.size());
@@ -2545,6 +2557,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
             std::lock_guard<std::recursive_mutex> clientLock(peer->clientOperationMutex);
             if (peer->client) {
                 livePath = peer->client->selectedIcePath();
+                videoTransport = peer->client->videoTransportStats();
             }
             std::lock_guard<std::mutex> lock(peer->diagnosticsMutex);
             if (livePath != webrtc::SelectedIcePath::Unknown) {
@@ -2620,6 +2633,18 @@ std::string VersusApp::buildDiagnosticsJson() const {
             {"stats_continuous", peer->statsContinuous.load(std::memory_order_relaxed)},
             {"selected_ice_path", selectedIcePath}
         };
+        item["transport"]["video_retransmissions"] = videoTransport.retransmissions;
+        if (videoTransport.rttMs >= 0) item["transport"]["video_rtt_ms"] = videoTransport.rttMs;
+        if (videoTransport.lossPercent >= 0) item["transport"]["video_loss_percent"] = videoTransport.lossPercent;
+        if (diagnosticsVideoPacing) {
+            const auto &pacing = videoTransport.pacing;
+            item["transport"]["video_pacing"] = {
+                {"packets", pacing.packets}, {"delayed_packets", pacing.delayedPackets},
+                {"queued_bytes", pacing.queuedBytes}, {"largest_frame_bytes", pacing.largestFrameBytes},
+                {"mean_delay_ms", pacing.meanDelayMs}, {"max_delay_ms", pacing.maxDelayMs},
+                {"failures", pacing.failures}
+            };
+        }
         item["controls"] = {
             {"rejected_control_count", peer->rejectedControlCount.load(std::memory_order_relaxed)}
         };
@@ -3793,6 +3818,7 @@ void VersusApp::setupSignalingCallbacks() {
         peerConfig.audioChannels = audioOutputChannels_.load(std::memory_order_relaxed);
         peerConfig.pcmAudio = pcmAudio_.load(std::memory_order_relaxed);
         peerConfig.audioRed = audioRed_.load(std::memory_order_relaxed);
+        peerConfig.videoPacing = lifecycleState.startOptions.videoPacing;
         // Reserve the optional alpha transceiver in the first offer. Adding it
         // behind an already-negotiated data m-line and then rebuilding a fresh
         // libdatachannel transport would reorder the m-lines on ICE recovery.
@@ -6502,7 +6528,13 @@ void VersusApp::handlePeerDataMessage(const std::shared_ptr<PeerSession> &peer, 
     }
 }
 
-void VersusApp::recordPeerVideoSendFailure(webrtc::VideoSendFailure reason) {
+void VersusApp::recordPeerVideoSendFailure(PeerSession &peer, webrtc::VideoSendFailure reason) {
+    // A paced viewer can miss a reference frame. Ask once while it drains,
+    // then resume only at a keyframe without repeatedly forcing all viewers.
+    if (reason == webrtc::VideoSendFailure::PacerFailed &&
+        !peer.waitingForKeyframe.exchange(true, std::memory_order_relaxed)) {
+        pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+    }
     videoSendFailures_.fetch_add(1, std::memory_order_relaxed);
     const auto index = static_cast<size_t>(reason);
     if (index > 0 && index < peerVideoSendFailures_.size()) {
@@ -7211,6 +7243,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         packet.data = hqPacket.data;
         packet.pts = hqPacket.sourceTimestamp;
         packet.isKeyframe = hqPacket.isKeyframe;
+        packet.pacingBitrateKbps = videoConfig_.bitrate;
         if (externalVideo) {
             if (external->sendVideo(packet, primaryFrameWidth, primaryFrameHeight)) {
                 sentAny = true; videoBytesSentThisCall += packet.data.size();
@@ -7249,6 +7282,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             advanceMonotonic(peer->lastVideoWirePtsReserved, packet.pts);
             webrtc::VideoSendFailure failure = webrtc::VideoSendFailure::None;
             if (peer->client->sendVideo(packet, &failure)) {
+                ++packet.pacingSlot;
                 detail::FrameTrace::instance().record("sent", nullptr, hqPacket.sourceTimestamp);
                 sentAny = true;
                 videoBytesSentThisCall += packet.data.size();
@@ -7263,7 +7297,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                     peer->waitingForKeyframe.store(false, std::memory_order_relaxed);
                 }
             } else {
-                recordPeerVideoSendFailure(failure);
+                recordPeerVideoSendFailure(*peer, failure);
             }
         }
 
@@ -7357,10 +7391,12 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         alphaPacket.data = pair.alpha.packet.data;
         alphaPacket.pts = pair.transportPts;
         alphaPacket.isKeyframe = pair.alpha.packet.isKeyframe;
+        alphaPacket.pacingBitrateKbps = videoConfig_.bitrate;
         webrtc::EncodedVideoPacket primaryPacket;
         primaryPacket.data = pair.primary.packet.data;
         primaryPacket.pts = pair.transportPts;
         primaryPacket.isKeyframe = pair.primary.packet.isKeyframe;
+        primaryPacket.pacingBitrateKbps = videoConfig_.bitrate;
 
         for (const auto &peer : hqPeers) {
             if (!peer || !peer->client ||
@@ -7430,6 +7466,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             if (!result.admitted) {
                 continue;
             }
+            ++alphaPacket.pacingSlot;
+            ++primaryPacket.pacingSlot;
             if (!result.alphaSent) {
                 alphaSendFailures_.fetch_add(1, std::memory_order_relaxed);
                 advanceMonotonic(
@@ -7446,7 +7484,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             peer->videoBytesSent.fetch_add(alphaPacket.data.size(), std::memory_order_relaxed);
             alphaPacketsSent_.fetch_add(1, std::memory_order_relaxed);
             if (!result.primarySent) {
-                recordPeerVideoSendFailure(primaryFailure);
+                recordPeerVideoSendFailure(*peer, primaryFailure);
                 advanceMonotonic(
                     peer->alphaSourceCutoffTimestamp,
                     pair.primary.packet.sourceTimestamp);
@@ -7484,6 +7522,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         packet.data = lqPacket.data;
         packet.pts = lqPacket.sourceTimestamp;
         packet.isKeyframe = lqPacket.isKeyframe;
+        packet.pacingBitrateKbps = kLqBitrateKbps;
         for (const auto &peer : lqPeers) {
             if (!peer || !peer->client) {
                 continue;
@@ -7508,6 +7547,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             advanceMonotonic(peer->lastVideoWirePtsReserved, packet.pts);
             webrtc::VideoSendFailure failure = webrtc::VideoSendFailure::None;
             if (peer->client->sendVideo(packet, &failure)) {
+                ++packet.pacingSlot;
                 sentAny = true;
                 videoBytesSentThisCall += packet.data.size();
                 primaryPtsSentThisCall.push_back(packet.pts);
@@ -7523,7 +7563,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                     peer->waitingForKeyframe.store(false, std::memory_order_relaxed);
                 }
             } else {
-                recordPeerVideoSendFailure(failure);
+                recordPeerVideoSendFailure(*peer, failure);
             }
         }
     }

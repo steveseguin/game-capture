@@ -15,8 +15,9 @@ class CaptureSrReporter final : public rtc::MediaHandler {
   public:
     CaptureSrReporter(std::shared_ptr<rtc::RtpPacketizationConfig> config,
                       std::shared_ptr<MediaClock> clock,
-                      std::shared_ptr<ReceiverFeedback> feedback = {})
-        : config_(std::move(config)), clock_(std::move(clock)), feedback_(std::move(feedback)) {}
+                      std::shared_ptr<ReceiverFeedback> feedback = {}, bool primaryVideo = false)
+        : config_(std::move(config)), clock_(std::move(clock)), feedback_(std::move(feedback)),
+          primaryVideo_(primaryVideo) {}
 
     void incoming(rtc::message_vector &messages, const rtc::message_callback &) override {
         if (!feedback_) return;
@@ -33,7 +34,14 @@ class CaptureSrReporter final : public rtc::MediaHandler {
                         const auto *block = header + 8 + i * 24;
                         const uint32_t ssrc = (uint32_t(block[0]) << 24) | (uint32_t(block[1]) << 16) |
                             (uint32_t(block[2]) << 8) | block[3];
-                        if (ssrc == config_->ssrc) { feedback_->received(); break; }
+                        if (ssrc != config_->ssrc) continue;
+                        if (primaryVideo_) {
+                            const auto arrival = static_cast<uint32_t>(clock_->ntpTimestamp(mediaTime100ns()) >> 16);
+                            feedback_->received(block, arrival);
+                        } else {
+                            feedback_->received();
+                        }
+                        break;
                     }
                 }
                 offset += size;
@@ -76,6 +84,7 @@ class CaptureSrReporter final : public rtc::MediaHandler {
     std::shared_ptr<rtc::RtpPacketizationConfig> config_;
     std::shared_ptr<MediaClock> clock_;
     std::shared_ptr<ReceiverFeedback> feedback_;
+    const bool primaryVideo_;
     uint32_t packets_ = 0, octets_ = 0;
     int64_t lastReport_ = 0;
 };

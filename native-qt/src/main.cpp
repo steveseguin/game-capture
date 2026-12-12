@@ -243,6 +243,7 @@ int main(int argc, char *argv[]) {
     int maxViewers = 10;
     bool remoteControlEnabled = false;
     bool roomModeLqEnabled = true;
+    bool videoPacing = false;
     std::string remoteControlToken;
     bool alphaWorkflowEnabled = false;
     bool browserAlphaEnabled = false;
@@ -489,6 +490,8 @@ int main(int argc, char *argv[]) {
             remoteControlEnabled = true;
         } else if (arg == "--disable-room-lq") {
             roomModeLqEnabled = false;
+        } else if (arg == "--video-pacing") {
+            videoPacing = true;
         } else if (arg.find("--remote-token=") == 0) {
             remoteControlToken = arg.substr(15);
         } else if (arg == "--include-microphone" || arg == "--include-mic") {
@@ -1059,6 +1062,7 @@ int main(int argc, char *argv[]) {
         options.remoteControlEnabled = remoteControlEnabled;
         options.remoteControlToken = remoteControlToken;
         options.roomModeLqEnabled = roomModeLqEnabled;
+        options.videoPacing = videoPacing && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.iceMode = iceMode;
         if (outputConfig.protocol != versus::output::Protocol::VdoNinja) {
             options.streamId.clear(); options.room.clear(); options.password.clear();

@@ -95,6 +95,8 @@ struct StreamMetrics {
 };
 
 struct ConnectionHealth {
+    double videoRttMs = -1, videoLossPercent = -1, pacingDelayMs = -1;
+    uint64_t videoRetransmissions = 0;
     std::string iceMode;
     std::string candidatePath;
     int resolvedIceServers = 0;
@@ -171,6 +173,7 @@ struct StartOptions {
     bool remoteControlEnabled = false;
     std::string remoteControlToken;
     webrtc::IceMode iceMode = webrtc::IceMode::All;
+    bool videoPacing = false;
 };
 
 class VersusApp {
@@ -469,7 +472,7 @@ class VersusApp {
     bool ensureLqEncoderInitializedLocked();
     void shutdownLqEncoderLocked();
     bool isControlMessageAuthorized(const std::shared_ptr<PeerSession> &peer, const std::string &token) const;
-    void recordPeerVideoSendFailure(webrtc::VideoSendFailure reason);
+    void recordPeerVideoSendFailure(PeerSession &peer, webrtc::VideoSendFailure reason);
     bool encodeAndSendVideoFrame(
         const versus::video::CapturedFrame &frame,
         bool forceKeyframe,
@@ -509,7 +512,7 @@ class VersusApp {
     VideoStateSnapshot buildVideoStateSnapshotLocked() const;
     void publishVideoStateSnapshotLocked() const;
     VideoStateSnapshot videoStateSnapshot() const;
-    webrtc::SelectedIcePath selectedIcePathSnapshot() const;
+    webrtc::SelectedIcePath selectedIcePathSnapshot(ConnectionHealth *health = nullptr) const;
     LifecycleStateSnapshot lifecycleStateSnapshot() const;
 
     std::atomic<bool> live_{false};

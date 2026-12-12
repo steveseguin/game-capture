@@ -220,6 +220,10 @@ state are unknown rather than evidence that an encoder is missing.
 
 ## Video send diagnostics
 
+For VDO.Ninja, `peers[].transport` includes the count of primary video packets resent (`video_retransmissions`). Recent receiver reports supply `video_rtt_ms` and `video_loss_percent` for the latest reported interval. Unavailable measurements are omitted. A receiver can report zero loss after successful repairs.
+
+When `video.video_pacing` is on, each peer's `transport.video_pacing` shows the current queue in bytes, packets released, packets scheduled for later delivery, mean and maximum queue delay in milliseconds, largest encoded frame in bytes and failures. Counters reset when the transport is replaced. Queue delay excludes network transit and playback buffering.
+
 `video.send_failures` retains its existing meaning: an attempted video send
 returned false, including when its viewer closed during encoding. It includes
 both peer sends and external-output failures; it is not a packet-loss count.

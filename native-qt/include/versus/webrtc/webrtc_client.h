@@ -17,6 +17,8 @@ struct EncodedVideoPacket {
     std::vector<uint8_t> data;
     int64_t pts = 0;
     bool isKeyframe = false;
+    int pacingBitrateKbps = 0;
+    unsigned pacingSlot = 0;
 };
 
 // Local send admission/failure diagnostics, not a signaling protocol field.
@@ -75,6 +77,19 @@ struct PeerConfig {
     int videoWidth = 1920;
     int videoHeight = 1080;
     int videoFps = 60;
+    bool videoPacing = false;
+};
+
+struct VideoPacingStats {
+    uint64_t packets = 0, delayedPackets = 0, failures = 0;
+    uint64_t queuedBytes = 0, largestFrameBytes = 0;
+    double meanDelayMs = 0, maxDelayMs = 0;
+};
+
+struct VideoTransportStats {
+    VideoPacingStats pacing;
+    double rttMs = -1, lossPercent = -1;
+    uint64_t retransmissions = 0;
 };
 
 enum class ConnectionState {
@@ -168,6 +183,7 @@ class WebRtcClient {
     bool hasConfiguredAudioTrack() const;
     SelectedIcePath selectedIcePath() const;
     ReceiverFeedbackStatus receiverFeedback() const;
+    VideoTransportStats videoTransportStats() const;
 
   private:
     friend class WebRtcClientTestAccess;

@@ -1038,6 +1038,7 @@ void MainWindow::loadPersistedSettings() {
     }
     roomModeLqPreference_ =
         settings.value("stream/roomModeLqEnabled", true).toBool();
+    videoPacingCheck_->setChecked(settings.value("stream/videoPacing", false).toBool());
     if (remoteControlTokenInput_) {
         remoteControlTokenInput_->setText(settings.value("control/token").toString());
     }
@@ -1199,6 +1200,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("stream/label", labelInput_ ? labelInput_->text() : QString());
     settings.setValue("stream/maxViewers", viewerLimitSpin_ ? viewerLimitSpin_->value() : 10);
     settings.setValue("stream/roomModeLqEnabled", roomModeLqPreference_);
+    settings.setValue("stream/videoPacing", videoPacingCheck_->isChecked());
     settings.setValue("ui/advancedVisible", advancedToggle_ ? advancedToggle_->isChecked() : false);
     settings.setValue("ui/minimizeToTrayOnClose", minimizeToTrayOnClose_);
     const auto resolution = canonicalResolution(resolutionSelect_ ? resolutionSelect_->currentText() : QString("1280x720"));
@@ -1406,6 +1408,7 @@ void MainWindow::connectPersistedSettingSignals() {
     if (viewerLimitSpin_) {
         connect(viewerLimitSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
     }
+    connect(videoPacingCheck_, &QCheckBox::toggled, this, saveNow);
     if (roomModeLqCheck_) {
         connect(roomModeLqCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
             roomModeLqPreference_ = checked;
@@ -1994,6 +1997,12 @@ void MainWindow::setupUI() {
     customBitrateSpin_->setEnabled(false);
     installSpinWheelGuard(customBitrateSpin_);
     advancedForm->addRow("Custom Bitrate", customBitrateSpin_);
+
+    videoPacingCheck_ = new QCheckBox("Video pacing", this);
+    videoPacingCheck_->setObjectName("videoPacingCheck");
+    videoPacingCheck_->setToolTip("Spread packets from large frames over a few milliseconds to reduce bursts "
+                                  "on busy connections. May add a little video delay.");
+    advancedForm->addRow(videoPacingCheck_);
 
     viewerLimitSpin_ = new QSpinBox(this);
     viewerLimitSpin_->setObjectName("viewerLimitSpin");
@@ -3232,6 +3241,7 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     options.label = labelInput_ ? labelInput_->text().toStdString() : std::string();
     options.maxViewers = viewerLimitSpin_ ? viewerLimitSpin_->value() : 10;
     options.roomModeLqEnabled = roomModeLqPreference_;
+    options.videoPacing = options.output.protocol == output::Protocol::VdoNinja && videoPacingCheck_->isChecked();
     options.iceMode = iceModeFromUiValue(
         iceModeSelect_ ? iceModeSelect_->currentData().toString() : QString("all"));
     options.remoteControlEnabled = remoteControlCheck_ ? remoteControlCheck_->isChecked() : false;
@@ -3941,7 +3951,7 @@ void MainWindow::onStatsTimer() {
         } else {
             stats.encoder = encoderName;
         }
-        stats.rtt = 0;
+        stats.rtt = health.videoRttMs;
 
         if (encoderStatusLabel_) {
             const QString requestedEncoder = QString::fromStdString(
@@ -4061,7 +4071,7 @@ void MainWindow::updateOutputControls() {
     if (heroSubtitle_) heroSubtitle_->setText(vdo
         ? "Share a game or app window with VDO.Ninja."
         : "Send a game or app window to your streaming server.");
-    for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_,
+    for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_, videoPacingCheck_,
              remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_, alphaTransportSelect_})
         setFormRowVisible(advancedForm_, field, vdo);
 #ifdef __APPLE__
@@ -4524,6 +4534,7 @@ void MainWindow::resetOperatorHealthUi() {
     }
     if (connectionMediaLabel_) {
         connectionMediaLabel_->setText("Codec: - | FPS: - | Resolution: - | Bitrate: -");
+        connectionMediaLabel_->setToolTip({});
         connectionMediaLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     }
     if (systemResourceLabel_) {
@@ -4566,6 +4577,14 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
     }
 
     if (connectionMediaLabel_) {
+        QStringList network;
+        if (health.videoLossPercent >= 0)
+            network << QString("Highest reported video loss %1%").arg(health.videoLossPercent, 0, 'f', 1);
+        if (health.videoLossPercent >= 0 || health.videoRetransmissions)
+            network << QString("Video packets resent %1").arg(health.videoRetransmissions);
+        if (health.pacingDelayMs >= 0)
+            network << QString("Highest average pacing delay %1 ms").arg(health.pacingDelayMs, 0, 'f', 1);
+        connectionMediaLabel_->setToolTip(network.join('\n'));
         const QString codec = QString::fromStdString(health.codec.empty() ? std::string("-") : health.codec);
         const QString resolution = (health.width > 0 && health.height > 0)
             ? QString("%1x%2").arg(health.width).arg(health.height)
@@ -4692,6 +4711,7 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     if (bitrateSelect_) {
         bitrateSelect_->setEnabled(enabled);
     }
+    videoPacingCheck_->setEnabled(enabled);
     if (customBitrateSpin_) {
         const bool customBitrateSelected = bitrateSelect_ && bitrateSelect_->currentData().toInt() <= 0;
         customBitrateSpin_->setEnabled(enabled && customBitrateSelected);

@@ -12,13 +12,38 @@ namespace versus::webrtc {
 // signal. Receivers without reports retain ordinary ICE failure detection.
 class ReceiverFeedback {
   public:
-    void received() {
+    void received(const uint8_t *videoBlock = nullptr, uint32_t arrival = 0) {
         const auto now = mediaTime100ns() / 10000;
         std::lock_guard lock(mutex_);
         if (lastMs_) longestGapMs_ = std::max(longestGapMs_, now - lastMs_);
         else firstMs_ = now;
         lastMs_ = now;
         ++reports_;
+        if (videoBlock) {
+            videoReportMs_ = now;
+            lossPercent_ = videoBlock[4] * (100.0 / 256);
+            // RFC 3550 section 6.4.1. Compact NTP wraps every 65536 seconds.
+            const auto read32 = [](const uint8_t *p) {
+                return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
+            };
+            const uint32_t lastSr = read32(videoBlock + 16);
+            const uint32_t elapsed = arrival - lastSr - read32(videoBlock + 20);
+            rttMs_ = lastSr && elapsed < 10u * 65536 ? elapsed * (1000.0 / 65536) : -1;
+        }
+    }
+    VideoTransportStats videoStats() const {
+        std::lock_guard lock(mutex_);
+        VideoTransportStats result;
+        result.retransmissions = retransmissions_;
+        if (videoReportMs_ && mediaTime100ns() / 10000 - videoReportMs_ < 10000) {
+            result.rttMs = rttMs_;
+            result.lossPercent = lossPercent_;
+        }
+        return result;
+    }
+    void videoRetransmitted() {
+        std::lock_guard lock(mutex_);
+        ++retransmissions_;
     }
     ReceiverFeedbackStatus status() const {
         std::lock_guard lock(mutex_);
@@ -33,5 +58,8 @@ class ReceiverFeedback {
     mutable std::mutex mutex_;
     int64_t firstMs_ = 0, lastMs_ = 0, longestGapMs_ = 0;
     uint64_t reports_ = 0;
+    uint64_t retransmissions_ = 0;
+    int64_t videoReportMs_ = 0;
+    double rttMs_ = -1, lossPercent_ = -1;
 };
 } // namespace versus::webrtc
