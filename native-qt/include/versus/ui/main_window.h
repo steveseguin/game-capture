@@ -112,7 +112,8 @@ class MainWindow : public QMainWindow {
         int width,
         int height,
         int fps,
-        int bitrate) const;
+        int bitrate,
+        const QString &encoderOverride = {}) const;
     versus::app::StartOptions buildStartOptionsFromUi() const;
     QString audioSourceSummaryText() const;
     QString microphoneSourceSummaryText() const;
@@ -231,7 +232,19 @@ class MainWindow : public QMainWindow {
     QLabel *systemResourceLabel_ = nullptr;
     QLabel *connectionIssueLabel_ = nullptr;
     QLabel *encoderStatusLabel_ = nullptr;
-    void togglePublishing(bool localTest);
+    struct StreamTrial {
+        int width, height, fps;
+        QString encoder;
+        QString activeEncoder;
+        double decodedFps = 0, encodeMs = 0, delayMs = 0;
+        bool sustainable = false;
+    };
+    std::vector<StreamTrial> trials_;
+    size_t trialIndex_ = 0;
+    QAction *compareAction_ = nullptr;
+    void prepareComparison(int width, int height, int fps, const QString &encoder, bool camera);
+    void showComparisonResults();
+    void togglePublishing(bool localTest, bool compare = false);
     void rebuildProfilesMenu();
     void showLivePanel(bool details);
     QMenu *profilesMenu_ = nullptr;

@@ -16,6 +16,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QDialog>
+#include <QDialogButtonBox>
 #include <QInputDialog>
 #include <QTableWidget>
 #include <QHeaderView>
@@ -1541,6 +1542,10 @@ void MainWindow::setupMenuBar() {
         QDesktopServices::openUrl(QUrl(shareLink));
     });
 
+    compareAction_ = fileMenu->addAction("&Compare stream settings...");
+    compareAction_->setObjectName("compareStreamSettingsAction");
+    compareAction_->setStatusTip("Test local H.264 performance at several settings without publishing.");
+    connect(compareAction_, &QAction::triggered, this, [this] { togglePublishing(true, true); });
     fileMenu->addSeparator();
     resetDefaultsAction_ = fileMenu->addAction("&Reset to Defaults...");
     resetDefaultsAction_->setObjectName("resetDefaultsAction");
@@ -2354,7 +2359,7 @@ void MainWindow::setupUI() {
     advancedForm->addRow(adaptiveBitrateCheck_);
     viewerFallbackCheck_ = new QCheckBox("Per-viewer quality", this);
     viewerFallbackCheck_->setObjectName("viewerFallbackCheck");
-    viewerFallbackCheck_->setToolTip("Switch struggling direct viewers to 360p H.264 while others stay at full quality. Uses extra CPU.");
+    viewerFallbackCheck_->setToolTip("Switch a struggling H.264 viewer to 360p, even with a single viewer under severe loss. Uses extra CPU.");
     advancedForm->addRow(viewerFallbackCheck_);
     videoFecCheck_ = new QCheckBox("Video FEC", this);
     videoFecCheck_->setObjectName("videoFecCheck");
@@ -3205,7 +3210,9 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
     int width,
     int height,
     int fps,
-    int bitrate) const {
+    int bitrate,
+    const QString &encoderOverride) const {
+    const QString encoderMode = encoderOverride.isEmpty() ? encoderSelect_->currentData().toString() : encoderOverride;
     versus::video::EncoderConfig config;
     config.codec = codecFromUiValue(effectiveCodecValue());
     config.enableAlpha = alphaWorkflowEffectiveForSelectedCodec();
@@ -3246,9 +3253,6 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
         config.alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
     }
 
-    const QString encoderMode = encoderSelect_
-        ? encoderSelect_->currentData().toString()
-        : QString("auto");
     if (encoderMode == "videotoolbox") {
         config.preferredHardware = versus::video::HardwareEncoder::VideoToolbox;
         config.explicitEncoderSelection = true;
@@ -3490,7 +3494,97 @@ void MainWindow::onGoLiveClicked() {
     togglePublishing(false);
 }
 
-void MainWindow::togglePublishing(bool localTest) {
+void MainWindow::prepareComparison(int width, int height, int fps, const QString &encoder, bool camera) {
+    trialIndex_ = 0;
+    trials_ = {{width, height, fps, encoder},
+               {width, height, fps, encoder == "auto" ? "software" : "auto"}};
+    const int lowerFps = std::min(fps, 30);
+    if (fps > lowerFps) trials_.push_back({width, height, lowerFps, "auto"});
+    const double scale = std::min(0.75, 720.0 / std::min(width, height));
+    const int w = int(width * scale) & ~1;
+    const int h = int(height * scale) & ~1;
+    if (w >= 160 && h >= 90 &&
+        (!camera || cameraResolutionSelect_->findData(QString("%1x%2").arg(w).arg(h)) >= 0))
+        trials_.push_back({w, h, lowerFps, "auto"});
+}
+
+void MainWindow::showComparisonResults() {
+    std::vector<StreamTrial> results;
+    results.swap(trials_);
+    const StreamTrial *best = nullptr;
+    QDialog panel(this);
+    panel.setWindowTitle("Compare stream settings");
+    QVBoxLayout layout(&panel);
+    auto *table = new QTableWidget(int(results.size()), 5, &panel);
+    table->setHorizontalHeaderLabels({"Resolution", "Encoder", "FPS / target", "Encode (ms)", "To decode (ms)"});
+    table->verticalHeader()->hide();
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSelectionMode(QAbstractItemView::NoSelection);
+    table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table->setFocusPolicy(Qt::NoFocus);
+    int row = 0;
+    for (const auto &trial : results) {
+        // Candidates run in descending resolution and frame rate. Switch
+        // encoders at equal quality only for a material reduction in work.
+        if (trial.sustainable && (!best ||
+            (trial.width == best->width && trial.height == best->height && trial.fps == best->fps &&
+             trial.encodeMs < best->encodeMs * 0.85 && best->encodeMs - trial.encodeMs >= 0.5)))
+            best = &trial;
+        const QStringList values = {
+            QString("%1x%2").arg(trial.width).arg(trial.height),
+            trial.encoder == "auto" ? "Auto" : trial.encoder == "software" ? "Software" : trial.encoder.toUpper(),
+            QString("%1 / %2").arg(trial.decodedFps, 0, 'f', 1).arg(trial.fps),
+            QString::number(trial.encodeMs, 'f', 1), QString::number(trial.delayMs, 'f', 1)};
+        for (int col = 0; col < values.size(); ++col) {
+            auto *cell = new QTableWidgetItem(values[col]);
+            cell->setTextAlignment(Qt::AlignCenter);
+            if (col == 1) cell->setToolTip(trial.activeEncoder);
+            table->setItem(row, col, cell);
+        }
+        ++row;
+    }
+    if (best) {
+        const int recommended = int(best - results.data());
+        QFont bold = table->font();
+        bold.setBold(true);
+        for (int col = 0; col < table->columnCount(); ++col)
+            table->item(recommended, col)->setFont(bold);
+    }
+    layout.addWidget(table);
+    const bool change = best && best != &results.front();
+    const QString message = !best ? "No setting met the local playback target." :
+        !change ? "Keep your current settings." :
+        QString("Recommended locally: %1x%2 at %3 fps, %4").arg(best->width).arg(best->height)
+            .arg(best->fps).arg(best->encoder);
+    layout.addWidget(new QLabel(message, &panel));
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &panel);
+    if (change) {
+        auto *apply = buttons->addButton("Apply settings", QDialogButtonBox::AcceptRole);
+        apply->setObjectName("applyComparisonButton");
+        apply->setAutoDefault(false);
+    }
+    buttons->button(QDialogButtonBox::Close)->setDefault(true);
+    connect(buttons, &QDialogButtonBox::accepted, &panel, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &panel, &QDialog::reject);
+    layout.addWidget(buttons);
+    panel.resize(610, 145 + int(results.size()) * table->verticalHeader()->defaultSectionSize());
+    updateStatus("Local comparison complete", "idle");
+    if (panel.exec() != QDialog::Accepted || !change) return;
+
+    const bool camera = sourceModeSelect_->currentData().toString() == "camera";
+    const QString resolution = QString("%1x%2").arg(best->width).arg(best->height);
+    loadingPersistedSettings_ = true;
+    restoreComboByData(camera ? cameraResolutionSelect_ : resolutionSelect_, resolution);
+    if (!camera) resolutionSelect_->setEditText(resolution);
+    restoreComboByData(camera ? cameraFpsSelect_ : fpsSelect_, best->fps);
+    restoreComboByData(encoderSelect_, best->encoder);
+    syncCodecUiState();
+    loadingPersistedSettings_ = false;
+    savePersistedSettings();
+    updateStatus("Stream settings applied", "idle");
+}
+
+void MainWindow::togglePublishing(bool localTest, bool compare) {
     if (!core_) {
         return;
     }
@@ -3546,8 +3640,16 @@ void MainWindow::togglePublishing(bool localTest) {
                 }
 
                 if (self->testingLocally_) {
-                    self->updateStatus(self->localTestReport_.isEmpty() ? "Local test cancelled" : self->localTestReport_, "idle");
                     self->testingLocally_ = false;
+                    if (self->localTestReport_.isEmpty() || self->quitRequested_) self->trials_.clear();
+                    if (!self->trials_.empty() && ++self->trialIndex_ < self->trials_.size()) {
+                        self->stopFuture_.waitForFinished();
+                        self->togglePublishing(true);
+                        if (self->startInProgress_) return;
+                        self->trials_.clear();
+                    } else {
+                        self->updateStatus(self->localTestReport_.isEmpty() ? "Local test cancelled" : self->localTestReport_, "idle");
+                    }
                 } else self->updateStatus("Stopped", "idle");
                 if (self->shareLabel_) {
                     self->shareLabel_->clear();
@@ -3594,6 +3696,7 @@ void MainWindow::togglePublishing(bool localTest) {
                     self->goLiveButton_->setEnabled(!self->selectedWindowId_.isEmpty());
                 }
                 self->updateGoLiveButton();
+                if (!self->trials_.empty()) self->showComparisonResults();
                 self->maybeQuitAfterPendingOperations();
             }, Qt::QueuedConnection);
         });
@@ -3626,8 +3729,10 @@ void MainWindow::togglePublishing(bool localTest) {
             : (cameraMode ? 30 : 60);
         const int bitrate = selectedBitrateKbps();
 
-        versus::video::EncoderConfig config =
-            buildEncoderConfigFromUi(width, height, fps, bitrate);
+        const auto *trial = localTest && !trials_.empty() ? &trials_[trialIndex_] : nullptr;
+        const QString encoderMode = trial ? trial->encoder : encoderSelect_->currentData().toString();
+        auto config = buildEncoderConfigFromUi(trial ? trial->width : width, trial ? trial->height : height,
+                                               trial ? trial->fps : fps, bitrate, encoderMode);
         if (config.packedAlpha) {
             // Name the one setting that blocks browser alpha and take the user to it, the same
             // way other Go Live checks report through the status line instead of a modal.
@@ -3671,7 +3776,6 @@ void MainWindow::togglePublishing(bool localTest) {
             spdlog::info("[UI] VP9 selected with alpha background mode; true alpha track is disabled");
         }
 
-        const QString encoderMode = encoderSelect_->currentData().toString();
         const QString codecValue = effectiveCodecValue();
         const QString audioSourceValue = audioSourceSelect_
             ? audioSourceSelect_->currentData().toString()
@@ -3743,7 +3847,14 @@ void MainWindow::togglePublishing(bool localTest) {
         const auto outputError = output::validateConfig(options.output);
         if (!outputError.empty()) { updateStatus(QString::fromStdString(outputError), "error"); return; }
 
-        if (parsedTarget.isUrl) {
+        if (compare) {
+            if (externalOutput || config.codec != video::VideoCodec::H264) {
+                updateStatus("Choose VDO.Ninja and H.264 to compare stream settings.", "error");
+                return;
+            }
+            prepareComparison(width, height, fps, encoderMode, cameraMode);
+        }
+        if (parsedTarget.isUrl && trials_.empty()) {
             streamIdInput_->setText(resolvedStreamId);
             if (roomInput_ && roomInput_->text().trimmed().isEmpty() && !parsedTarget.room.isEmpty()) {
                 roomInput_->setText(parsedTarget.room);
@@ -3878,6 +3989,8 @@ void MainWindow::togglePublishing(bool localTest) {
                 self->startInProgress_ = false;
                 self->forceQuitEnabled_ = false;
                 if (!started) {
+                    self->trials_.clear();
+                    self->testingLocally_ = false;
                     self->isLive_ = false;
                     self->updateStatus(failureStatus.isEmpty() ? "Failed to start stream" : failureStatus, "error");
                     self->setConfigControlsEnabled(true);
@@ -3902,6 +4015,17 @@ void MainWindow::togglePublishing(bool localTest) {
                         const auto data = QJsonDocument::fromJson(
                             QByteArray::fromStdString(self->core_->buildDiagnosticsJson())).object();
                         const auto result = data["stream_test"].toObject();
+                        if (!self->trials_.empty()) {
+                            auto &trial = self->trials_[self->trialIndex_];
+                            const auto video = data["video"].toObject();
+                            trial.activeEncoder = video["active_encoder"].toString();
+                            trial.decodedFps = status.decodedFps;
+                            trial.encodeMs = data["pipeline"].toObject()["encode_ms"].toDouble();
+                            trial.delayMs = status.decodeDelayMs;
+                            trial.sustainable = result["media_decoded"].toBool() &&
+                                result["recommendation"].toObject()["reason"].toString() == "on_target" &&
+                                video["encode_failures"].toInt() == 0 && video["send_failures"].toInt() == 0;
+                        }
                         const auto audio = !result["audio_enabled"].toBool() ? "Audio off" :
                             !status.decodedAudio ? "No audio decoded" :
                             result["audio_silent"].toBool() ? "Silent audio" : "Audio detected";
@@ -3935,7 +4059,9 @@ void MainWindow::togglePublishing(bool localTest) {
                 }
                 self->setConfigControlsEnabled(false);
 
-                self->updateStatus(self->testingLocally_ ? "Testing locally..." :
+                self->updateStatus(!self->trials_.empty() ?
+                    QString("Comparing settings   %1 of %2").arg(self->trialIndex_ + 1).arg(self->trials_.size()) :
+                    self->testingLocally_ ? "Testing locally..." :
                     self->core_->isExternalOutput() ? "Connecting to output..." : "LIVE",
                     self->core_->isExternalOutput() ? "connecting" : "live");
                 self->refreshPublisherCameraPreview();
@@ -4048,6 +4174,7 @@ void MainWindow::updateGoLiveButton() {
     if (viewersAction_) viewersAction_->setEnabled(running && core_ && !core_->isExternalOutput());
     testStreamButton_->setVisible(!isLive_ && !startInProgress_ && !stopInProgress_);
     testStreamButton_->setEnabled(!selectedWindowId_.isEmpty() && platform::capabilities().canPublish());
+    compareAction_->setEnabled(testStreamButton_->isEnabled() && !isLive_ && !startInProgress_ && !stopInProgress_);
     if (startInProgress_) {
         goLiveButton_->setText("STARTING...");
         goLiveButton_->setAccessibleName("Starting stream");
@@ -4207,8 +4334,9 @@ void MainWindow::onStatsTimer() {
         stats.audioBitrate = metrics.audioBitrateKbps > 0.0 ? metrics.audioBitrateKbps : 0.0;
         if (core_->isExternalOutput()) {
             const auto state = core_->getOutputStatus();
-            updateStatus(QString::fromStdString(state.message), state.state == output::State::Live ? "live" :
-                state.state == output::State::Error ? "error" : "connecting");
+            if (trials_.empty() || state.state == output::State::Error)
+                updateStatus(QString::fromStdString(state.message), state.state == output::State::Live ? "live" :
+                    state.state == output::State::Error ? "error" : "connecting");
             const auto protocol = outputConfigFromUi().protocol;
             if (protocol == output::Protocol::Srt || protocol == output::Protocol::Udp || protocol == output::Protocol::Rist || protocol == output::Protocol::Rtmp || output::isRtsp(protocol)) {
                 stats.audioBitrateIsTarget = audioSourceSelect_->currentData().toString() != "none" || includeMicrophoneCheck_->isChecked();

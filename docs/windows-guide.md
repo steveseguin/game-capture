@@ -11,6 +11,8 @@ Detailed setup and troubleshooting for the stable Windows app. For downloads and
 
 Use **Test stream** to check your source privately for eight seconds. It decodes video and Opus on this PC and reports frame rate, encoding time, local delay and audio activity. The suggested settings reflect local performance. Turn off transparency for this check. To check the connection too, open the viewer link after going live.
 
+For VDO.Ninja with H.264 and Opus, choose **File > Compare stream settings** to try different encoders, frame rates and resolutions locally. Keep the source moving. Each check takes eight seconds. Review the results and select **Apply settings** to use a recommendation. The bitrate stays the same.
+
 Save reusable resolution, bitrate, encoder, audio and delivery settings under **Profiles**. Loading a profile keeps your selected source, microphone and destination. While live, use **View > Compact live view** for controls or **View > Viewer statistics** to compare connections.
 
 While streaming, capture/encoder settings are intentionally locked to prevent mid-stream drift between UI and runtime state. Stop first to change advanced settings.
@@ -151,7 +153,7 @@ Try one change at a time in advanced settings. These VDO.Ninja options start off
 | --- | --- | --- |
 | Prefer newest frame | Reduce capture delay by skipping older queued frames. Motion may be less even. | `--fresh-frames` |
 | Protect audio | Limit video resends and combine repeated keyframe requests when audio breaks up. Some video may take longer to recover. | `--protect-audio` |
-| Per-viewer quality | Switch a struggling direct H.264 viewer to 360p while another viewer stays at full quality. Requires a stream above 360p and 2 Mbps. On Windows the extra encoder adjusts its bitrate as the connection changes. It uses extra CPU. | `--viewer-fallback` |
+| Per-viewer quality | Switch a struggling direct H.264 viewer to 360p while others stay at full quality. With one viewer, this only activates under severe loss. Requires a stream above 360p and 2 Mbps. On Windows the extra encoder adjusts its bitrate as the connection changes. It uses extra CPU. | `--viewer-fallback` |
 | Adaptive bitrate | Let a compatible Windows H.264 encoder lower its target during sustained congestion across all high-quality viewers, then restore it gradually. | `--adaptive-bitrate` |
 | Video FEC | Send extra recovery packets to compatible H.264 viewers during light loss. Allow extra upload bandwidth. | `--video-fec` |
 

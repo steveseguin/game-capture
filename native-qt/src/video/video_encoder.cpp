@@ -4527,19 +4527,55 @@ class VideoEncoder::Impl {
         }
     }
 
+    // The NVIDIA async encoder can still have callbacks queued when the
+    // first warm-up packet arrives. Finish its outstanding work before
+    // releasing it. Discard these packets, never pair them with live input.
+    bool drainNvidiaOutput() {
+        MFT_OUTPUT_STREAM_INFO info{};
+        if (FAILED(transform_->GetOutputStreamInfo(0, &info)) ||
+            !(info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES) ||
+            FAILED(transform_->ProcessMessage(MFT_MESSAGE_COMMAND_DRAIN, 0))) return false;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+        while (std::chrono::steady_clock::now() < deadline) {
+            if (pendingHaveOutputEvents_ > 0) {
+                --pendingHaveOutputEvents_;
+                MFT_OUTPUT_DATA_BUFFER data{};
+                DWORD status = 0;
+                const auto hr = transform_->ProcessOutput(0, 1, &data, &status);
+                if (data.pSample) data.pSample->Release();
+                if (data.pEvents) data.pEvents->Release();
+                if (FAILED(hr) && hr != MF_E_TRANSFORM_NEED_MORE_INPUT) return false;
+                continue;
+            }
+            ComPtr<IMFMediaEvent> event;
+            const auto hr = eventGenerator_->GetEvent(MF_EVENT_FLAG_NO_WAIT, event.GetAddressOf());
+            if (hr == MF_E_NO_EVENTS_AVAILABLE) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                continue;
+            }
+            MediaEventType type = MEUnknown;
+            if (FAILED(hr) || !event || FAILED(event->GetType(&type)) || type == MEError) return false;
+            if (type == METransformDrainComplete) return true;
+            if (type == METransformHaveOutput) ++pendingHaveOutputEvents_;
+        }
+        return false;
+    }
+
     void resetCurrentTransform() {
-        mfPendingSourceTimestamps_.clear();
         if (codecApi_) {
             codecApi_->Release();
             codecApi_ = nullptr;
         }
         const bool wasAsyncMft = asyncMft_;
         asyncMft_ = false;
-        pendingNeedInputEvents_ = 0;
-        pendingHaveOutputEvents_ = 0;
         if (transform_) {
             if (streamStarted_) {
                 transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+                if (wasAsyncMft && eventGenerator_ && !mfPendingSourceTimestamps_.empty() &&
+                    config_.codec == VideoCodec::H264 && matchesPreferredHardware(activeEncoderName(), HardwareEncoder::NVENC)) {
+                    if (drainNvidiaOutput()) spdlog::debug("[VideoEncoder] NVIDIA MFT drained");
+                    else spdlog::warn("[VideoEncoder] NVIDIA MFT drain incomplete, flushing remaining samples");
+                }
                 transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                 transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
             }
@@ -4580,6 +4616,9 @@ class VideoEncoder::Impl {
         } else {
             eventGenerator_.Reset();
         }
+        pendingNeedInputEvents_ = 0;
+        pendingHaveOutputEvents_ = 0;
+        mfPendingSourceTimestamps_.clear();
         streamStarted_ = false;
     }
 

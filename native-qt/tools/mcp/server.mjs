@@ -304,7 +304,7 @@ const streamOptions = {
   freshFrames: z.boolean().optional().describe('Skip older queued frames to reduce capture delay. Motion may be less smooth. Off by default.'),
   protectAudio: z.boolean().optional().describe('Limit video repairs and combine repeated keyframe requests to leave more bandwidth for audio. Off by default.'),
   adaptiveBitrate: z.boolean().optional().describe('Reduce video bitrate when all high quality viewers have sustained congestion. Requires a compatible Windows H.264 encoder. Off by default.'),
-  viewerFallback: z.boolean().optional().describe('Let struggling direct H.264 viewers use 360p when a second viewer is healthy. Uses extra CPU. Off by default.'),
+  viewerFallback: z.boolean().optional().describe('Use 360p for a struggling direct H.264 viewer, including severe loss with a single viewer. Uses extra CPU. Off by default.'),
   allowLiveTuning: z.boolean().optional().describe('Allow explicit local bitrate limits for this direct Windows H.264 session. Off by default.'),
   videoFec: z.boolean().optional().describe('Add recovery packets for H.264 viewers with light packet loss. Uses extra upload bandwidth. Off by default.'),
   videoPacing: z.boolean().optional().describe('Spread video packet bursts on busy connections. May add a few milliseconds of video delay. Off by default.'),

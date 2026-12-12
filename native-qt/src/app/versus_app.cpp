@@ -6678,7 +6678,7 @@ bool VersusApp::selectViewerQualityLocked(const std::vector<std::shared_ptr<Peer
                                            int64_t nowMs) {
     const int target = adaptiveTarget_ > 0 ? adaptiveTarget_.load() :
         liveLimitKbps_ > 0 ? liveLimitKbps_.load() : videoConfig_.bitrate;
-    const bool eligible = peers.size() >= 2 && nowMs >= fallbackRetryMs_ &&
+    const bool eligible = !peers.empty() && nowMs >= fallbackRetryMs_ &&
         videoConfig_.codec == video::VideoCodec::H264 && !videoConfig_.enableAlpha &&
         !videoConfig_.packedAlpha && target > kLqBitrateKbps && activeHqWidth_ >= kLqWidth &&
         activeHqHeight_ >= kLqHeight && (activeHqWidth_ > kLqWidth || activeHqHeight_ > kLqHeight);
@@ -6729,8 +6729,8 @@ bool VersusApp::selectViewerQualityLocked(const std::vector<std::shared_ptr<Peer
                 peer->preferReduced = peer->clearSamples < hold || nowMs < peer->nextPrimaryProbeMs;
             }
         }
-        // Keep at least one healthy viewer on the primary stream. A common
-        // bottleneck belongs to the shared encoder's optional rate control.
+        // With several viewers keep a healthy primary. Only a severe
+        // repair surge warrants a resolution change for a lone viewer.
         const bool healthyPrimary = std::any_of(peers.begin(), peers.end(), [nowMs](const auto &p) {
             return !p->roomMode && !p->reduced && p->clearSamples && nowMs - p->lastQualitySample < 2000;
         });
@@ -6742,9 +6742,10 @@ bool VersusApp::selectViewerQualityLocked(const std::vector<std::shared_ptr<Peer
             if (!peer->reduced) {
                 // On severe loss give the outgoing queue a moment to drain
                 // before the first 360p keyframe. Audio continues normally.
-                if (severe && healthyPrimary && !peer->preferReduced && !fallbackKbps_)
+                const bool reduce = peers.size() == 1 ? severe : healthyPrimary && struggling;
+                if (severe && reduce && !peer->preferReduced && !fallbackKbps_)
                     peer->fallbackAfterMs = nowMs + 200;
-                peer->preferReduced = healthyPrimary && struggling;
+                peer->preferReduced = reduce;
             } else {
                 if (severe) peer->preferReduced = true;
                 lower |= struggling || (recent && peer->delayedSamples >= 2);
@@ -7027,10 +7028,22 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     }
 
     if (liveLimitKbps_ && adaptiveRevision_ != videoEncoder_.configurationRevision()) liveLimitKbps_ = 0;
-    if (adaptiveBitrate_) adjustVideoRateLocked(hqPeers, nowMs);
+    const bool solo = viewerFallback_ && hqPeers.size() == 1 && lqPeers.empty() && !hqPeers.front()->roomMode;
+    if (adaptiveBitrate_ && !solo) adjustVideoRateLocked(hqPeers, nowMs);
     const bool directFallback = viewerFallback_ && lqPeers.empty() &&
         selectViewerQualityLocked(hqPeers, nowMs);
+    const bool soloFallback = solo && hqPeers.front()->preferReduced;
+    // Let the smaller stream handle this episode without also cutting the
+    // primary target. During the short drain interval only audio is needed.
+    if (soloFallback && !directFallback && !externalVideo) {
+        hqPeers.front()->waitingForKeyframe = true;
+        pendingGlobalKeyframe_ = true;
+        return true;
+    }
+    if (adaptiveBitrate_ && solo && !soloFallback) adjustVideoRateLocked(hqPeers, nowMs);
     bool requestKeyframe = forceKeyframe || pendingGlobalKeyframe_.exchange(false, std::memory_order_relaxed);
+    if (solo && directFallback && hqPeers.front()->reduced && !soloFallback)
+        requestKeyframe = true;
 
     video::EncodedPacket hqPacket;
     video::EncodedPacket lqPacket;
@@ -7069,7 +7082,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         }
     }
 
-    if (!hqPeers.empty() || externalVideo) {
+    if ((!hqPeers.empty() && !soloFallback) || externalVideo) {
         const bool externalFfmpegEncoder =
             videoEncoder_.activeEncoderName().find("FFmpeg") != std::string::npos;
         auto fallbackUnstableSoftwareCodec = [&](const char *reason) {
@@ -7551,6 +7564,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             videoEncoderLq_.lastEncodeFailureKind() != video::EncodeFailureKind::OutputPending);
         if (failed) {
             fallbackRetryMs_ = nowMs + 30000;
+            if (soloFallback) pendingGlobalKeyframe_ = true;
             shutdownLqEncoderLocked();
         }
         auto keep = hqPeers.begin();
