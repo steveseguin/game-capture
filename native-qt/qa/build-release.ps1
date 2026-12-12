@@ -482,6 +482,13 @@ if ($stagedCopySha256 -ne $sourceExecutableSha256) {
 }
 Copy-Item -Path (Join-Path $repoRoot "resources/vdoninja.ico") -Destination (Join-Path $stageDir "vdoninja.ico") -Force
 
+$mcpDir = Join-Path $stageDir 'tools/mcp'
+New-Item -ItemType Directory -Path $mcpDir -Force | Out-Null
+foreach ($file in 'server.mjs', 'package.json', 'package-lock.json', 'setup.ps1') {
+    Copy-Item -LiteralPath (Join-Path $repoRoot "tools/mcp/$file") -Destination $mcpDir
+}
+Copy-Item -LiteralPath (Join-Path $repoRoot 'tools/check-firewall.ps1') -Destination (Join-Path $stageDir 'tools')
+
 $windeployqt = Resolve-Windeployqt
 if ($windeployqt) {
     Write-Step "Run windeployqt"

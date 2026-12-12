@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QScreen>
 #include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QLockFile>
 #include <QMetaObject>
@@ -17,6 +18,7 @@
 #include <array>
 #include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <memory>
@@ -218,6 +220,12 @@ int main(int argc, char *argv[]) {
 #endif
     std::string cameraFilterArg;
     std::string cameraIdArg;
+#ifdef _WIN32
+    std::optional<std::string> listSources;
+    std::optional<std::string> sourceId;
+    std::optional<int> sourcePid;
+    bool invalidSourceMode = false;
+#endif
     versus::app::VideoSourceMode videoSourceMode = versus::app::VideoSourceMode::Window;
     versus::app::AudioSourceMode audioSourceMode = versus::app::AudioSourceMode::SelectedWindow;
     std::string audioSourceArg = "selected-window";
@@ -261,6 +269,18 @@ int main(int argc, char *argv[]) {
             settingsDirectory = QFileInfo(QString::fromStdString(value)).absoluteFilePath();
         } else if (arg == "--headless") {
             headless = true;
+#ifdef _WIN32
+        } else if (arg == "--list-sources" || arg.starts_with("--list-sources=")) {
+            listSources = arg == "--list-sources" ? "windows" : arg.substr(15);
+        } else if (arg == "--source-id" || arg == "--source-pid") {
+            spdlog::error("Expected --source-id=ID or --source-pid=PID");
+            return 2;
+        } else if (arg.starts_with("--source-id=")) {
+            sourceId = arg.substr(12);
+        } else if (arg.starts_with("--source-pid=")) {
+            sourcePid = parsePositiveInteger(arg.substr(13));
+            if (!sourcePid) { spdlog::error("--source-pid requires a positive process ID"); return 2; }
+#endif
         } else if (arg.rfind("--output=", 0) == 0) {
             try { outputConfig.protocol = versus::output::parseProtocol(arg.substr(9)); }
             catch (const std::exception &error) { spdlog::error("{}", error.what()); return 2; }
@@ -339,6 +359,9 @@ int main(int argc, char *argv[]) {
                 videoSourceMode = versus::app::VideoSourceMode::Window;
                 videoSourceArg = "window";
             } else {
+#ifdef _WIN32
+                invalidSourceMode = true;
+#endif
                 spdlog::warn("[Main] Unknown --source value '{}'; expected window|camera|spout", videoSourceArg);
                 videoSourceArg = "window";
                 videoSourceMode = versus::app::VideoSourceMode::Window;
@@ -522,6 +545,40 @@ int main(int argc, char *argv[]) {
             localControlEnabled = true;
         }
     }
+
+#ifdef _WIN32
+    // One-shot discovery must never open a publisher, alter preferences or replace an active log.
+    if (listSources) {
+        spdlog::set_level(spdlog::level::off);
+        QCoreApplication app(argc, argv);
+        auto core = std::make_unique<versus::app::VersusApp>();
+        QJsonArray sources;
+        if (*listSources == "windows") sources = sourceListToJson(core->listWindows());
+        else if (*listSources == "cameras") sources = sourceListToJson(core->listCameras());
+        else if (*listSources == "spout") sources = sourceListToJson(core->listSpoutSenders());
+        else if (*listSources == "audio-inputs") sources = audioInputListToJson(core->listAudioInputDevices());
+        else {
+            std::fputs("Use --list-sources=windows|cameras|spout|audio-inputs\n", stderr);
+            return 2;
+        }
+        const QJsonObject result{{"ok", true}, {"version", QString(APP_VERSION)}, {"exact_source_id", true},
+                                 {"kind", QString::fromStdString(*listSources)}, {"sources", sources}};
+        const auto json = QJsonDocument(result).toJson(QJsonDocument::Compact);
+        return std::printf("%s\n", json.constData()) < 0 ? 3 : 0;
+    }
+    if (sourcePid && (!sourceId || videoSourceMode != versus::app::VideoSourceMode::Window)) {
+        spdlog::error("--source-pid requires --source=window and --source-id");
+        return 2;
+    }
+    if (sourceId) {
+        if (!headless || invalidSourceMode || sourceId->empty() || !windowFilterArg.empty() || !cameraFilterArg.empty() ||
+            !cameraIdArg.empty() || !spoutSenderArg.empty()) {
+            spdlog::error("Use a nonempty --source-id with --headless and no other source selector");
+            return 2;
+        }
+        if (videoSourceMode == versus::app::VideoSourceMode::Camera) cameraIdArg = *sourceId;
+    }
+#endif
 
     if (!localControlEnabled && boolEnvEnabled(std::getenv("GAME_CAPTURE_LOCAL_CONTROL"))) {
         localControlEnabled = true;
@@ -1027,6 +1084,10 @@ int main(int argc, char *argv[]) {
              windowFilterArg,
              videoSourceMode,
              spoutSenderArg,
+#ifdef _WIN32
+             sourceId,
+             sourcePid,
+#endif
 #ifdef __APPLE__
              syphonServerArg,
 #endif
@@ -1116,6 +1177,18 @@ int main(int argc, char *argv[]) {
                 }
 
                 const versus::video::WindowInfo *selected = nullptr;
+#ifdef _WIN32
+                if (sourceId) {
+                    const auto match = std::find_if(senders.begin(), senders.end(),
+                        [&](const auto &sender) { return sender.id == *sourceId; });
+                    if (match == senders.end()) {
+                        spdlog::error("[Headless] Spout2 source ID is unavailable. List sources again.");
+                        QApplication::exit(2);
+                        return;
+                    }
+                    selected = &*match;
+                } else
+#endif
                 if (!spoutSenderArg.empty()) {
                     selected = versus::video::findBestWindowMatch(senders, spoutSenderArg);
                     if (!selected) {
@@ -1148,6 +1221,19 @@ int main(int argc, char *argv[]) {
                 if (!windows.empty()) {
                     const versus::video::WindowInfo *selected = nullptr;
 
+#ifdef _WIN32
+                    if (sourceId) {
+                        const auto match = std::find_if(windows.begin(), windows.end(), [&](const auto &window) {
+                            return window.id == *sourceId && (!sourcePid || window.processId == *sourcePid);
+                        });
+                        if (match == windows.end()) {
+                            spdlog::error("[Headless] Window ID or process is unavailable. List sources again.");
+                            QApplication::exit(2);
+                            return;
+                        }
+                        selected = &*match;
+                    } else
+#endif
                     if (!windowFilterArg.empty()) {
                         selected = versus::video::findBestWindowMatch(windows, windowFilterArg);
                         if (!selected) {

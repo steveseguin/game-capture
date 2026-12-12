@@ -43,9 +43,23 @@ async function playing(page) {
 try {
   await delay(1500); if (senderError) throw senderError;
   await client.connect(transport);
-  const tools = await client.listTools(); assert.equal(tools.tools.length, 9);
+  const tools = await client.listTools();
+  for (const name of ['attach','schema','status','sources','logs','firewall','monitor','command','launch','plan','wait']) {
+    assert(tools.tools.some(tool => tool.name === 'game_capture_' + name), name);
+  }
+  const cold = await call('sources', { kind: 'spout', query: source, limit: 1 });
+  assert.equal(cold.sources[0]?.id, source);
+  const options = { source: 'spout', sourceId: source, streamId: 'mcp_' + Date.now(),
+    encoder: 'software', width: 640, height: 360, fps: 30, durationSeconds: 120 };
+  const plan = await call('plan', options);
+  assert.equal(plan.launch.sourceId, source);
+  assert.equal(plan.launch.mode, 'stream');
+  await call('status', {}, true);
+  await call('plan', { ...options, sourceId: source.slice(0, -1) }, true);
+  await call('plan', { ...options, audio: 'selected-window' }, true);
+  await call('plan', { ...options, password: 'only-at-launch' }, true);
   assert.equal((await call('firewall')).ok, true);
-  const inspection = await call('launch'); assert.equal(inspection.mode, 'inspect');
+  const inspection = await call('launch', { temporarySettings: true }); assert.equal(inspection.mode, 'inspect');
   const contract = await call('schema'); assert.equal(contract.health.version, expectedVersion);
   for (const kind of ['windows', 'cameras', 'spout', 'audio-inputs']) {
     const data = await call('sources', { kind }); assert(Array.isArray(data.sources));
@@ -58,14 +72,18 @@ try {
   await call('launch', { mode: 'stream' }, true);
   browser = await chromium.launch({ channel: 'msedge', headless: true });
   for (const codec of ['h264', 'vp9']) {
-    const stream = `mcp_${codec}_${Date.now()}`;
-    const started = await call('launch', { mode: 'stream', source: 'spout', sourceName: source, streamId: stream,
-      password: 'false', codec, encoder: 'software', width: 640, height: 360, fps: 30, alpha: codec === 'vp9', durationSeconds: 120 });
+    const stream = codec === 'h264' ? plan.launch.streamId : `mcp_${codec}_${Date.now()}`;
+    const started = await call('launch', codec === 'h264' ? { ...plan.launch, password: 'false', brief: false } :
+      { mode: 'stream', source: 'spout', sourceName: source, streamId: stream,
+        password: 'false', codec, encoder: 'software', width: 640, height: 360, fps: 30, alpha: true, durationSeconds: 120 });
     assert(started.diagnostics.app.live && started.diagnostics.source.has_frame);
+    assert.equal(started.diagnostics.source.source_id, source);
     await call('launch', {}, true);
     const page = await browser.newPage();
     await page.goto(`https://vdo.ninja/?view=${stream}&password=false&autostart&muted&noaudio`, { waitUntil: 'domcontentloaded' });
     const first = await playing(page); assert(first.frames > 45 && first.elapsed > 2);
+    assert((await call('wait', { until: 'sending', seconds: 5 })).matched);
+    assert.equal((await call('status', { brief: true })).diagnostics.sourceId, source);
     const status = await call('status'); assert(status.diagnostics.app.live);
     const samples = await call('monitor', { seconds: 2 }); assert.equal(samples.samples.length, 3);
     if (codec === 'vp9' && process.env.GAME_CAPTURE_MCP_OBS_RUNTIME) {
@@ -80,6 +98,7 @@ try {
     const recovered = await playing(page); assert(recovered.frames > 45 && recovered.elapsed > 2);
     if (obs) { await obs.sample('mcp-recovered-alpha'); await obs.close(); obs = undefined; }
     await call('command', { command: 'stop' });
+    assert((await call('wait', { until: 'stopped' })).matched);
     let stopped;
     for (let i = 0; i < 30; i++) { stopped = await call('status'); if (!stopped.diagnostics.app.live && !stopped.diagnostics.app.capturing) break; await delay(200); }
     assert(!stopped.diagnostics.app.live && !stopped.diagnostics.app.capturing);
@@ -95,7 +114,7 @@ try {
   for (let i = 0; i < 50; i++) { try { process.kill(final.pid, 0); } catch { exited = true; break; } await delay(100); }
   assert(exited, 'Owned publisher must exit when MCP disconnects');
   const attachedDiscovery = path.join(report, 'attached-control.json');
-  attachedProcess = spawn(publisher, ['--local-control', '--local-control-port=0', `--local-control-discovery=${attachedDiscovery}`],
+  attachedProcess = spawn(publisher, ['--temporary-settings', '--local-control', '--local-control-port=0', `--local-control-discovery=${attachedDiscovery}`],
     { windowsHide: true, stdio: 'ignore' });
   let attachedError; attachedProcess.on('error', e => attachedError = e);
   let discovery;

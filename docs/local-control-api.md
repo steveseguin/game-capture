@@ -11,6 +11,19 @@ headers, with a separate 16 KiB header limit. Transfer-Encoding and duplicate
 framing/authentication headers are rejected. Use a fixed Content-Length for JSON
 bodies, measured in UTF-8 bytes. Normal fragmented requests are supported.
 
+## Find a source before launch on Windows
+
+From a Windows package that includes the [MCP bridge](ai-control.md), run this in PowerShell to list windows without starting capture, opening the GUI or enabling HTTP.
+
+```powershell
+$result = .\game-capture.exe --list-sources=windows | ConvertFrom-Json
+$result.sources | Select-Object id, processId, name, executableName
+```
+
+The command returns one UTF-8 JSON object. You can also request `cameras`, `spout` or `audio-inputs`. The source fields match the corresponding HTTP endpoints.
+
+Only use exact selectors when the executable returns `exact_source_id: true`. Older builds can ignore unknown flags and select the first available source. For headless capture, pass the chosen video `id` unchanged as `--source-id=ID` with `--source=window`, `--source=camera` or `--source=spout`. For windows, include `--source-pid=PID` from `processId` to reject a handle now owned by another process. If the match fails, list sources again.
+
 ## Enable
 
 Command-line flags:

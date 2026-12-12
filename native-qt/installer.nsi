@@ -11,6 +11,11 @@ Name "Game Capture"
 !ifndef BUILD_BIN_DIR
 !define BUILD_BIN_DIR "build\bin"
 !endif
+!if /FileExists "${BUILD_BIN_DIR}\tools\mcp\setup.ps1"
+!define TOOLS_DIR "${BUILD_BIN_DIR}\tools"
+!else
+!define TOOLS_DIR "tools"
+!endif
 !ifndef OUTFILE
 !define OUTFILE "dist\game-capture-setup.exe"
 !endif
@@ -113,6 +118,14 @@ Section "Install"
     File /nonfatal "${BUILD_BIN_DIR}\vdoninja.ico"
     File /nonfatal "${BUILD_BIN_DIR}\RELEASE-NOTES.txt"
 
+    SetOutPath "$INSTDIR\tools"
+    File "${TOOLS_DIR}\check-firewall.ps1"
+    SetOutPath "$INSTDIR\tools\mcp"
+    File "${TOOLS_DIR}\mcp\server.mjs"
+    File "${TOOLS_DIR}\mcp\package.json"
+    File "${TOOLS_DIR}\mcp\package-lock.json"
+    File "${TOOLS_DIR}\mcp\setup.ps1"
+
     ; Bundled FFmpeg - isolated under $INSTDIR\ffmpeg, never added to PATH.
     SetOutPath "$INSTDIR\ffmpeg"
     File /nonfatal /r "${BUILD_BIN_DIR}\ffmpeg\*.*"
@@ -179,6 +192,13 @@ Section "Uninstall"
     RMDir /r "$INSTDIR\networkinformation"
     RMDir /r "$INSTDIR\tls"
     RMDir /r "$INSTDIR\ffmpeg"
+    Delete "$INSTDIR\tools\mcp\server.mjs"
+    Delete "$INSTDIR\tools\mcp\package.json"
+    Delete "$INSTDIR\tools\mcp\package-lock.json"
+    Delete "$INSTDIR\tools\mcp\setup.ps1"
+    RMDir "$INSTDIR\tools\mcp"
+    Delete "$INSTDIR\tools\check-firewall.ps1"
+    RMDir "$INSTDIR\tools"
     Delete "$INSTDIR\uninstall.exe"
 
     ; Remove directories

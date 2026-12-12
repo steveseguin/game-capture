@@ -68,7 +68,9 @@ function remainingPublishers() {
 settings('save');
 try {
   const client = await connect('edge-cases');
-  check('tool-discovery', (await client.listTools()).tools.length === 9);
+  const tools = (await client.listTools()).tools;
+  check('tool-discovery', ['attach','schema','status','sources','logs','firewall','monitor','command','launch','plan','wait']
+    .every(name => tools.some(tool => tool.name === 'game_capture_' + name)));
   const launches = await Promise.all(Array.from({ length: 4 }, () => call(client, 'launch')));
   check('concurrent-launches-own-one-app', launches.filter(r => !r.isError).length === 1);
   const app = value(launches.find(r => !r.isError));

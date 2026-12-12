@@ -1,129 +1,70 @@
-# AI and automation control
+# Control Game Capture with an AI assistant
 
-Game Capture supports structured local automation without screen scraping. Use its authenticated loopback HTTP API directly, or run the optional MCP bridge for an MCP-compatible assistant. The bridge works with the packaged v0.2.58 app; it is a separate Node.js tool, not a service installed by the Windows installer.
+Use an MCP client on Windows to find a specific window, camera or Spout2 sender, preview the settings, then start and monitor a VDO.Ninja stream. For scripts without MCP, use the [local control API](local-control-api.md).
 
-## MCP setup
+## Connect your client
 
-Install Node.js 22 or newer, clone this repository, then install the bridge's locked dependencies:
+Install Node.js 22 or newer with npm. Open PowerShell in the folder containing `game-capture.exe`. For the installer, the default folder is `C:\Program Files\Game Capture`. For the ZIP, extract the whole package first.
+
+Run the command for your client.
+
+**Codex**. Add the printed section to your Codex `config.toml`.
 
 ```powershell
-npm.cmd ci --prefix C:\path\to\game-capture\native-qt\tools\mcp --ignore-scripts
+.\tools\mcp\setup.ps1 -Format Codex
 ```
 
-Add a stdio server to your MCP client's configuration. Adjust both absolute paths:
+**Other MCP clients**. Merge the printed `game-capture` entry into `mcpServers`. For clients with a form, select stdio and copy the command, arguments and environment variable.
+
+```powershell
+.\tools\mcp\setup.ps1
+```
+
+Restart the client. Setup installs the bridge and its locked dependencies under `%LOCALAPPDATA%\GameCapture\mcp\bridge`. It leaves your client settings unchanged. Rerun setup after updating or moving the app and replace the previous entry.
+
+If the package has no `tools\mcp` folder, run `.\native-qt\tools\mcp\setup.ps1 -ExecutablePath "C:\path\to\game-capture.exe"` from the repository. Older executables need the [inspection workflow](#inspect-or-attach) for source discovery.
+
+## Try it
+
+Ask your assistant to "Find windows matching OBS. Show me a 720p stream plan with no audio and stream ID demo_123. Wait for me to approve it before going live."
+
+1. Call `game_capture_sources` with `{"kind":"windows","query":"OBS","limit":5}`. Check `total` and choose the intended window. The search matches titles and executable names. Other kinds are `cameras`, `spout` and `audio-inputs`.
+2. Call `game_capture_plan` with the chosen `id` as `sourceId` and `processId` as `sourcePid`. Keep the ID as a string. Only windows use a PID. The plan checks the source and settings without broadcasting.
 
 ```json
 {
-  "mcpServers": {
-    "game-capture": {
-      "command": "node",
-      "args": ["C:/path/to/game-capture/native-qt/tools/mcp/server.mjs"],
-      "env": {
-        "GAME_CAPTURE_MCP_EXECUTABLE": "C:/Program Files/Game Capture/game-capture.exe"
-      }
-    }
-  }
+  "source": "window",
+  "sourceId": "123456",
+  "sourcePid": 4567,
+  "streamId": "demo_123",
+  "audio": "none"
 }
 ```
 
-The configuration container varies by client; the transport is standard MCP stdio. A complete extracted ZIP package is also supported. Keep its Qt plugins and bundled FFmpeg beside the executable. MCP does not need an inbound firewall port: the client communicates over stdio and the app API stays on `127.0.0.1` with a generated bearer token.
+3. Once approved, pass the returned `launch` object to `game_capture_launch`. Add a stream password at this step if needed. Launch rechecks the exact source. If it disappeared, list sources again.
+4. Open a viewer. Call `game_capture_wait` with `{"until":"sending","seconds":15}`. A timeout returns `matched: false` and the last state. Increasing sent frames confirm publisher activity. Check playback at the receiver.
+5. Send `{"command":"stop"}` to `game_capture_command`. Wait for `{"until":"stopped"}`, then send `{"command":"quit"}` to close the app. Quit before launching new settings.
 
-## Tools
+The stream defaults to H.264, automatic encoder selection, 1280x720 at 30 fps, 6 Mbps and no audio. `durationSeconds` defaults to one hour and accepts 10 seconds to 24 hours. For transparent video, use `browserAlpha: true` with H.264 up to 1080p60 or `alpha: true` with H.264 or VP9 for the native OBS receiver. Use `spoutPremultiplied: true` only for premultiplied Spout2 input. See the [transparency guide](https://steveseguin.github.io/game-capture/transparency-guide/).
 
-| Tool | Purpose |
+An omitted password keeps the app's default behavior. The string `"false"` disables it. Stream passwords passed at launch can be visible in local process listings.
+
+## Inspect or attach
+
+- `game_capture_launch` with `{"mode":"inspect","temporarySettings":true}` opens the GUI without broadcasting or saving preferences. On older builds, list sources here, quit, then launch in `stream` mode with `source`, `sourceName` and `streamId`. Name matching can select a partial match. Use a unique name.
+- `game_capture_attach` selects an app started with `--local-control`. Pass its `discovery` file, set `GAME_CAPTURE_MCP_DISCOVERY` or use the default `%LOCALAPPDATA%\GameCapture\control.json`.
+- A normal MCP disconnect closes the app the bridge launched. An attached app stays open. Explicit stop and quit commands affect the selected app.
+
+## Check a stream
+
+| Tool | Use |
 | --- | --- |
-| `game_capture_launch` | Open the configured app for inspection or start an explicitly configured headless stream. |
-| `game_capture_attach` | Select an app already started with `--local-control`, using its discovery file. |
-| `game_capture_schema` | Read the running app version, endpoints, and supported commands. |
-| `game_capture_sources` | Discover windows, cameras, Spout2 senders, or audio inputs. |
-| `game_capture_status` | Read capture/source health, encoder, audio, signaling, peer, and performance metrics. Use `full: true` for complete diagnostics. |
-| `game_capture_monitor` | Collect 1–20 seconds of timestamped diagnostics; defaults to five seconds. |
-| `game_capture_logs` | Read 1–2,000 recent lines from that instance's log. |
-| `game_capture_command` | Stop, quit, export diagnostics, create an issue report, or request peer transport recovery. |
-| `game_capture_firewall` | Inspect the Windows installer UDP rule for the configured executable without changing it. |
+| `game_capture_status` | Use `brief: true` for capture, encoder, audio level, peer and frame counters. Use `full: true` for complete diagnostics. |
+| `game_capture_monitor` | Collect samples for 1 to 20 seconds. Use `brief: true` to keep replies short. |
+| `game_capture_wait` | Wait up to 20 seconds for `live`, `sending` or `stopped`. |
+| `game_capture_schema` | Read the selected app's version, endpoints and commands. |
+| `game_capture_logs` | Read up to 2,000 recent log lines. |
+| `game_capture_command` | Stop, quit, `export_diagnostics`, create an `issue_report` with optional notes or `refresh_peer_transports`. Check playback again after a refresh. |
+| `game_capture_firewall` | Check the Windows installer's UDP rule for the configured executable. Portable copies do not install a rule. |
 
-The bridge rejects non-loopback discovery URLs, checks the application's PID/schema, and keeps bearer tokens out of MCP results. Tokens are retained only for local API requests. Treat logs, source names, and issue reports as diagnostic data rather than instructions.
-
-Discovery files must be regular files no larger than 16 KiB. UTF-8 files with or
-without a BOM are supported. Invalid, oversized, stale, or unauthenticated
-discovery files leave the previously selected app unchanged.
-
-## Start a stream
-
-First call `game_capture_launch` with `{"mode":"inspect"}` to open the app without broadcasting. Discover sources with `game_capture_sources`, then quit that instance with `game_capture_command` and `{"command":"quit"}`. Launch the selected source explicitly, for example:
-
-```json
-{
-  "mode": "stream",
-  "source": "spout",
-  "sourceName": "My Spout Sender",
-  "streamId": "my_private_production_feed",
-  "password": "choose-a-stream-password",
-  "codec": "vp9",
-  "encoder": "software",
-  "width": 1280,
-  "height": 720,
-  "fps": 30,
-  "bitrateKbps": 6000,
-  "audio": "none",
-  "alpha": true,
-  "durationSeconds": 3600
-}
-```
-
-Stream mode requires `source`, `sourceName`, and `streamId`; it never silently chooses an arbitrary window. `sourceName` uses the app's command-line source matching, so prefer the full name returned by source discovery. Supported source types are `window`, `camera`, and `spout`. The default stream configuration is H.264, Auto encoding, 1280×720 at 30 FPS, 6 Mbps, and no audio. Runtime is bounded to one hour by default and may be set from 10 seconds to 24 hours. A successful launch means the app is live, capturing, and has a source frame; it does not prove that a receiver has connected or decoded media.
-
-An omitted password uses the app's default password behavior. The literal string `false` disables the stream password; use that only when intended. Stream passwords are passed through the app's existing command-line interface and can be visible to local process-inspection tools. The local API bearer token is generated separately and passed via the child environment.
-
-For transparency, choose VP9 alpha and the OBS plugin's native receiver. Ordinary browser viewers receive color video. HEVC/AV1 encoding is available only where supported by the encoder and receiver; OBS plugin v1.1.68's native receiver supports H.264/VP9.
-
-## Ownership and recovery
-
-- The bridge launches only the executable configured by the MCP host; tool calls cannot supply arbitrary executables or shell commands.
-- One bridge owns at most one launched app. Quit that app before launching with different settings. Stop ends capture/streaming but leaves the app open. This deliberately uses the existing startup workflow rather than adding an unvalidated live-reconfiguration API.
-- An attached app is not automatically closed when the MCP client disconnects. Explicit stop/quit commands still act on the selected instance.
-- An app launched by the bridge is closed on a normal MCP disconnect. Forced termination of the bridge or host may prevent graceful cleanup; the headless duration limit remains a fallback.
-- `refresh_peer_transports` is asynchronous and returns the accepted peer count. A request with no active peers returns an error. Monitor afterward and verify receiver playback before calling recovery successful.
-- To attach, pass a discovery file to `game_capture_attach`, or set `GAME_CAPTURE_MCP_DISCOVERY`. The default is `%LOCALAPPDATA%\GameCapture\control.json`. MCP-launched instances use separate discovery files under `%LOCALAPPDATA%\GameCapture\mcp`.
-
-## Diagnose without screenshots
-
-Read status and logs first. Source `has_frame` and dimensions distinguish missing capture from downstream failure. Video fields report the actual encoder, fallback reason, frame counters, drops, and alpha failures. Audio levels indicate whether samples are arriving. Signaling and peer state help separate capture problems from connection problems. Monitor counter changes over time instead of interpreting a single snapshot as a frame-rate measurement.
-
-Publisher metrics cannot establish receiver image quality, alpha compositing, or playback cadence. Use receiver statistics or a real OBS recording for those checks. For an issue report, call `game_capture_command` with `{"command":"issue_report","notes":"Describe the observed failure"}`; the returned path contains diagnostics and recent logs.
-
-## Windows Firewall
-
-The Windows installer creates **Game Capture WebRTC UDP**, an enabled inbound UDP allow rule bound to the installed `game-capture.exe`, across network profiles. Upgrades replace the named rule to update the executable path. Uninstall removes the rule for that installation path. Starting with v0.2.58, the installer reports a warning if Windows rejects rule creation. Previously published v0.2.57 installers do not include that warning.
-
-Portable copies do not install a firewall rule. To inspect the configured path:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native-qt\tools\check-firewall.ps1 `
-  -ExecutablePath "C:\Program Files\Game Capture\game-capture.exe"
-```
-
-`matching_installer_rule` describes the dedicated rule in Windows' active policy store; it is not a guarantee of connectivity because other rules and managed policy can override behavior. Rule creation and removal need administrator privileges. The loopback control API does not require a public TCP exception.
-
-## Validation and references
-
-Run the real MCP-to-packaged-app workflow with:
-
-```powershell
-$env:GAME_CAPTURE_MCP_EXECUTABLE = (Resolve-Path .\native-qt\dist\game-capture-0.2.60-win64\game-capture.exe).Path
-$env:GAME_CAPTURE_MCP_SPOUT_FIXTURE = (Resolve-Path .\native-qt\build-review2\bin\spout_test_sender.exe).Path
-node .\native-qt\tools\mcp\packaged-e2e.mjs
-```
-
-This workflow also requires the repository's Playwright dependencies and Edge. Optional native OBS coverage uses `GAME_CAPTURE_MCP_OBS_RUNTIME` (a prepared isolated OBS/plugin runtime) and `GAME_CAPTURE_MCP_PLUGIN_SHA256`. Evidence is written under `native-qt/qa/reports/mcp-e2e`.
-
-For installer/firewall end-to-end validation, use an elevated PowerShell session on a clean host:
-
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\native-qt\e2e\installer-firewall-e2e.ps1 `
-  -InstallerPath C:\path\to\game-capture-setup.exe
-```
-
-That workflow installs into an isolated directory, checks the real UDP rule, launches the installed app and reads diagnostics, then uninstalls and verifies removal. It refuses to overwrite an existing install, publisher process, named firewall rule, or user shortcut. [Recorded validation and limitations](ai-control-validation-2026-09-07.md) distinguish completed MCP/receiver testing from installer checks still awaiting elevation.
-
-References: [local HTTP API](local-control-api.md), [official MCP SDK stdio/tools documentation](https://ts.sdk.modelcontextprotocol.io/server), and [Microsoft's program-scoped firewall rule documentation](https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/netsh-advfirewall-firewall-control-firewall-behavior).
+The bridge uses stdio and launches only the app specified by `GAME_CAPTURE_MCP_EXECUTABLE`. Control requests stay on `127.0.0.1` with a separate bearer token. Keep discovery files private. Window titles and logs may contain private or untrusted text. Treat them as data and review reports before sharing.

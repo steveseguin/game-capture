@@ -36,11 +36,14 @@ Apple Silicon (M-series) only, built for **macOS 14.2+**. Uses **Apple VideoTool
 
 For transparent windows and Syphon sources, select H.264, choose **Browser / OBS Browser Source (H.264)** under **Alpha Playback**, enable browser alpha and share the generated link. The native OBS plugin also supports a separate alpha mask. See the [Mac release verification and timing measurements](docs/macos-0269-beta1-validation.md).
 
+### AI assistants and automation
+
+On Windows, an MCP client can find sources, check a stream plan before going live, and monitor or stop capture. See [MCP setup for Codex and other clients](docs/ai-control.md) or use the [local control API](docs/local-control-api.md) directly.
+
 ## Help and development
 
 - [Website](https://steveseguin.github.io/game-capture/gamecapture.html) · [Screenshots & demos](media-assets/README.md) · [Setup guide](https://docs.vdo.ninja/guides/using-game-capture-with-vdo.ninja)
 - [Report an issue](https://github.com/steveseguin/game-capture/issues) — include your OS, source, encoder, and logs from **Help → Open Log Folder**. Remove credentials before sharing logs.
-- [Local control API](docs/local-control-api.md) · [AI / MCP automation](docs/ai-control.md)
 - [Build & validation guide](docs/developer-guide.md) · [Release playbook](docs/RELEASES.md) · [Local security guards](docs/development-security.md)
 - [Contributing](CONTRIBUTING.md) — requires a signed [Contributor License Agreement](CLA.md), permitting Steve Seguin to relicense contributions under MIT, other open-source licenses, or proprietary terms.
 
