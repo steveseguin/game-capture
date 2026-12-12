@@ -103,6 +103,8 @@ function brief(d) {
     live: app.live, capturing: app.capturing, reconnecting: app.reconnecting,
     source: source.mode, sourceId: source.source_id, hasFrame: source.has_frame,
     output: d.output?.protocol ?? (app.live ? 'VDO.Ninja' : undefined), streamId: d.signaling?.stream_id,
+    ...(d.output?.watch_url ? { watchUrl: d.output.watch_url, viewers: d.output.viewers, chunks: d.output.chunks,
+      audioOnly: d.output.audio_only, directPeers: d.output.open_peers, relayFrames: d.output.relay_frames } : {}),
     codec: video.active_codec, encoder: video.active_encoder, fallback: video.encoder_fallback_reason,
     width: video.configured_width, height: video.configured_height, fps: metrics.frame_rate,
     captured: video.frames_captured, sent: video.frames_sent, dropped: video.frames_dropped,
@@ -210,7 +212,14 @@ register('diagnose', 'Compare capture, encoder and viewer activity over a short 
   if (!after.app.live) report('session', 'Idle', 'Select a source and run a local stream check.');
   else if (!before.app.live || before.source.source_id !== after.source.source_id || delta('frames_sent') < 0)
     report('session', 'Session changed while sampling', 'Sample again once the stream is stable.');
-  else {
+  else if (after.output?.protocol === 'Chunkcast' && after.output.audio_only) {
+    if (after.output.state === 4 || after.output.state === 3)
+      report('output', after.output.message, 'Check the connection to Chunkcast.');
+    else if (after.output.chunks > before.output?.chunks)
+      report('receiver', 'Sender is publishing audio', 'Check playback on the receiving device.');
+    else
+      report('audio', 'No new audio chunks observed', 'Check the selected input and its audio meter.');
+  } else {
     if (!after.source.has_frame || after.source.suspended)
       report('capture', 'No current source image', 'Check that the selected source is running and visible.');
     else if (!delta('frames_captured'))
@@ -293,7 +302,9 @@ const streamOptions = {
   source: z.enum(['window', 'camera', 'spout']),
   sourceId: text.describe('Exact id from game_capture_sources. Keep it as a string.'),
   sourcePid: z.number().int().positive().max(2147483647).optional().describe('Window processId from discovery. Reject a reused window ID.'),
-  streamId: streamText,
+  destination: z.enum(['vdo', 'chunkcast']).optional().describe('Defaults to VDO.Ninja. Chunkcast creates its own signed viewer URL.'),
+  audioOnly: z.boolean().optional().describe('Send only the selected audio to Chunkcast.'),
+  streamId: streamText.optional(),
   room: streamText.optional(),
   codec: z.enum(['h264', 'vp9', 'h265', 'av1']).default('h264'),
   encoder: z.enum(['auto', 'software', 'nvenc', 'qsv', 'amf']).default('auto'),
@@ -315,7 +326,15 @@ const streamOptions = {
   durationSeconds: z.number().int().min(10).max(86400).default(3600)
 };
 function validateStream(opts) {
-  if (!opts.source || !opts.streamId || (!opts.sourceId && !opts.sourceName)) {
+  if (opts.audioOnly && (opts.destination !== 'chunkcast' || opts.audio === 'none'))
+    throw new Error('Audio-only mode requires Chunkcast and an audio source.');
+  if (opts.destination === 'chunkcast') {
+    if (!opts.source || !opts.sourceId || opts.streamId || opts.room || opts.password)
+      throw new Error('For Chunkcast, provide an exact sourceId and omit streamId, room and password.');
+    if (opts.codec !== 'h264' || opts.alpha || opts.browserAlpha || opts.freshFrames || opts.protectAudio ||
+        opts.adaptiveBitrate || opts.videoFec || opts.videoPacing || opts.viewerFallback || opts.allowLiveTuning)
+      throw new Error('Use H.264 without VDO.Ninja stream options for Chunkcast.');
+  } else if (!opts.source || !opts.streamId || (!opts.sourceId && !opts.sourceName)) {
     throw new Error('Stream mode requires source, sourceId or sourceName, and streamId. Use game_capture_sources first.');
   }
   if (opts.sourceName !== undefined && opts.sourceId !== undefined) throw new Error('Use sourceId or sourceName, not both.');
@@ -329,8 +348,10 @@ function validateStream(opts) {
 }
 async function exactSource(opts) {
   const kind = { window: 'windows', camera: 'cameras', spout: 'spout' }[opts.source];
-  const { sources } = await listSources(kind);
-  const source = sources.find(s => s.id === opts.sourceId && (!opts.sourcePid || opts.sourcePid === s.processId));
+  const listing = await listSources(kind);
+  if (opts.destination === 'chunkcast' && !listing.chunkcast)
+    throw new Error('This installation does not support Chunkcast.');
+  const source = listing.sources.find(s => s.id === opts.sourceId && (!opts.sourcePid || opts.sourcePid === s.processId));
   if (!source) throw new Error('That source ID or process is no longer available. Run game_capture_sources again.');
   return source;
 }
@@ -342,7 +363,7 @@ register('plan', 'Check a source and settings without broadcasting. Pass the ret
   if (opts.source === 'window' && source.processId > 0) launch.sourcePid = source.processId;
   return { source, launch };
 }, { source: z.looseObject({ id: z.string(), name: z.string() }), launch: z.object({ ...streamOptions, mode: z.literal('stream'), brief: z.boolean() }) });
-register('launch', 'Open the app in inspect mode or start a VDO.Ninja stream. Prefer game_capture_plan and exact sourceId. Legacy sourceName allows partial matches. Quit an owned instance before relaunching. Disconnect closes owned instances.', {
+register('launch', 'Open the app in inspect mode or start a VDO.Ninja or Chunkcast stream. Prefer game_capture_plan and exact sourceId. Legacy sourceName allows partial matches. Quit an owned instance before relaunching. Disconnect closes owned instances.', {
   ...streamOptions,
   mode: z.enum(['inspect', 'stream']).default('inspect'),
   source: streamOptions.source.optional(), sourceId: streamOptions.sourceId.optional(),
@@ -391,11 +412,13 @@ async function launch(opts, localTest) {
     if (opts.password && opts.password !== 'false') secrets.add(opts.password);
     const sourceFlag = { window: 'window', camera: 'camera', spout: 'spout-sender' }[opts.source];
     args.push('--headless', `--source=${opts.source}`, selected ? `--source-id=${selected.id}` : `--${sourceFlag}=${opts.sourceName}`,
-      `--stream=${opts.streamId}`, `--password=${opts.password ?? ''}`, `--room=${opts.room || ''}`,
+      ...(opts.destination === 'chunkcast' ? ['--output=chunkcast'] :
+        [`--stream=${opts.streamId}`, `--password=${opts.password ?? ''}`, `--room=${opts.room || ''}`]),
       `--video-codec=${opts.codec}`, `--video-encoder=${opts.encoder}`, `--resolution=${opts.width}x${opts.height}`,
       `--fps=${opts.fps}`, `--bitrate-kbps=${opts.bitrateKbps}`, `--audio-source=${opts.audio}`,
       `--duration-ms=${opts.durationSeconds * 1000}`, ...(opts.alpha ? ['--alpha-workflow'] : []));
     if (opts.source === 'window' && selected?.processId > 0) args.push(`--source-pid=${selected.processId}`);
+    if (opts.audioOnly) args.push('--chunkcast-audio-only');
     if (opts.browserAlpha) args.push('--browser-alpha');
     if (opts.freshFrames) args.push('--fresh-frames');
     if (opts.protectAudio) args.push('--protect-audio');
@@ -436,7 +459,14 @@ async function launch(opts, localTest) {
         if (error.name === 'TimeoutError') continue;
         throw error;
       }
-      if (opts.mode === 'inspect' || (d.app?.live && d.app?.capturing && d.source?.has_frame)) {
+      if (opts.mode === 'stream' && opts.destination === 'chunkcast') {
+        if (d.output?.state === 4) throw new Error(d.output.message);
+        if (!d.output?.watch_url) { await delay(200); continue; }
+      }
+      const ready = opts.audioOnly && opts.destination === 'chunkcast'
+        ? d.output?.audio_packets > 0 && d.output.chunks > 1
+        : d.source?.has_frame;
+      if (opts.mode === 'inspect' || (d.app?.live && d.app?.capturing && ready)) {
         if (localTest) {
           if (!d.stream_test) throw new Error('Local decoder unavailable in this build.');
           try {
@@ -459,7 +489,7 @@ async function launch(opts, localTest) {
       }
       await delay(200);
     }
-    throw new Error(`Publisher did not reach ${opts.mode === 'stream' ? 'live capture with a source frame' : 'control readiness'} within 25 seconds. ${tail}`);
+    throw new Error(`Publisher did not reach ${opts.mode !== 'stream' ? 'control readiness' : opts.audioOnly ? 'live audio' : 'live capture with a source frame'} within 25 seconds. ${tail}`);
   } catch (error) {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     for (let i = 0; i < 20 && !spawnError && child.exitCode === null && child.signalCode === null; i++) await delay(50);

@@ -120,6 +120,16 @@ include(cmake/patch-libjuice.cmake)
 game_capture_patch_libjuice("${libdatachannel_SOURCE_DIR}")
 include(cmake/patch-relay-policy.cmake)
 game_capture_patch_relay_policy("${libdatachannel_SOURCE_DIR}")
+if(WIN32)
+    # libdatachannel disables Windows WSS verification even when the caller
+    # supplies a CA bundle. Opt into its verified transport only for requests
+    # with explicit roots (Chunkcast). Leave other connections unchanged.
+    game_capture_patch_relay_source("${libdatachannel_SOURCE_DIR}/src/impl/websocket.cpp"
+        "ab7332168c7e74bfe5c1c36627a833f82cbf29dd5d8d9c7a2565fcd64b51d776"
+        "e3c7902105995555cbf56d5cc69baa4db8d1db1f3e7f9bc62f89b6fd9239a5f9"
+        "if (std::exchange(verify, false))"
+        "if (!config.caCertificatePemFile && std::exchange(verify, false))" "" "")
+endif()
 
 # Exclude shared library target from default build
 if(TARGET datachannel)
@@ -212,6 +222,9 @@ set(VERSUS_PLATFORM_SOURCES
     src/video/video_encoder.cpp
     src/audio/window_audio_capture_core.cpp
 )
+if(WIN32)
+    list(APPEND VERSUS_PLATFORM_SOURCES src/output/chunkcast.cpp src/output/chunkcast_wire.cpp)
+endif()
 if(APPLE)
     include(cmake/x264-macos.cmake)
     include(cmake/syphon-macos.cmake)

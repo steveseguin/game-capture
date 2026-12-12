@@ -838,6 +838,8 @@ MainWindow::MainWindow(
                     previewTimer_->start();
                 }
 
+                displayedLink_.clear();
+                muteBroadcastButton_->setChecked(false);
                 shareLabel_->clear();
                 if (copyShareLinkButton_) {
                     copyShareLinkButton_->setEnabled(false);
@@ -1190,6 +1192,7 @@ void MainWindow::loadPersistedSettings() {
         outputProfiles_.insert(name, config);
     }
     previousOutput_ = "vdo";
+    audioOnlyCheck_->setChecked(settings.value("output/chunkcastAudioOnly", false).toBool());
     { QSignalBlocker block(outputSelect_); restoreComboByData(outputSelect_, settings.value("output/protocol", "vdo")); }
     switchOutputProtocol();
     syncCodecUiState();
@@ -1256,7 +1259,8 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("control/token", remoteControlTokenInput_ ? remoteControlTokenInput_->text().trimmed() : QString());
     if (outputSelect_) {
         const auto name = outputSelect_->currentData().toString();
-        if (name != "vdo") outputProfiles_.insert(name, outputConfigFromUi());
+        if (name == "chunkcast") settings.setValue("output/chunkcastAudioOnly", audioOnlyCheck_->isChecked());
+        else if (name != "vdo") outputProfiles_.insert(name, outputConfigFromUi());
         QJsonObject profiles;
         for (auto it = outputProfiles_.cbegin(); it != outputProfiles_.cend(); ++it) {
             const auto &config = it.value();
@@ -1684,7 +1688,10 @@ void MainWindow::setupUI() {
                 }
             }
         }
-        if (spoutPremultipliedCheck_) setFormRowVisible(advancedForm_, spoutPremultipliedCheck_, sourceMode == "spout");
+        if (isLive_ && chunkcastSelected() && !publishedWithAudio_)
+            audioSourceSelect_->setCurrentIndex(audioSourceSelect_->findData("none"));
+        if (spoutPremultipliedCheck_) setFormRowVisible(advancedForm_, spoutPremultipliedCheck_,
+            sourceMode == "spout" && !chunkcastSelected());
 #ifdef __APPLE__
         // Keep the previous window choice until the code above has saved it.
         syncAudioSourceChoices();
@@ -1715,6 +1722,11 @@ void MainWindow::setupUI() {
     });
     sourceLayout->addWidget(sourceLabel);
     sourceLayout->addWidget(sourceModeSelect_, 1);
+    switchSourceButton_ = new QPushButton("Switch source", this);
+    switchSourceButton_->setObjectName("switchSourceButton");
+    switchSourceButton_->hide();
+    sourceLayout->addWidget(switchSourceButton_);
+    connect(switchSourceButton_, &QPushButton::clicked, this, &MainWindow::switchChunkcastSource);
 #ifdef __APPLE__
     syphonAlphaSelect_ = new QComboBox(this);
     syphonAlphaSelect_->setObjectName("syphonAlphaSelect");
@@ -1934,6 +1946,9 @@ void MainWindow::setupUI() {
     outputSelect_->setObjectName("outputSelect");
     outputSelect_->setAccessibleName("Output destination");
     outputSelect_->addItem("VDO.Ninja (default)", "vdo");
+#ifdef _WIN32
+    outputSelect_->addItem("Chunkcast", "chunkcast");
+#endif
     outputSelect_->addItem("WHIP", "whip");
     outputSelect_->addItem("SRT (caller)", "srt");
     outputSelect_->addItem("RTMP / RTMPS", "rtmp");
@@ -1943,6 +1958,16 @@ void MainWindow::setupUI() {
     outputSelect_->addItem("RIST", "rist");
     installComboWheelGuard(outputSelect_);
     advancedForm->addRow("Output", outputSelect_);
+    audioOnlyCheck_ = new QCheckBox("Audio only", this);
+    audioOnlyCheck_->setObjectName("chunkcastAudioOnly");
+    audioOnlyCheck_->setToolTip("Publish the selected audio mix without a video track.");
+    advancedForm->addRow(audioOnlyCheck_);
+    audioOnlyCheck_->hide();
+    connect(audioOnlyCheck_, &QCheckBox::toggled, this, [this] {
+        updateOutputControls();
+        syncCodecUiState();
+        savePersistedSettings();
+    });
     outputPanel_ = new QWidget(this);
     outputPanel_->setObjectName("outputPanel");
     outputForm_ = new QFormLayout(outputPanel_);
@@ -2590,6 +2615,15 @@ void MainWindow::setupUI() {
         }
     });
     shareActionsLayout->addWidget(openShareLinkButton_);
+    muteBroadcastButton_ = new QPushButton("Mute broadcast", this);
+    muteBroadcastButton_->setObjectName("muteBroadcastButton");
+    muteBroadcastButton_->setCheckable(true);
+    muteBroadcastButton_->hide();
+    shareActionsLayout->addWidget(muteBroadcastButton_);
+    connect(muteBroadcastButton_, &QPushButton::toggled, this, [this](bool muted) {
+        muteBroadcastButton_->setText(muted ? "Unmute broadcast" : "Mute broadcast");
+        if (core_) core_->muteBroadcast(muted);
+    });
     shareActionsLayout->addStretch();
     layout->addLayout(shareActionsLayout);
 
@@ -2984,6 +3018,7 @@ void MainWindow::onWindowSelected(const QString &windowId) {
     const bool hasSelection = !windowId.isEmpty();
     refreshSelectedWindowPreview();
     updateGoLiveButton();
+    if (isLive_ && chunkcastSelected()) return;
     if (hasSelection) {
         const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
         updateStatus(
@@ -3304,6 +3339,7 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
 
     versus::app::StartOptions options;
     options.output = outputConfigFromUi();
+    if (options.output.protocol == output::Protocol::Chunkcast) options.server.clear();
     options.streamId = resolvedStreamId.toStdString();
     options.room = roomText.isEmpty() ? parsedTarget.room.toStdString() : roomText.toStdString();
     options.password = passwordText.isEmpty() ? parsedTarget.password.toStdString() : passwordText.toStdString();
@@ -3651,6 +3687,8 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                         self->updateStatus(self->localTestReport_.isEmpty() ? "Local test cancelled" : self->localTestReport_, "idle");
                     }
                 } else self->updateStatus("Stopped", "idle");
+                self->displayedLink_.clear();
+                self->muteBroadcastButton_->setChecked(false);
                 if (self->shareLabel_) {
                     self->shareLabel_->clear();
                 }
@@ -3730,7 +3768,8 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         const int bitrate = selectedBitrateKbps();
 
         const auto *trial = localTest && !trials_.empty() ? &trials_[trialIndex_] : nullptr;
-        const QString encoderMode = trial ? trial->encoder : encoderSelect_->currentData().toString();
+        const bool audioOnly = chunkcastSelected() && audioOnlyCheck_->isChecked();
+        const QString encoderMode = trial ? trial->encoder : audioOnly ? "auto" : encoderSelect_->currentData().toString();
         auto config = buildEncoderConfigFromUi(trial ? trial->width : width, trial ? trial->height : height,
                                                trial ? trial->fps : fps, bitrate, encoderMode);
         if (config.packedAlpha) {
@@ -3790,7 +3829,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
             static_cast<float>(microphoneAudioGainSpin_ ? microphoneAudioGainSpin_->value() : 100) / 100.0f;
         const bool audioLimiterEnabled = audioLimiterCheck_ ? audioLimiterCheck_->isChecked() : true;
         const int audioBitrateKbps = audioBitrateSpin_ ? audioBitrateSpin_->value() : versus::defaults::AudioBitrateKbps;
-        const int audioChannels = audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
+        const int audioChannels = !chunkcastSelected() && audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
         const bool externalOutput = outputSelect_->currentData().toString() != "vdo";
 #ifdef __APPLE__
         if (!externalOutput && config.codec == versus::video::VideoCodec::H265 && encoderMode == "software") {
@@ -3810,6 +3849,10 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         const bool pcmAudio = !externalOutput && audioCodecSelect_->currentData().toString() == "pcm";
         const bool audioRed = !externalOutput && audioRedCheck_->isChecked() && !pcmAudio;
         const std::string selectedWindowId = selectedWindowId_.toStdString();
+        publishedSourceId_ = selectedWindowId_;
+        publishedSourceMode_ = sourceModeValue;
+        publishedAudioMode_ = audioSourceValue;
+        publishedWithAudio_ = audioSourceValue != "none" || includeMicrophone;
         spdlog::info("[UI] Applying encoder config: {}x{} @{}fps {}kbps mode={} codec={} alpha={} alphaBackground={} browserAlpha={}",
                      config.width,
                      config.height,
@@ -3822,7 +3865,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                      config.packedAlpha);
 
         const bool requiresFfmpeg =
-            muxedOutput || codecUsesExternalFfmpeg(config.codec) || config.forceFfmpegNvenc || config.enableAlpha ||
+            (chunkcastSelected() && !audioOnly) || muxedOutput || codecUsesExternalFfmpeg(config.codec) || config.forceFfmpegNvenc || config.enableAlpha ||
             (config.explicitEncoderSelection && (config.preferredHardware == versus::video::HardwareEncoder::QuickSync || config.preferredHardware == versus::video::HardwareEncoder::AMF));
 
         const QString streamTargetRaw = (externalOutput || localTest) ? QString() : streamIdInput_->text().trimmed();
@@ -3842,6 +3885,10 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
             return;
         }
         versus::app::StartOptions options = localTest ? app::StartOptions{} : buildStartOptionsFromUi();
+        if (options.output.audioOnly && audioSourceValue == "none" && !includeMicrophone) {
+            updateStatus("Choose an audio source or microphone to broadcast audio only.", "error");
+            return;
+        }
         options.testStream = localTest;
         if (localTest) options.freshFrames = !externalOutput && freshFramesCheck_->isChecked();
         const auto outputError = output::validateConfig(options.output);
@@ -3949,7 +3996,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                         failureStatus = audioChannels == 6 && pcmAudio
                             ? "Six-channel audio requires Opus. Select Opus to start."
                             : "Failed to apply audio encoding settings";
-                    } else if (!core->startCapture(sourceMode, selectedWindowId)) {
+                    } else if (!core->startCapture(sourceMode, selectedWindowId, options.output.audioOnly)) {
                         const std::string detail = core->lastCaptureError();
                         failureStatus = detail.empty()
                             ? QStringLiteral("Failed to start capture")
@@ -4066,38 +4113,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                     self->core_->isExternalOutput() ? "connecting" : "live");
                 self->refreshPublisherCameraPreview();
 
-                const QString shareLink = QString::fromStdString(self->core_->getShareLink());
-                if (self->shareLabel_) {
-                    if (shareLink.isEmpty()) {
-                        self->shareLabel_->clear();
-                    } else {
-                        const QString escapedLink = shareLink.toHtmlEscaped();
-                        self->shareLabel_->setText(
-                            QString("<a href=\"%1\" style=\"color: %2; text-decoration: underline;\">%1</a>")
-                                .arg(escapedLink, COLOR_ACCENT));
-                    }
-                    self->shareLabel_->setTextFormat(Qt::RichText);
-                    self->shareLabel_->setTextInteractionFlags(Qt::TextBrowserInteraction);
-                    self->shareLabel_->setOpenExternalLinks(true);
-                }
-                if (self->copyShareLinkButton_) {
-                    self->copyShareLinkButton_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->openShareLinkButton_) {
-                    self->openShareLinkButton_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->copyShareLinkAction_) {
-                    self->copyShareLinkAction_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->copyShareLinkTrayAction_) {
-                    self->copyShareLinkTrayAction_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->openShareLinkAction_) {
-                    self->openShareLinkAction_->setEnabled(!shareLink.isEmpty());
-                }
-                if (self->openShareLinkTrayAction_) {
-                    self->openShareLinkTrayAction_->setEnabled(!shareLink.isEmpty());
-                }
+                self->updateShareLink();
 
                 if (self->statsPanel_) {
                     self->statsPanel_->setVisible(true);
@@ -4161,6 +4177,65 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
     updateGoLiveButton();
 }
 
+void MainWindow::updateShareLink() {
+    const QString link = QString::fromStdString(core_->getShareLink());
+    if (displayedLink_ == link && !link.isEmpty()) return;
+    displayedLink_ = link;
+    const QString escaped = link.toHtmlEscaped();
+    shareLabel_->setText(link.isEmpty() ? QString() :
+        QString("<a href=\"%1\" style=\"color: %2; text-decoration: underline;\">%3</a>")
+            .arg(escaped, COLOR_ACCENT, chunkcastSelected() ? QString("Chunkcast viewer link") : escaped));
+    shareLabel_->setTextFormat(Qt::RichText);
+    for (auto *button : {copyShareLinkButton_, openShareLinkButton_})
+        button->setEnabled(!link.isEmpty());
+    for (auto *action : {copyShareLinkAction_, copyShareLinkTrayAction_, openShareLinkAction_, openShareLinkTrayAction_})
+        if (action) action->setEnabled(!link.isEmpty());
+}
+
+void MainWindow::switchChunkcastSource() {
+    if (!isLive_ || !chunkcastSelected() || testingLocally_ || hasPendingAsyncOperation() ||
+        startInProgress_ || stopInProgress_ || selectedWindowId_.isEmpty()) return;
+    const auto mode = sourceModeSelect_->currentData().toString();
+    const auto id = selectedWindowId_;
+    const auto audio = audioSourceSelect_->currentData().toString();
+    const auto oldMode = publishedSourceMode_, oldId = publishedSourceId_, oldAudio = publishedAudioMode_;
+    startInProgress_ = true;
+    setConfigControlsEnabled(false);
+    updateGoLiveButton();
+    updateStatus("Switching source...", "connecting");
+    QPointer<MainWindow> self(this);
+    const bool audioOnly = audioOnlyCheck_->isChecked();
+    startFuture_ = QtConcurrent::run([self, core = core_, mode, id, audio, audioOnly, oldMode, oldId, oldAudio] {
+        core->setAudioSourceMode(audioSourceModeFromUiValue(audio));
+        const bool started = core->startCapture(videoSourceModeFromUiValue(mode), id.toStdString(), audioOnly);
+        bool restored = false;
+        if (!started) {
+            core->setAudioSourceMode(audioSourceModeFromUiValue(oldAudio));
+            restored = core->startCapture(videoSourceModeFromUiValue(oldMode), oldId.toStdString(), audioOnly);
+        }
+        if (!self) return;
+        QMetaObject::invokeMethod(self, [self, started, restored, id, mode, audio] {
+            if (!self) return;
+            self->startFuture_.waitForFinished();
+            self->startInProgress_ = false;
+            if (started) {
+                self->publishedSourceId_ = id;
+                self->publishedSourceMode_ = mode;
+                self->publishedAudioMode_ = audio;
+            } else if (restored) {
+                self->updateStatus("Source unavailable. Still broadcasting the previous source.", "error");
+            }
+            self->setConfigControlsEnabled(false);
+            self->updateGoLiveButton();
+            if ((!started && !restored) || self->stopAfterPendingStart_) {
+                self->stopAfterPendingStart_ = false;
+                self->requestStop();
+            }
+            self->maybeQuitAfterPendingOperations();
+        }, Qt::QueuedConnection);
+    });
+}
+
 void MainWindow::updateGoLiveButton() {
 #ifdef __APPLE__
     refreshMicrophoneWarning();
@@ -4170,11 +4245,16 @@ void MainWindow::updateGoLiveButton() {
     }
 
     const bool running = isLive_ && !stopInProgress_ && !testingLocally_;
+    const bool casting = running && chunkcastSelected();
+    switchSourceButton_->setVisible(casting);
+    switchSourceButton_->setEnabled(casting && !startInProgress_ && !selectedWindowId_.isEmpty() &&
+        (selectedWindowId_ != publishedSourceId_ || sourceModeSelect_->currentData().toString() != publishedSourceMode_));
+    if (muteBroadcastButton_) muteBroadcastButton_->setVisible(casting && publishedWithAudio_);
     if (compactAction_) compactAction_->setEnabled(running);
     if (viewersAction_) viewersAction_->setEnabled(running && core_ && !core_->isExternalOutput());
-    testStreamButton_->setVisible(!isLive_ && !startInProgress_ && !stopInProgress_);
+    testStreamButton_->setVisible(!chunkcastSelected() && !isLive_ && !startInProgress_ && !stopInProgress_);
     testStreamButton_->setEnabled(!selectedWindowId_.isEmpty() && platform::capabilities().canPublish());
-    compareAction_->setEnabled(testStreamButton_->isEnabled() && !isLive_ && !startInProgress_ && !stopInProgress_);
+    compareAction_->setEnabled(!chunkcastSelected() && testStreamButton_->isEnabled() && !isLive_ && !startInProgress_ && !stopInProgress_);
     if (startInProgress_) {
         goLiveButton_->setText("STARTING...");
         goLiveButton_->setAccessibleName("Starting stream");
@@ -4338,6 +4418,7 @@ void MainWindow::onStatsTimer() {
                 updateStatus(QString::fromStdString(state.message), state.state == output::State::Live ? "live" :
                     state.state == output::State::Error ? "error" : "connecting");
             const auto protocol = outputConfigFromUi().protocol;
+            if (protocol == output::Protocol::Chunkcast) updateShareLink();
             if (protocol == output::Protocol::Srt || protocol == output::Protocol::Udp || protocol == output::Protocol::Rist || protocol == output::Protocol::Rtmp || output::isRtsp(protocol)) {
                 stats.audioBitrateIsTarget = audioSourceSelect_->currentData().toString() != "none" || includeMicrophoneCheck_->isChecked();
                 stats.audioBitrate = stats.audioBitrateIsTarget ? aacBitrateSpin_->value() : 0;
@@ -4365,6 +4446,16 @@ void MainWindow::onStatsTimer() {
             stats.encoder = encoderName;
         }
         stats.rtt = health.videoRttMs;
+        if (chunkcastSelected()) {
+            if (audioOnlyCheck_->isChecked()) {
+                stats.audioOnly = true;
+                stats.codec = "Opus";
+                stats.encoder = "libopus";
+            } else {
+                stats.audioBitrateIsTarget = publishedWithAudio_;
+                stats.audioBitrate = publishedWithAudio_ ? versus::defaults::AudioBitrateKbps : 0;
+            }
+        }
 
         if (encoderStatusLabel_) {
             const QString requestedEncoder = QString::fromStdString(
@@ -4437,6 +4528,10 @@ output::Config MainWindow::outputConfigFromUi() const {
     output::Config config;
     if (!outputSelect_) return config;
     config.protocol = output::parseProtocol(outputSelect_->currentData().toString().toStdString());
+    if (chunkcastSelected() && !switchingOutput_) {
+        config.audioOnly = audioOnlyCheck_->isChecked();
+        return config;
+    }
     config.url = outputUrlInput_->text().trimmed().toStdString();
     const auto secret = outputSecretInput_->text().toStdString();
     if (config.protocol == output::Protocol::Whip) config.bearerToken = secret;
@@ -4448,10 +4543,14 @@ output::Config MainWindow::outputConfigFromUi() const {
     return config;
 }
 
+bool MainWindow::chunkcastSelected() const {
+    return outputSelect_ && outputSelect_->currentData().toString() == "chunkcast";
+}
+
 void MainWindow::switchOutputProtocol() {
     if (switchingOutput_) return;
     switchingOutput_ = true;
-    if (previousOutput_ != "vdo") {
+    if (previousOutput_ != "vdo" && previousOutput_ != "chunkcast") {
         auto old = outputConfigFromUi();
         old.protocol = output::parseProtocol(previousOutput_.toStdString());
         old.bearerToken.clear(); old.streamKey.clear(); old.passphrase.clear();
@@ -4474,6 +4573,7 @@ void MainWindow::switchOutputProtocol() {
     switchingOutput_ = false;
     updateOutputControls();
     syncCodecUiState();
+    updateGoLiveButton();
     savePersistedSettings();
 }
 
@@ -4482,11 +4582,26 @@ void MainWindow::updateOutputControls() {
     const QString protocol = outputSelect_->currentData().toString();
     const bool vdo = protocol == "vdo", srt = protocol == "srt", whip = protocol == "whip", rtsp = protocol.startsWith("rtsp");
     vdoTargetPanel_->setVisible(vdo);
-    setFormRowVisible(advancedForm_, outputPanel_, !vdo);
-    outputSummaryLabel_->setVisible(!vdo);
+    const bool chunkcast = chunkcastSelected();
+    setFormRowVisible(advancedForm_, outputPanel_, !vdo && !chunkcast);
+    setFormRowVisible(advancedForm_, audioOnlyCheck_, chunkcast);
+#ifdef _WIN32
+    const bool video = !chunkcast || !audioOnlyCheck_->isChecked();
+    for (QWidget *field : std::initializer_list<QWidget *>{encoderSelect_, resolutionSelect_, fpsSelect_,
+            bitrateSelect_, customBitrateSpin_, ffmpegPathInput_, ffmpegOptionsInput_, ffmpegStatusLabel_})
+        setFormRowVisible(advancedForm_, field, video);
+    for (QWidget *field : std::initializer_list<QWidget *>{alphaBackgroundModeSelect_, alphaBackgroundColorButton_, audioEncodingToggle_})
+        setFormRowVisible(advancedForm_, field, !chunkcast);
+    setFormRowVisible(advancedForm_, spoutPremultipliedCheck_,
+        !chunkcast && sourceModeSelect_->currentData().toString() == "spout");
+    audioEncodingPanel_->setVisible(!chunkcast && audioEncodingToggle_->isChecked());
+    if (encoderStatusLabel_) encoderStatusLabel_->setVisible(video);
+#endif
+    outputSummaryLabel_->setVisible(!vdo && !chunkcast);
     outputSummaryLabel_->setText(QString::fromStdString(output::destinationLabel(outputConfigFromUi())));
     if (heroSubtitle_) heroSubtitle_->setText(vdo
         ? "Share a game or app window with VDO.Ninja."
+        : chunkcast ? "Go live and share your Chunkcast viewer link."
         : "Send a game or app window to your streaming server.");
     for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_, videoPacingCheck_,
             freshFramesCheck_, protectAudioCheck_, adaptiveBitrateCheck_, viewerFallbackCheck_, videoFecCheck_,
@@ -4593,9 +4708,18 @@ void MainWindow::syncCodecUiState() {
     const bool usesExternalFfmpeg = codecUsesExternalFfmpeg(selectedCodec);
     const QString mode = encoderSelect_->currentData().toString();
     const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec();
+    const bool publishingMp4 = chunkcastSelected() && !audioOnlyCheck_->isChecked();
     const bool enableFfmpegFields = muxedOutput || mode == "ffmpeg_nvenc" || mode == "qsv" || mode == "amf" || usesExternalFfmpeg || alphaWorkflowSelected;
     if (ffmpegPathInput_) {
-        ffmpegPathInput_->setEnabled(configControlsEnabled_ && enableFfmpegFields);
+        ffmpegPathInput_->setEnabled(configControlsEnabled_ && (publishingMp4 || enableFfmpegFields));
+#ifdef _WIN32
+        if (chunkcastSelected()) {
+            const bool showPath = publishingMp4 && (enableFfmpegFields || !ffmpegPathInput_->text().trimmed().isEmpty());
+            setFormRowVisible(advancedForm_, ffmpegPathInput_, showPath);
+            setFormRowVisible(advancedForm_, ffmpegStatusLabel_, showPath);
+            setFormRowVisible(advancedForm_, ffmpegOptionsInput_, publishingMp4 && enableFfmpegFields);
+        }
+#endif
     }
     if (ffmpegOptionsInput_) {
         // Browser alpha rejects custom FFmpeg options. Do not invite new ones, but keep leftover
@@ -4622,7 +4746,7 @@ void MainWindow::syncCodecUiState() {
     const bool browserAlphaCodec = selectedCodec == versus::video::VideoCodec::H264;
     bool supportsAlpha = !externalOutput && (browserAlpha ? browserAlphaCodec : codecSupportsAlphaWorkflow(selectedCodec));
     if (spoutPremultipliedCheck_) {
-        setFormRowVisible(advancedForm_, spoutPremultipliedCheck_, sourceModeSelect_->currentData().toString() == "spout");
+        setFormRowVisible(advancedForm_, spoutPremultipliedCheck_, !chunkcastSelected() && sourceModeSelect_->currentData().toString() == "spout");
         spoutPremultipliedCheck_->setEnabled(configControlsEnabled_);
     }
     if (alphaTransportSelect_) alphaTransportSelect_->setEnabled(configControlsEnabled_ && !externalOutput);
@@ -4730,7 +4854,7 @@ void MainWindow::refreshFfmpegStatus() {
     const auto selectedCodec = codecFromUiValue(effectiveCodecValue());
     const bool needsFfmpeg =
         codecSelect_ &&
-        (muxedOutput || codecUsesExternalFfmpeg(selectedCodec) ||
+        (muxedOutput || (chunkcastSelected() && !audioOnlyCheck_->isChecked()) || codecUsesExternalFfmpeg(selectedCodec) ||
          (encoderSelect_ && (encoderSelect_->currentData().toString() == "ffmpeg_nvenc" ||
                              (encoderSelect_->currentData().toString() == "qsv" || encoderSelect_->currentData().toString() == "amf"))) ||
          alphaWorkflowSelected);
@@ -5065,6 +5189,14 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
             return;
         }
         const auto config = outputConfigFromUi();
+        if (config.protocol == output::Protocol::Chunkcast) {
+            connectionHealthLabel_->setText(QString("Chunkcast   |   %1 %2   |   %3 direct %4")
+                .arg(status.viewers).arg(status.viewers == 1 ? "viewer" : "viewers")
+                .arg(status.openPeers).arg(status.openPeers == 1 ? "peer" : "peers"));
+            connectionMediaLabel_->setText(QString("%1 signed chunks   |   %2 relay frames   |   %3 reconnects")
+                .arg(status.chunks).arg(status.relayFrames).arg(status.reconnects));
+            return;
+        }
         if (connectionHealthLabel_) connectionHealthLabel_->setText(QString::fromStdString(output::destinationLabel(config)) +
             QString(" | Reconnects: %1 | Queued: %2 KiB").arg(status.reconnects).arg(status.queuedBytes / 1024));
         if (connectionMediaLabel_) {
@@ -5080,6 +5212,8 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
 
 void MainWindow::setConfigControlsEnabled(bool enabled) {
     configControlsEnabled_ = enabled;
+    const bool switchingSource = isLive_ && chunkcastSelected() && !startInProgress_ && !stopInProgress_ && !testingLocally_;
+    audioOnlyCheck_->setEnabled(enabled);
     for (QWidget *field : std::initializer_list<QWidget *>{outputSelect_, outputUrlInput_, outputSecretInput_,
             outputSecretRevealButton_, outputStreamIdInput_, outputLatencySpin_, aacBitrateSpin_})
         if (field) field->setEnabled(enabled && platform::capabilities().canPublish());
@@ -5091,13 +5225,13 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     }
 
     if (windowListWidget_) {
-        windowListWidget_->setEnabled(enabled);
+        windowListWidget_->setEnabled(enabled || switchingSource);
     }
 #ifdef __APPLE__
     if (syphonAlphaSelect_) syphonAlphaSelect_->setEnabled(enabled);
 #endif
     if (sourceModeSelect_) {
-        sourceModeSelect_->setEnabled(enabled && platform::capabilities().canCapture());
+        sourceModeSelect_->setEnabled((enabled || switchingSource) && platform::capabilities().canCapture());
     }
     if (cameraResolutionSelect_) {
         cameraResolutionSelect_->setEnabled(enabled);

@@ -76,6 +76,33 @@ class MatroskaStream {
         return out;
     }
 
+    // Audio-only Chunkcast uses WebM clusters of 20 ms stereo Opus packets.
+    static QByteArray opusHeader(quint16 preSkip) {
+        const auto ebml = integer(0x4286, 1) + integer(0x42f7, 1) + integer(0x42f2, 4) + integer(0x42f3, 8)
+            + element(0x4282, "webm") + integer(0x4287, 4) + integer(0x4285, 2);
+        const auto info = integer(0x2ad7b1, 1000000) + element(0x4d80, "Game Capture") + element(0x5741, "Game Capture");
+        QByteArray head("OpusHead\x01\x02", 10);
+        head.append(char(preSkip)).append(char(preSkip >> 8));
+        head += QByteArray::fromHex("80bb0000000000"); // 48 kHz, unity gain, mapping family 0.
+        const auto track = integer(0xd7, 1) + integer(0x73c5, 1) + integer(0x83, 2) + integer(0x9c, 0)
+            + element(0x86, "A_OPUS") + element(0x63a2, head)
+            + integer(0x56aa, preSkip * 1000000000ULL / 48000) + integer(0x56bb, 80000000)
+            + element(0xe1, element(0xb5, QByteArray::fromHex("473b8000")) + integer(0x9f, 2));
+        return element(0x1a45dfa3, ebml) + QByteArray::fromHex("1853806701ffffffffffffff")
+            + element(0x1549a966, info) + element(0x1654ae6b, element(0xae, track));
+    }
+    static QByteArray opusCluster(uint64_t timestampMs, const std::vector<QByteArray> &packets) {
+        auto data = integer(0xe7, timestampMs);
+        int offset = 0;
+        for (const auto &packet : packets) {
+            QByteArray block(1, char(0x81));
+            appendBig(block, offset, 2);
+            data += element(0xa3, block.append(char(0x80)) + packet);
+            offset += 20;
+        }
+        return element(0x1f43b675, data);
+    }
+
     QByteArray video(const std::vector<QByteArray> &units, int64_t relativePts100ns, bool keyframe) {
         QByteArray payload;
         for (const auto &nal : units) { appendBig(payload, uint64_t(nal.size()), 4); payload += nal; }

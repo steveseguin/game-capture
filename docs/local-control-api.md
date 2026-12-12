@@ -226,6 +226,8 @@ Compare `video_kbps` (packetized video before pacing), `repair_percent` (request
 
 `pipeline` reports average `capture_to_worker_ms` for fresh frames and `encode_ms` for the main encoder. A positive `live_limit_kbps` caps the configured target. A positive `adaptive_target_kbps` shows the lower target selected during congestion. Zero means no override and -1 means live adjustment is unavailable. Check `peers[].room.assigned_tier` for each viewer's current quality. A positive `pipeline.fallback_target_kbps` shows the target shared by direct viewers on the 360p stream.
 
+If source discovery reports `chunkcast: true`, use `--headless --output=chunkcast` with an exact source. Add `--chunkcast-audio-only` to send only the audio mix. The app prints the viewer link when signed media is ready. Copy `output.watch_url` unchanged from diagnostics, including its fragment. Track `output.viewers`, `output.open_peers`, `output.chunks`, `output.chunk_bytes` and `output.relay_frames` to see how the broadcast is being distributed.
+
 Use `--headless --output=local-test` with a source and `--diagnostics-out=PATH` for a private check. Read `stream_test` for decoded frames, audio activity and delay from the scheduled video slot to local decode. When enough frames arrive, `stream_test.recommendation` suggests local encoder settings. Check upload capacity separately. This mode exits automatically without publishing.
 
 When `video.video_pacing` is on, each peer's `transport.video_pacing` shows the current queue in bytes, packets released, packets scheduled for later delivery, mean and maximum queue delay in milliseconds, largest encoded frame in bytes and failures. Counters reset when the transport is replaced. Queue delay excludes network transit and playback buffering.

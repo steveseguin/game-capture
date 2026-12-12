@@ -1,0 +1,612 @@
+#include <rtc/rtc.hpp>
+#include <opus.h>
+
+#include "chunkcast.h"
+#include "chunkcast_wire.h"
+#include "matroska_stream.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QUrl>
+#include <QSslConfiguration>
+#include <QUuid>
+#include <spdlog/spdlog.h>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <thread>
+
+namespace versus::output {
+using namespace chunkcast;
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+constexpr qsizetype maxFragment = 8 * 1024 * 1024;
+constexpr int maxPeers = 5;
+constexpr size_t maxBuffered = 4 * 1024 * 1024;
+
+void send(rtc::Channel &channel, const QByteArray &bytes) {
+    // false means the transport queued the message, not a send error.
+    channel.send(reinterpret_cast<const std::byte *>(bytes.constData()), size_t(bytes.size()));
+}
+
+QByteArray read(rtc::Channel &channel) {
+    auto message = channel.receive();
+    if (!message) return {};
+    const auto *bytes = std::get_if<rtc::binary>(&*message);
+    if (!bytes || bytes->size() > 128 * 1024) return {};
+    return QByteArray(reinterpret_cast<const char *>(bytes->data()), bytes->size());
+}
+
+struct Audio {
+    std::unique_ptr<OpusEncoder, decltype(&opus_encoder_destroy)> encoder{nullptr, opus_encoder_destroy};
+    QByteArray samples;
+    std::vector<QByteArray> packets;
+    quint64 timestamp = 0;
+
+    QByteArray start() {
+        int error, delay;
+        encoder.reset(opus_encoder_create(48000, 2, OPUS_APPLICATION_AUDIO, &error));
+        if (!encoder || opus_encoder_ctl(encoder.get(), OPUS_SET_BITRATE(128000)) != OPUS_OK ||
+            opus_encoder_ctl(encoder.get(), OPUS_GET_LOOKAHEAD(&delay)) != OPUS_OK)
+            throw std::runtime_error("Could not start Chunkcast audio.");
+        timestamp = 0;
+        samples.clear();
+        packets.clear();
+        return detail::MatroskaStream::opusHeader(quint16(delay));
+    }
+
+    template<class Emit> void encode(const QByteArray &pcm, Emit publish) {
+        samples += pcm;
+        constexpr int frameBytes = 960 * 2 * sizeof(float);
+        while (samples.size() >= frameBytes) {
+            float input[960 * 2];
+            std::memcpy(input, samples.constData(), frameBytes);
+            samples.remove(0, frameBytes);
+            unsigned char packet[1500];
+            const int n = opus_encode_float(encoder.get(), input, 960, packet, sizeof packet);
+            if (n <= 0) throw std::runtime_error("Chunkcast audio encoding failed.");
+            packets.emplace_back(reinterpret_cast<const char *>(packet), n);
+            if (packets.size() == 20) {
+                publish(detail::MatroskaStream::opusCluster(timestamp, packets));
+                timestamp += 400;
+                packets.clear();
+            }
+        }
+    }
+};
+
+struct Peer {
+    // Only this small candidate mailbox crosses into libdatachannel callbacks.
+    // Destruction of a session never leaves a callback referring to it.
+    struct Candidates {
+        std::mutex mutex;
+        std::vector<rtc::Candidate> local;
+    };
+    std::shared_ptr<Candidates> candidates = std::make_shared<Candidates>();
+    std::shared_ptr<rtc::PeerConnection> pc;
+    std::shared_ptr<rtc::DataChannel> channel;
+    QString connection = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    std::vector<rtc::Candidate> pending;
+    Clock::time_point created = Clock::now(), lastReplay{}, lastRepair{};
+    bool offered = false, answered = false, started = false;
+    quint32 messageId = 0, next = 0;
+
+    Peer() {
+        rtc::Configuration config;
+        config.disableAutoNegotiation = true;
+        // Use the same STUN service as the Chunkcast SDK.
+        config.iceServers.emplace_back("stun:stun.l.google.com:19302");
+        pc = std::make_shared<rtc::PeerConnection>(config);
+        pc->onLocalCandidate([box = candidates](rtc::Candidate candidate) {
+            std::lock_guard lock(box->mutex);
+            if (box->local.size() < 64) box->local.push_back(std::move(candidate));
+        });
+        channel = pc->createDataChannel("chunkcast-media");
+        pc->setLocalDescription();
+    }
+    ~Peer() {
+        try { pc->close(); } catch (...) {}
+    }
+
+    void write(const QByteArray &frame) {
+        for (const auto &part : fragment(frame, ++messageId)) send(*channel, part);
+    }
+    void write(const SignedChunk &pair) {
+        write(pair.signature);
+        write(pair.media);
+    }
+};
+} // namespace
+
+struct Chunkcast::Impl {
+    Impl(bool audioOnly, std::function<void()> keyframe)
+        : audioOnly(audioOnly), requestKeyframe(std::move(keyframe)) {}
+    const bool audioOnly;
+    std::function<void()> requestKeyframe;
+    std::mutex mutex;
+    Status state;
+    std::thread worker;
+    std::atomic<bool> stopping{false}, accepting{false};
+    std::condition_variable wake;
+    std::deque<QByteArray> pending;
+    qsizetype pendingBytes = 0;
+    bool peerOffline = true;
+    bool haveInit = false; // Only touched by the FFmpeg reader.
+    QString relay = "wss://chunkcast.com", watch = "https://chunkcast.com/watch.html";
+
+    void fail(const char *reason) {
+        std::lock_guard lock(mutex);
+        if (state.state == State::Error || stopping) return;
+        accepting = false;
+        state.state = State::Error;
+        state.message = reason;
+        state.watchUrl.clear();
+        spdlog::error("[Chunkcast] {}", reason);
+        wake.notify_all();
+    }
+
+    bool enqueue(QByteArray data) {
+        std::lock_guard lock(mutex);
+        if (!accepting || stopping || data.isEmpty()) return false;
+        if (state.state == State::Reconnecting && peerOffline && (audioOnly || data.mid(4, 4) != "ftyp")) return true;
+        if (pendingBytes + data.size() > maxFragment || pending.size() >= (audioOnly ? 100 : 16)) return false;
+        pendingBytes += data.size();
+        pending.push_back(std::move(data));
+        wake.notify_one();
+        return true;
+    }
+
+    // All transport, signing and replay state belongs to the publisher thread.
+    std::unique_ptr<Broadcast> identity;
+    std::unique_ptr<rtc::WebSocket> socket;
+    std::map<QString, std::unique_ptr<Peer>> peers;
+    std::map<QString, Clock::time_point> assigned;
+    QString peerId;
+    qint64 epoch = 0;
+    QByteArray init, header;
+    std::optional<SignedChunk> base;
+    std::deque<SignedChunk> cache;
+    qsizetype cacheBytes = 0;
+    Audio audio;
+    Clock::time_point lastKeyframe{}, heartbeat{}, connected{};
+    bool relayActive = false, live = false;
+
+    void keyframe() {
+        if (!audioOnly && Clock::now() - lastKeyframe >= 750ms) {
+            lastKeyframe = Clock::now();
+            requestKeyframe();
+        }
+    }
+
+    void signalRelay(const QJsonObject &message) { send(*socket, jsonFrame(Signal, message)); }
+    void signalPeer(const QString &id, Peer &peer, QJsonObject data) {
+        data["connectionId"] = peer.connection;
+        data["capabilities"] = QJsonObject{{"version", 1}, {"meshFragmentReassembly", true},
+            {"meshFragmentFrameType", int(Fragment)}, {"meshControlFrameType", int(Control)}, {"meshRepair", true}};
+        signalRelay({{"type", "signal"}, {"to", id}, {"data", data}});
+    }
+
+    const SignedChunk *cached(quint32 sequence) const {
+        if (cache.empty() || sequence < cache.front().sequence || sequence > cache.back().sequence) return nullptr;
+        return &cache[sequence - cache.front().sequence];
+    }
+    quint32 startup() const {
+        if (cache.empty()) return 1;
+        for (auto it = cache.rbegin(); it != cache.rend(); ++it)
+            if (it->keyframe) return it->sequence;
+        return cache.back().sequence + 1;
+    }
+
+    void relayFrame(const QByteArray &frame) {
+        if (socket->bufferedAmount() > maxFragment) throw std::runtime_error("Chunkcast relay stalled.");
+        send(*socket, frame);
+        std::lock_guard lock(mutex);
+        ++state.relayFrames;
+    }
+
+    void replayRelay(const QJsonObject &message) {
+        const auto target = message["replayTargetPeerId"].toString();
+        const bool replay = !relayActive || !target.isEmpty();
+        relayActive = message["demand"].toBool();
+        if (!relayActive || !replay || !base) return;
+        QJsonObject mark{{"type", "relay-ingest-replay"}, {"targetPeerId", target},
+                         {"replayId", QUuid::createUuid().toString(QUuid::WithoutBraces)}, {"action", "start"}};
+        if (!target.isEmpty()) signalRelay(mark);
+        relayFrame(header);
+        relayFrame(base->signature);
+        relayFrame(base->media);
+        auto first = startup();
+        const auto from = message["replayFromSequence"].toInteger(-1);
+        if (message["replayBaseOnly"].toBool() && message["replaySegmentId"].toInteger() == identity->segment()
+            && from > 0 && from <= UINT32_MAX && cached(quint32(from))) first = quint32(from);
+        for (const auto &pair : cache) {
+            if (pair.sequence < first) continue;
+            relayFrame(pair.signature);
+            relayFrame(pair.media);
+        }
+        if (!target.isEmpty()) {
+            mark["action"] = "end";
+            signalRelay(mark);
+        }
+        keyframe();
+    }
+
+    void peerSignal(const QString &id, const QJsonObject &data) {
+        auto it = peers.find(id);
+        if (it == peers.end()) return;
+        auto &peer = *it->second;
+        const auto cid = data["connectionId"].toString();
+        if (!cid.isEmpty() && cid != peer.connection) return;
+        const auto description = data["description"].toObject();
+        const auto candidate = data["candidate"].toObject();
+        try {
+            if (description["type"] == "answer" && peer.offered && !peer.answered) {
+                peer.pc->setRemoteDescription(rtc::Description(description["sdp"].toString().toStdString(), "answer"));
+                peer.answered = true;
+                for (auto &item : peer.pending) peer.pc->addRemoteCandidate(item);
+                peer.pending.clear();
+                const auto resume = data["capabilities"].toObject()["meshResume"].toObject();
+                const auto next = resume["seq"].toInteger();
+                if (resume["sid"] == identity->streamId() && resume["sg"].toInteger() == identity->segment()
+                    && next > 0 && next <= UINT32_MAX) peer.next = quint32(next);
+            } else if (!candidate["candidate"].toString().isEmpty()) {
+                rtc::Candidate item(candidate["candidate"].toString().toStdString(), candidate["sdpMid"].toString().toStdString());
+                if (peer.answered) peer.pc->addRemoteCandidate(item);
+                else if (peer.pending.size() < 64) peer.pending.push_back(std::move(item));
+            } else if (data.contains("startupRequest") && peer.started && Clock::now() - peer.lastReplay > 2s) {
+                peer.started = false;
+                peer.next = 0;
+                keyframe();
+            }
+        } catch (const std::exception &) {
+            spdlog::warn("[Chunkcast] Ignoring invalid peer signaling");
+        }
+    }
+
+    void receive(const QByteArray &frame) {
+        if (frame[0] == Feedback && frame.size() >= 10) {
+            if (qFromLittleEndian<quint32>(frame.constData()+5) || frame[9]) keyframe();
+            std::lock_guard lock(mutex);
+            state.viewers = int(qFromLittleEndian<quint32>(frame.constData()+1));
+            return;
+        }
+        if (frame[0] != Signal) return;
+        const auto msg = QJsonDocument::fromJson(frame.mid(1)).object();
+        const auto type = msg["type"].toString();
+        if (type == "welcome" && peerId.isEmpty()) {
+            peerId = msg["peerId"].toString();
+            signalRelay({{"type", "mesh-capacity"}, {"topologyMode", "server-assigned"},
+                         {"seedRole", "publisher"}, {"maxDownstreamPeers", maxPeers}});
+            { std::lock_guard lock(mutex); peerOffline = false; accepting = true; }
+            keyframe();
+        } else if (type == "mesh-topology" && msg["peerId"] == peerId && msg["epoch"].toInteger() > epoch) {
+            epoch = msg["epoch"].toInteger();
+            std::map<QString, Clock::time_point> next;
+            for (const auto &value : msg["downstreamPeerIds"].toArray()) {
+                const auto id = value.toString();
+                if (!id.isEmpty() && next.size() < maxPeers) next[id] = assigned[id];
+            }
+            assigned.swap(next);
+            std::erase_if(peers, [&](const auto &entry) { return !assigned.contains(entry.first); });
+        } else if (type == "peer-left") {
+            const auto id = msg["peerId"].toString();
+            assigned.erase(id);
+            peers.erase(id);
+        } else if (type == "relay-ingest") {
+            replayRelay(msg);
+        } else if (type == "signal") {
+            peerSignal(msg["from"].toString(), msg["data"].toObject());
+        }
+    }
+
+    void repair(Peer &peer, const QByteArray &msg) {
+        if (msg.size() < 21 || !msg.startsWith(QByteArray::fromHex("0743410102")) ||
+            qFromLittleEndian<quint32>(msg.constData() + 9) != quint32(identity->segment()) ||
+            Clock::now() - peer.lastRepair < 250ms) return;
+        const auto first = qFromLittleEndian<quint32>(msg.constData() + 13);
+        const auto last = qFromLittleEndian<quint32>(msg.constData() + 17);
+        if (last < first || last - first >= 16) return;
+        peer.lastRepair = Clock::now();
+        for (quint32 n = 0; n <= last - first; ++n) {
+            const auto pair = cached(first + n);
+            if (!pair || peer.channel->bufferedAmount() + pair->size() > maxBuffered) break;
+            peer.write(*pair);
+        }
+    }
+
+    bool pumpPeer(const QString &id, Peer &peer) {
+        using State = rtc::PeerConnection::State;
+        const auto connection = peer.pc->state();
+        if (connection == State::Failed || connection == State::Closed || peer.channel->isClosed()) return false;
+        if (!peer.offered) {
+            if (auto offer = peer.pc->localDescription()) {
+                signalPeer(id, peer, {{"description", QJsonObject{{"type", "offer"},
+                            {"sdp", QString::fromStdString(std::string(*offer))}}}});
+                peer.offered = true;
+            }
+        }
+        if (peer.offered) {
+            std::vector<rtc::Candidate> localCandidates;
+            {
+                std::lock_guard lock(peer.candidates->mutex);
+                localCandidates.swap(peer.candidates->local);
+            }
+            for (const auto &candidate : localCandidates) {
+                signalPeer(id, peer, {{"candidate", QJsonObject{{"sdpMid", QString::fromStdString(candidate.mid())},
+                    {"sdpMLineIndex", 0}, {"candidate", QString::fromStdString(candidate.candidate())}}}});
+            }
+        }
+        if (!peer.channel->isOpen()) return !peer.started && Clock::now() - peer.created < 15s;
+        if (!base || cache.empty()) return true;
+        for (int i = 0; i < 16; ++i) {
+            const auto msg = read(*peer.channel);
+            if (msg.isEmpty()) break;
+            repair(peer, msg);
+        }
+        if (!peer.started) {
+            if (peer.channel->bufferedAmount() > 512 * 1024) return true;
+            if (!cached(peer.next)) peer.next = startup();
+            if (!cached(peer.next)) { keyframe(); return true; }
+            peer.write(header);
+            peer.write(*base);
+            peer.started = true;
+            peer.lastReplay = Clock::now();
+        }
+        // Each peer advances its own cursor through the same bounded cache.
+        // A lagging peer must not stall the encoder or create unsigned gaps.
+        if (peer.next < cache.front().sequence) return false;
+        while (auto pair = cached(peer.next)) {
+            const auto buffered = peer.channel->bufferedAmount();
+            if (buffered && buffered + pair->size() > maxBuffered) break;
+            peer.write(*pair);
+            ++peer.next;
+        }
+        return true;
+    }
+
+    void pumpPeers() {
+        int open = 0;
+        size_t queued = socket->bufferedAmount();
+        for (auto &[id, retry] : assigned) {
+            if (retry > Clock::now()) continue;
+            try {
+                if (!peers.contains(id)) peers.emplace(id, std::make_unique<Peer>());
+                auto &peer = *peers.at(id);
+                if (pumpPeer(id, peer)) {
+                    if (peer.channel->isOpen()) ++open;
+                    queued += peer.channel->bufferedAmount();
+                    continue;
+                }
+            } catch (const std::exception &) {
+                spdlog::warn("[Chunkcast] Retrying an assigned peer");
+            }
+            peers.erase(id);
+            retry = Clock::now() + 1500ms;
+        }
+        std::lock_guard lock(mutex);
+        state.openPeers = open;
+        state.queuedBytes = queued;
+    }
+
+    void publish(const QByteArray &payload, bool key) {
+        if (!base) {
+            if (!key || init.isEmpty()) { keyframe(); return; }
+            header = identity->startSegment(init, audioOnly);
+            base = identity->sign(init, false);
+            if (relayActive) {
+                relayFrame(header);
+                relayFrame(base->signature);
+                relayFrame(base->media);
+            }
+        }
+        auto pair = identity->sign(payload, key);
+        if (relayActive) {
+            relayFrame(pair.signature);
+            relayFrame(pair.media);
+        }
+        cacheBytes += pair.size();
+        cache.push_back(std::move(pair));
+        while (cache.size() > 1 && (cacheBytes > maxFragment || cache.size() > 160)) {
+            cacheBytes -= cache.front().size();
+            cache.pop_front();
+        }
+        std::lock_guard lock(mutex);
+        if (!live) {
+            if (!state.watchUrl.empty()) ++state.reconnects;
+            state.watchUrl = identity->watchUrl(relay, watch).toStdString();
+            state.mimeType = identity->mime().toStdString();
+            state.state = State::Live;
+            state.message = "LIVE";
+            ++state.chunks;
+            state.chunkBytes += init.size();
+            live = true;
+        }
+        ++state.chunks;
+        state.chunkBytes += payload.size();
+    }
+
+    void pumpMedia() {
+        std::deque<QByteArray> queue;
+        {
+            std::unique_lock lock(mutex);
+            wake.wait_for(lock, 10ms, [&]{ return !pending.empty() || stopping || state.state == State::Error; });
+            if (state.state == State::Error || stopping) return;
+            queue.swap(pending);
+            pendingBytes = 0;
+        }
+        for (const auto &bytes : queue) {
+            if (peerId.isEmpty() && (audioOnly || bytes.mid(4, 4) != "ftyp")) continue;
+            if (audioOnly) {
+                audio.encode(bytes, [this](const auto &cluster) { publish(cluster, true); });
+                std::lock_guard lock(mutex);
+                ++state.audioPackets;
+                state.audioBytes += bytes.size();
+            } else if (bytes.mid(4, 4) == "ftyp") {
+                init = bytes;
+            } else {
+                publish(bytes, randomAccess(bytes));
+            }
+        }
+    }
+
+    bool finished() {
+        std::lock_guard lock(mutex);
+        return stopping || state.state == State::Error;
+    }
+    void disconnect() {
+        peers.clear();
+        assigned.clear();
+        peerId.clear();
+        epoch = 0;
+        relayActive = live = false;
+        header.clear();
+        base.reset();
+        cache.clear();
+        cacheBytes = 0;
+        if (socket) {
+            try { socket->close(); } catch (...) {}
+            socket.reset();
+        }
+    }
+    void run() {
+        try {
+            identity = std::make_unique<Broadcast>();
+            rtc::WebSocket::Configuration config;
+            config.connectionTimeout = 8s;
+            config.maxMessageSize = maxFragment + 1;
+            if (relay.startsWith("wss:")) {
+                QByteArray roots;
+                for (const auto &cert : QSslConfiguration::systemCaCertificates()) roots += cert.toPem();
+                if (roots.isEmpty()) return fail("No system certificates available for Chunkcast.");
+                config.caCertificatePemFile = roots.toStdString();
+            }
+            int attempts = 0;
+            while (!finished()) {
+                if (audioOnly) init = audio.start();
+                socket = std::make_unique<rtc::WebSocket>(config);
+                connected = heartbeat = Clock::now();
+                try {
+                    socket->open(identity->publishUrl(relay).toStdString());
+                    while (!finished() && !socket->isClosed()) {
+                        if (!live && Clock::now() - connected > 20s) break;
+                        if (socket->isOpen()) {
+                            for (int i = 0; i < 64; ++i) {
+                                const auto frame = read(*socket);
+                                if (frame.isEmpty()) break;
+                                receive(frame);
+                            }
+                            if (Clock::now() - heartbeat >= 2s) {
+                                send(*socket, QByteArray(1, Heartbeat));
+                                heartbeat = Clock::now();
+                            }
+                            pumpPeers();
+                        }
+                        pumpMedia();
+                        if (live) attempts = 0;
+                    }
+                } catch (const std::exception &) {
+                    if (socket->isOpen()) throw;
+                }
+                if (finished()) break;
+                disconnect();
+                if (++attempts > 6) { fail("Could not connect to Chunkcast. Check your network."); break; }
+                std::unique_lock lock(mutex);
+                if (state.state == State::Error) break;
+                peerOffline = true;
+                state.state = State::Reconnecting;
+                state.message = "Reconnecting to Chunkcast...";
+                state.viewers = state.openPeers = state.queuedBytes = 0;
+                // Keep the muxer's init across a reconnect, never stale live media.
+                if (!audioOnly && init.isEmpty() && !pending.empty() && pending.front().mid(4, 4) == "ftyp")
+                    init = pending.front();
+                pending.clear();
+                pendingBytes = 0;
+                wake.wait_for(lock, std::min(5000ms, 500ms * (1 << attempts)),
+                    [&] { return stopping || state.state == State::Error; });
+            }
+        } catch (const std::exception &error) {
+            spdlog::error("[Chunkcast] Publisher error: {}", error.what());
+            fail("Chunkcast publishing failed. Restart the broadcast.");
+        }
+        disconnect();
+        identity.reset();
+    }
+};
+
+Chunkcast::Chunkcast(bool audioOnly, std::function<void()> requestKeyframe)
+    : impl_(std::make_unique<Impl>(audioOnly, std::move(requestKeyframe))) {}
+Chunkcast::~Chunkcast() { stop(); }
+
+bool Chunkcast::start() {
+    const QUrl relay(qEnvironmentVariable("GAME_CAPTURE_CHUNKCAST_RELAY_URL"));
+    const QUrl watch(qEnvironmentVariable("GAME_CAPTURE_CHUNKCAST_WATCH_URL"));
+    if (!relay.isEmpty() || !watch.isEmpty()) {
+        const auto local = [](const QUrl &u) {
+            return u.isValid() && (u.host() == "localhost" || u.host() == "127.0.0.1") &&
+                u.userInfo().isEmpty() && !u.hasQuery() && !u.hasFragment();
+        };
+        if (!local(relay) || !local(watch) || (relay.scheme() != "wss" && relay.scheme() != "ws") ||
+            (watch.scheme() != "https" && watch.scheme() != "http")) {
+            impl_->fail("Set both local Chunkcast URLs or leave both unset.");
+            return false;
+        }
+        impl_->relay = relay.toString(QUrl::StripTrailingSlash);
+        impl_->watch = watch.toString();
+    }
+    impl_->state.state = State::Connecting;
+    impl_->state.message = "Connecting to Chunkcast...";
+    impl_->worker = std::thread([this] { impl_->run(); });
+    return true;
+}
+
+void Chunkcast::fail(const char *reason) { impl_->fail(reason); }
+
+void Chunkcast::stop() {
+    impl_->stopping = true;
+    impl_->wake.notify_all();
+    if (impl_->worker.joinable()) impl_->worker.join();
+}
+
+Status Chunkcast::status() const {
+    std::lock_guard lock(impl_->mutex);
+    auto result = impl_->state;
+    result.queuedBytes += impl_->pendingBytes;
+    return result;
+}
+
+bool Chunkcast::acceptsMedia() const { return impl_->accepting && !impl_->stopping; }
+
+bool Chunkcast::sendAudio(QByteArray pcm) {
+    return impl_->enqueue(std::move(pcm));
+}
+
+// FFmpeg pipe reads can split a box or contain several fragments. This
+// muxer emits exactly ftyp/moov then moof/mdat, with 32-bit box sizes.
+bool Chunkcast::writeMp4(QByteArray &input) {
+    while (input.size() >= 8) {
+        const bool init = !impl_->haveInit;
+        const qsizetype limit = init ? 1024 * 1024 : maxFragment;
+        const auto first = qFromBigEndian<quint32>(input.constData());
+        if (first < 8 || first > limit - 8 || input.sliced(4, 4) != (init ? "ftyp" : "moof"))
+            return false;
+        if (input.size() < first + 8) break;
+        const auto second = qFromBigEndian<quint32>(input.constData() + first);
+        if (second < 8 || second > limit - first || input.sliced(first + 4, 4) != (init ? "moov" : "mdat"))
+            return false;
+        if (input.size() < first + second) break;
+        if (!impl_->enqueue(input.left(first + second))) {
+            impl_->fail("Chunkcast publishing stalled. Restart the broadcast.");
+            return false;
+        }
+        impl_->haveInit = true;
+        input.remove(0, first + second);
+    }
+    return true;
+}
+} // namespace versus::output

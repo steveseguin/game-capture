@@ -200,7 +200,7 @@ class VersusApp {
     std::vector<versus::audio::AudioDeviceInfo> listAudioInputDevices();
     std::string lastCaptureError() const;
     bool startCapture(const std::string &windowId);
-    bool startCapture(VideoSourceMode mode, const std::string &sourceId);
+    bool startCapture(VideoSourceMode mode, const std::string &sourceId, bool audioOnly = false);
     void stopCapture();
     void setSelectedWindow(const std::string &windowId);
     void setVideoSourceMode(VideoSourceMode mode);
@@ -212,6 +212,7 @@ class VersusApp {
     void setAudioSourceMode(AudioSourceMode mode);
     void setIncludeMicrophone(bool enabled);
     void setMicrophoneMuted(bool muted);
+    void muteBroadcast(bool muted);
     void setMicrophoneDeviceId(const std::string &deviceId);
     void setAudioMixConfig(float primaryGain, float additionalGain, bool limiterEnabled);
     // Configure the next capture session. Remote overrides never replace this baseline.

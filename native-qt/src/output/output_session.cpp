@@ -1,5 +1,8 @@
 #include "versus/output/output_session.h"
 #include "matroska_stream.h"
+#ifdef _WIN32
+#include "chunkcast.h"
+#endif
 #include "versus/webrtc/media_clock.h"
 
 #include <opus_multistream.h>
@@ -104,6 +107,10 @@ struct Session::Impl {
     std::deque<Packet> queue;
     size_t queuedBytes = 0;
     Status current;
+#ifdef _WIN32
+    std::unique_ptr<Chunkcast> chunkcast;
+    std::atomic<bool> muted{false};
+#endif
     std::vector<webrtc::IceServerConfig> cachedIceServers;
 
     Impl(Config config, MediaConfig media, std::function<void()> request)
@@ -501,18 +508,27 @@ struct Session::Impl {
             if (media.audioEnabled) args << "-map" << "0:a:0" << "-c:a" << "aac" << "-b:a"
                 << QString::number(config.aacBitrateKbps) + 'k' << "-ar" << "48000" << "-ac" << QString::number(media.audioChannels);
             else args << "-an";
-            args << "-max_interleave_delta" << "100000" << "-flush_packets" << "1" << "-stats_period" << "0.5"
-                 << "-progress" << "pipe:1" << "-rw_timeout" << "5000000";
-            if (config.protocol == Protocol::Srt || config.protocol == Protocol::Udp || config.protocol == Protocol::Rist) args << "-f" << "mpegts" << "-mpegts_flags" << "+resend_headers" << "-muxdelay" << "0" << "-muxpreload" << "0";
-            else if (isRtsp(config.protocol)) args << "-f" << "rtsp" << "-rtsp_transport"
-                << (config.protocol == Protocol::RtspUdp ? "udp" : "tcp") << "-muxdelay" << "0" << "-pkt_size" << "1200";
-            else {
-                args << "-f" << "flv" << "-flvflags" << "no_duration_filesize";
-                if (QUrl(QString::fromStdString(config.url)).scheme() == "rtmps") args << "-tls_verify" << "1";
+            if (config.protocol == Protocol::Chunkcast) {
+                // Preserve native capture timestamps. Video is already encoded;
+                // FFmpeg just muxes H.264 and encodes the mixed PCM track once.
+                args << "-max_interleave_delta" << "0" << "-flush_packets" << "1"
+                     << "-threads" << "1" << "-f" << "mp4" << "-movflags"
+                     << "+frag_keyframe+delay_moov+default_base_moof+skip_trailer"
+                     << "-frag_duration" << "400000" << "pipe:1";
+            } else {
+                args << "-max_interleave_delta" << "100000" << "-flush_packets" << "1" << "-stats_period" << "0.5"
+                     << "-progress" << "pipe:1" << "-rw_timeout" << "5000000";
+                if (config.protocol == Protocol::Srt || config.protocol == Protocol::Udp || config.protocol == Protocol::Rist) args << "-f" << "mpegts" << "-mpegts_flags" << "+resend_headers" << "-muxdelay" << "0" << "-muxpreload" << "0";
+                else if (isRtsp(config.protocol)) args << "-f" << "rtsp" << "-rtsp_transport"
+                    << (config.protocol == Protocol::RtspUdp ? "udp" : "tcp") << "-muxdelay" << "0" << "-pkt_size" << "1200";
+                else {
+                    args << "-f" << "flv" << "-flvflags" << "no_duration_filesize";
+                    if (QUrl(QString::fromStdString(config.url)).scheme() == "rtmps") args << "-tls_verify" << "1";
+                }
+                if (config.protocol == Protocol::Rist)
+                    args << "-rist_profile" << "main" << "-buffer_size" << QString::number(config.latencyMs) << "-pkt_size" << "1316";
+                args << QString::fromStdString(destinationUrl(config));
             }
-            if (config.protocol == Protocol::Rist)
-                args << "-rist_profile" << "main" << "-buffer_size" << QString::number(config.latencyMs) << "-pkt_size" << "1316";
-            args << QString::fromStdString(destinationUrl(config));
             const auto muxStarted = Clock::now();
             process.start(QString::fromStdString(media.ffmpegPath), args, QIODevice::ReadWrite);
             if (!process.waitForStarted(2000)) throw OutputError("Output FFmpeg could not start. Check the FFmpeg path.", true);
@@ -560,12 +576,26 @@ struct Session::Impl {
             bool checkedStartup = false;
             qint64 lastFrame = 0, lastOutputTime = -1;
             QByteArray progress;
+#ifdef _WIN32
+            QByteArray mp4;
+#endif
             while (!stopping.load()) {
                 // This worker has no Qt event loop. Pump the child's output
                 // explicitly, including when the input pipe drains instantly.
                 // Do not add a timed wait to every audio/video packet; pop() sleeps when idle.
                 process.waitForReadyRead(0);
-                progress += process.readAllStandardOutput();
+#ifdef _WIN32
+                if (chunkcast) {
+                    const auto bytes = process.readAllStandardOutput();
+                    if (!bytes.isEmpty()) {
+                        mp4 += bytes;
+                        if (!chunkcast->writeMp4(mp4))
+                            throw OutputError("Chunkcast could not process the MP4 stream.", true);
+                        lastProgress = Clock::now();
+                    }
+                } else
+#endif
+                    progress += process.readAllStandardOutput();
                 if (progress.size() > 65536) throw OutputError("Output FFmpeg returned excessive progress data.");
                 for (qsizetype end; (end = progress.indexOf('\n')) >= 0;) {
                     const auto line = progress.left(end).trimmed(); progress.remove(0, end + 1);
@@ -685,24 +715,73 @@ bool Session::start() {
     const auto error = validateConfig(impl_->config);
     if (!error.empty()) { impl_->setState(State::Error, error); return false; }
     if (impl_->config.protocol == Protocol::VdoNinja) return false;
-    if (usesPcmInput() && !QFileInfo::exists(QString::fromStdString(impl_->media.ffmpegPath))) {
+    if (usesPcmInput() && !impl_->config.audioOnly && !QFileInfo::exists(QString::fromStdString(impl_->media.ffmpegPath))) {
         impl_->setState(State::Error, "Output FFmpeg is unavailable."); return false;
     }
     if (!impl_->stopping.exchange(false)) return true;
     impl_->setState(State::Connecting, "Connecting to " + destinationLabel(impl_->config));
+#ifdef _WIN32
+    if (isChunkcast()) {
+        if (impl_->config.audioOnly && !impl_->media.audioEnabled) {
+            impl_->setState(State::Error, "Choose an audio source for Chunkcast."); return false;
+        }
+        impl_->chunkcast = std::make_unique<Chunkcast>(impl_->config.audioOnly, impl_->requestKeyframe);
+        if (!impl_->chunkcast->start()) return false;
+        if (!impl_->config.audioOnly) {
+            impl_->worker = std::thread([this] {
+                try {
+                    // Keep the same SDK publisher and signing identity during
+                    // network recovery. The SDK asks for a new keyframe.
+                    while (!impl_->stopping && !impl_->chunkcast->acceptsMedia()) {
+                        if (impl_->chunkcast->status().state == State::Error) return;
+                        impl_->pause(20);
+                    }
+                    if (!impl_->stopping) impl_->runMux(false);
+                } catch (const OutputError &error) {
+                    if (!impl_->stopping) {
+                        impl_->chunkcast->fail(error.what());
+                    }
+                } catch (...) {
+                    if (!impl_->stopping) {
+                        impl_->chunkcast->fail("Chunkcast muxer stopped.");
+                    }
+                }
+                impl_->clearQueue();
+            });
+        }
+        return true;
+    }
+#endif
     impl_->worker = std::thread([this] { impl_->run(); });
     return true;
 }
 void Session::stop() {
     impl_->stopping.store(true); impl_->ready.notify_all();
+#ifdef _WIN32
+    if (impl_->chunkcast) impl_->chunkcast->stop();
+#endif
     if (impl_->worker.joinable()) impl_->worker.join();
 }
+bool Session::isChunkcast() const { return impl_->config.protocol == Protocol::Chunkcast; }
+void Session::muteBroadcast(bool muted) {
+#ifdef _WIN32
+    if (impl_->chunkcast) impl_->muted = muted;
+#endif
+}
 bool Session::wantsVideo() const {
+#ifdef _WIN32
+    if (impl_->chunkcast && (impl_->config.audioOnly || !impl_->chunkcast->acceptsMedia())) return false;
+#endif
     std::lock_guard lock(impl_->mutex);
     return !impl_->stopping.load() && impl_->current.state != State::Error;
 }
-bool Session::wantsAudio() const { return impl_->media.audioEnabled && wantsVideo(); }
-bool Session::usesPcmInput() const { return impl_->config.protocol == Protocol::Rtmp || impl_->config.protocol == Protocol::Srt || impl_->config.protocol == Protocol::Udp || impl_->config.protocol == Protocol::Rist || isRtsp(impl_->config.protocol); }
+bool Session::wantsAudio() const {
+#ifdef _WIN32
+    if (impl_->chunkcast && impl_->config.audioOnly) return impl_->media.audioEnabled && impl_->chunkcast->acceptsMedia();
+#endif
+    return impl_->media.audioEnabled && wantsVideo();
+}
+bool Session::usesPcmInput() const { return isChunkcast() || impl_->config.protocol == Protocol::Rtmp || impl_->config.protocol == Protocol::Srt || impl_->config.protocol == Protocol::Udp || impl_->config.protocol == Protocol::Rist || isRtsp(impl_->config.protocol); }
 bool Session::sendVideo(const webrtc::EncodedVideoPacket &packet, int width, int height) {
     return impl_->push({Packet::Kind::Video, QByteArray(reinterpret_cast<const char *>(packet.data.data()), packet.data.size()),
                         packet.pts, width, height, packet.isKeyframe});
@@ -724,11 +803,31 @@ bool Session::sendPcm(const std::vector<float> &stereo48k, int64_t pts) {
         for (size_t i = 0; i < mono.size(); ++i) mono[i] = (stereo48k[i * 2] + stereo48k[i * 2 + 1]) * 0.5f;
         bytes = QByteArray(reinterpret_cast<const char *>(mono.data()), mono.size() * sizeof(float));
     } else bytes = QByteArray(reinterpret_cast<const char *>(stereo48k.data()), stereo48k.size() * sizeof(float));
+#ifdef _WIN32
+    if (impl_->chunkcast) {
+        if (impl_->muted) bytes.fill(0);
+        if (impl_->config.audioOnly) return impl_->chunkcast->sendAudio(std::move(bytes));
+    }
+#endif
     return impl_->push({Packet::Kind::Pcm, std::move(bytes), pts});
 }
 Status Session::status() const {
     std::lock_guard lock(impl_->mutex);
     auto status = impl_->current; status.queuedBytes = impl_->queuedBytes;
+#ifdef _WIN32
+    if (impl_->chunkcast && status.state != State::Error) {
+        auto publisher = impl_->chunkcast->status();
+        if (!impl_->config.audioOnly) {
+            publisher.processId = status.processId;
+            publisher.videoPackets = status.videoPackets;
+            publisher.videoBytes = status.videoBytes;
+            publisher.audioPackets = status.audioPackets;
+            publisher.audioBytes = status.audioBytes;
+            publisher.queuedBytes += status.queuedBytes;
+        }
+        return publisher;
+    }
+#endif
     return status;
 }
 } // namespace versus::output

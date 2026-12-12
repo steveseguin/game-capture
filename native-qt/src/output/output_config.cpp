@@ -7,6 +7,7 @@
 namespace versus::output {
 const char *protocolName(Protocol protocol) {
     switch (protocol) {
+        case Protocol::Chunkcast: return "Chunkcast";
         case Protocol::Whip: return "WHIP";
         case Protocol::Srt: return "SRT";
         case Protocol::Rtmp: return "RTMP";
@@ -19,6 +20,7 @@ const char *protocolName(Protocol protocol) {
 }
 Protocol parseProtocol(const std::string &name) {
     if (name == "vdo" || name == "vdoninja") return Protocol::VdoNinja;
+    if (name == "chunkcast") return Protocol::Chunkcast;
     if (name == "whip") return Protocol::Whip;
     if (name == "srt") return Protocol::Srt;
     if (name == "rtmp" || name == "rtmps") return Protocol::Rtmp;
@@ -26,10 +28,20 @@ Protocol parseProtocol(const std::string &name) {
     if (name == "rtsp-udp") return Protocol::RtspUdp;
     if (name == "udp") return Protocol::Udp;
     if (name == "rist") return Protocol::Rist;
-    throw std::invalid_argument("Output must be vdo, whip, srt, rtmp, rtsp, rtsp-udp, udp or rist");
+    throw std::invalid_argument("Output must be vdo, chunkcast, whip, srt, rtmp, rtsp, rtsp-udp, udp or rist");
 }
 
 std::string validateConfig(const Config &config) {
+    if (config.protocol == Protocol::Chunkcast) {
+#ifdef _WIN32
+        if (!config.url.empty() || !config.bearerToken.empty() || !config.streamKey.empty() ||
+            !config.streamId.empty() || !config.passphrase.empty())
+            return "Chunkcast creates its own one-time broadcast link.";
+        return {};
+#else
+        return "Chunkcast publishing requires Windows.";
+#endif
+    }
     if (config.protocol == Protocol::VdoNinja) return {};
     for (const auto *value : {&config.url, &config.bearerToken, &config.streamKey, &config.streamId, &config.passphrase}) {
         if (value->size() > 16384 || std::any_of(value->begin(), value->end(), [](unsigned char c) { return c < 32 || c == 127; }))

@@ -26,6 +26,8 @@ If the package has no `tools\mcp` folder, run `.\native-qt\tools\mcp\setup.ps1 -
 
 ## Try it
 
+For Chunkcast, ask your assistant to plan a stream with `"destination": "chunkcast"` and the exact source ID. Omit the stream ID, room and password. For audio only, choose an audio source and set `"audioOnly": true`. Launch returns the full signed viewer link in `diagnostics.watchUrl` in brief mode or `diagnostics.output.watch_url` in full mode.
+
 Ask your assistant to "Find windows matching OBS. Show me a 720p stream plan with no audio and stream ID demo_123. Wait for me to approve it before going live."
 
 1. Call `game_capture_sources` with `{"kind":"windows","query":"OBS","limit":5}`. Check `total` and choose the intended window. The search matches titles and executable names. Other kinds are `cameras`, `spout` and `audio-inputs`.

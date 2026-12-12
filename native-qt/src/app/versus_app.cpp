@@ -870,7 +870,7 @@ bool VersusApp::startCapture(const std::string &windowId) {
     return startCapture(lifecycleStateSnapshot().videoSourceMode, windowId);
 }
 
-bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) {
+bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, bool audioOnly) {
     // A previous startup can fail after one of the capture backends has
     // already opened but before capturing_ becomes true. Always begin from a
     // fully stopped state, then arm a rollback for every early return below.
@@ -979,6 +979,25 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         videoSourceMode_ = mode;
     }
     resetSourceHealth(mode, sourceId);
+    const auto windowProcessId = [this, &sourceId]() -> uint32_t {
+        for (const auto &info : windowCapture_.getWindows()) {
+            if (info.id == sourceId) return info.processId;
+        }
+        return 0;
+    };
+    if (audioOnly) {
+        // Window audio needs the process ID, never the image. In particular,
+        // don't open a camera or start the video workers for a microphone.
+        startAudioCapture(mode == VideoSourceMode::Window ? windowProcessId() : 0);
+        if (!audioCapture_.IsCapturing() && !microphoneAudioCapture_.IsCapturing()) {
+            std::lock_guard<std::mutex> lock(captureErrorMutex_);
+            lastCaptureError_ = "Could not start audio capture. Choose an available audio input.";
+            return false;
+        }
+        capturing_ = true;
+        startupRollback.armed = false;
+        return true;
+    }
     uint32_t selectedWindowProcessId = 0;
     if (mode == VideoSourceMode::Window && !sourceId.empty()) {
         video::EncoderConfig captureConfig;
@@ -1000,13 +1019,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId) 
         if (windowCapture_.usingCompatibilityCapture()) {
             emitRuntimeEvent("Using compatibility window capture (up to 30 FPS). If the video is blank, try a different video renderer in the player.", false);
         }
-        auto windows = windowCapture_.getWindows();
-        for (const auto &info : windows) {
-            if (info.id == sourceId) {
-                selectedWindowProcessId = info.processId;
-                break;
-            }
-        }
+        selectedWindowProcessId = windowProcessId();
     } else if (mode == VideoSourceMode::Spout) {
         video::EncoderConfig captureConfig;
         {
@@ -1347,6 +1360,11 @@ void VersusApp::setIncludeMicrophone(bool enabled) {
     includeMicrophone_ = enabled;
 }
 
+void VersusApp::muteBroadcast(bool muted) {
+    if (auto external = externalOutput_.load(); external && external->isChunkcast())
+        external->muteBroadcast(muted);
+}
+
 void VersusApp::setMicrophoneMuted(bool muted) {
     microphoneMuted_.store(muted, std::memory_order_relaxed);
     if (muted) {
@@ -1481,7 +1499,8 @@ bool VersusApp::goLive(const StartOptions &options) {
         media.audioChannels = audioOutputChannels_.load();
         media.audioEnabled = lifecycle.audioSourceMode != AudioSourceMode::None || lifecycle.includeMicrophone;
         media.iceMode = options.iceMode;
-        media.ffmpegPath = video::VideoEncoder::resolveFfmpegPath(videoState.config.ffmpegPath);
+        if (!options.output.audioOnly)
+            media.ffmpegPath = video::VideoEncoder::resolveFfmpegPath(videoState.config.ffmpegPath);
         auto destination = std::make_shared<output::Session>(options.output, media, [this] {
             pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
         });
@@ -1492,7 +1511,7 @@ bool VersusApp::goLive(const StartOptions &options) {
         remoteControlEnabled_.store(false);
         externalOutput_.store(std::move(destination));
         live_ = true;
-        startVideoMaintenanceThread();
+        if (!options.output.audioOnly) startVideoMaintenanceThread();
         spdlog::info("[Output] Starting {}", options.testStream ? "local decoder" : output::destinationLabel(options.output));
         return true;
     }
@@ -1677,7 +1696,7 @@ void VersusApp::stopLive() {
 }
 
 std::string VersusApp::getShareLink() const {
-    if (isExternalOutput()) return {};
+    if (auto external = externalOutput_.load()) return external->status().watchUrl;
     std::lock_guard<std::mutex> lock(signalingOpsMutex_);
     std::string url = signaling_.getViewUrl();
     if (!url.empty()) {
@@ -1808,6 +1827,10 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
     uint64_t audioPackets = audioPacketsSent_.load(std::memory_order_relaxed);
     const auto external = externalOutput_.load();
     const auto outputStatus = external ? external->status() : output::Status{};
+    if (external && external->isChunkcast()) {
+        if (lifecycleStateSnapshot().startOptions.output.audioOnly) audioBytes = outputStatus.chunkBytes;
+        audioPackets = outputStatus.audioPackets;
+    }
     if (external && !external->usesPcmInput()) {
         // WHIP can queue both multiopus and stereo fallback; only the worker
         // knows which packets were negotiated and actually sent.
@@ -1918,6 +1941,10 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
         const bool connected = outputStatus.state == output::State::Live;
         metrics.peerCount = metrics.hqPeerCount = metrics.activeVideoPeers = connected ? 1 : 0;
         metrics.activeAudioPeers = connected && external->wantsAudio() ? 1 : 0;
+        if (external->isChunkcast()) {
+            metrics.peerCount = outputStatus.viewers;
+            metrics.activeVideoPeers = connected && external->wantsVideo() ? 1 : 0;
+        }
     }
     metrics.videoFramesCaptured = videoFramesCaptured_.load(std::memory_order_relaxed);
     metrics.videoFramesSent = videoFrames;
@@ -2742,6 +2769,26 @@ std::string VersusApp::buildDiagnosticsJson() const {
             {"retransmitted_packets", status.retransmitted}, {"repair_cache_misses", status.repairMisses},
             {"audio_codec", audioEnabled ? (external->usesPcmInput() ? "AAC" : "Opus") : "none"},
             {"configured_aac_bitrate_kbps", config.aacBitrateKbps}};
+        if (external->isChunkcast()) {
+            auto &out = root["output"];
+            out["watch_url"] = status.watchUrl;
+            out["audio_only"] = config.audioOnly;
+            out["chunks"] = status.chunks;
+            out["chunk_bytes"] = status.chunkBytes;
+            out["open_peers"] = status.openPeers;
+            out["relay_frames"] = status.relayFrames;
+            out["viewers"] = status.viewers;
+            out["mime_type"] = status.mimeType;
+            if (config.audioOnly) {
+                out["audio_codec"] = "Opus";
+                out.erase("configured_aac_bitrate_kbps");
+                root["audio"]["codec"] = "opus";
+                root["video"]["active_encoder"] = "none";
+                root["video"]["active_encoder_category"] = "none";
+                root["video"]["active_codec"] = "none";
+                root["video"]["hardware_encoder"] = false;
+            }
+        }
         if (status.localTest) {
             root["output"]["protocol"] = "local-test";
             root["output"]["destination"] = "Local decoder";

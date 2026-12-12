@@ -287,6 +287,8 @@ int main(int argc, char *argv[]) {
             sourcePid = parsePositiveInteger(arg.substr(13));
             if (!sourcePid) { spdlog::error("--source-pid requires a positive process ID"); return 2; }
 #endif
+        } else if (arg == "--chunkcast-audio-only") {
+            outputConfig.audioOnly = true;
         } else if (arg == "--output=local-test") {
             testStream = true;
         } else if (arg.rfind("--output=", 0) == 0) {
@@ -584,6 +586,9 @@ int main(int argc, char *argv[]) {
             return 2;
         }
         const QJsonObject result{{"ok", true}, {"version", QString(APP_VERSION)}, {"exact_source_id", true},
+#ifdef _WIN32
+                                 {"chunkcast", true},
+#endif
                                  {"kind", QString::fromStdString(*listSources)}, {"sources", sources}};
         const auto json = QJsonDocument(result).toJson(QJsonDocument::Compact);
         return std::printf("%s\n", json.constData()) < 0 ? 3 : 0;
@@ -992,6 +997,10 @@ int main(int argc, char *argv[]) {
         return 2;
     }
 
+    if (outputConfig.audioOnly && outputConfig.protocol != versus::output::Protocol::Chunkcast) {
+        spdlog::error("--chunkcast-audio-only requires --output=chunkcast");
+        return 2;
+    }
     if (outputConfig.protocol == versus::output::Protocol::VdoNinja &&
         (!outputConfig.url.empty() || !outputConfig.bearerToken.empty() || !outputConfig.streamKey.empty() ||
          !outputConfig.streamId.empty() || !outputConfig.passphrase.empty())) {
@@ -1028,6 +1037,9 @@ int main(int argc, char *argv[]) {
         outputConfig.protocol == versus::output::Protocol::VdoNinja) {
         audioRed = true;
     }
+    if (outputConfig.audioOnly && audioChannels != 2) {
+        spdlog::error("Chunkcast audio-only uses stereo."); return 2;
+    }
     if (audioChannels == 6 && pcmAudio) {
         spdlog::error("--audio-channels=6 requires Opus; --audio-codec=pcm supports mono and stereo only");
         return 2;
@@ -1050,7 +1062,10 @@ int main(int argc, char *argv[]) {
 
     if (headless) {
         // Headless mode - auto-configure and start streaming
-        spdlog::info("[Headless] Auto-starting streamId={} room={} password={} server={} durationMs={} maxViewers={} remoteControl={} roomModeLq={} iceMode={} source={} camera={} spoutSender={} audioSource={} includeMicrophone={} microphoneDevice={}",
+        if (outputConfig.protocol == versus::output::Protocol::Chunkcast) {
+            spdlog::info("[Headless] Starting Chunkcast source={} audioOnly={} audioSource={} includeMicrophone={}",
+                         videoSourceArg, outputConfig.audioOnly, audioSourceArg, includeMicrophone);
+        } else spdlog::info("[Headless] Auto-starting streamId={} room={} password={} server={} durationMs={} maxViewers={} remoteControl={} roomModeLq={} iceMode={} source={} camera={} spoutSender={} audioSource={} includeMicrophone={} microphoneDevice={}",
                      streamId,
                      room.empty() ? "(none)" : room,
                      passwordLogValue(password),
@@ -1079,7 +1094,7 @@ int main(int argc, char *argv[]) {
         versus::app::StartOptions options;
         options.output = outputConfig;
         options.testStream = testStream;
-        options.server = server;
+        options.server = outputConfig.protocol == versus::output::Protocol::Chunkcast ? "" : server;
         options.streamId = streamId;
         options.password = password;
         options.room = room;
@@ -1102,9 +1117,14 @@ int main(int argc, char *argv[]) {
             options.remoteControlEnabled = false; options.remoteControlToken.clear(); options.roomModeLqEnabled = false;
         }
         QTimer outputHealthTimer;
+        bool announcedLink = false;
         if (outputConfig.protocol != versus::output::Protocol::VdoNinja) {
-            QObject::connect(&outputHealthTimer, &QTimer::timeout, [&core, &writeDiagnostics]() {
+            QObject::connect(&outputHealthTimer, &QTimer::timeout, [&core, &writeDiagnostics, &announcedLink]() {
                 const auto status = core.getOutputStatus();
+                if (!announcedLink && !status.watchUrl.empty()) {
+                    announcedLink = true;
+                    std::cout << "Chunkcast viewer: " << status.watchUrl << std::endl;
+                }
                 if (status.state == versus::output::State::Error) {
                     spdlog::error("[Output] {}", status.message);
                     writeDiagnostics("output-error");
@@ -1169,7 +1189,7 @@ int main(int argc, char *argv[]) {
                     cameras.size(),
                     selected->name);
                 core.setVideoSourceMode(versus::app::VideoSourceMode::Camera);
-                if (!core.startCapture(versus::app::VideoSourceMode::Camera, selected->id)) {
+                if (!core.startCapture(versus::app::VideoSourceMode::Camera, selected->id, options.output.audioOnly)) {
                     spdlog::error("[Headless] Camera startCapture failed");
                     spdlog::default_logger()->flush();
                     QApplication::exit(3);
@@ -1246,7 +1266,7 @@ int main(int argc, char *argv[]) {
                              selected->width,
                              selected->height);
                 core.setVideoSourceMode(versus::app::VideoSourceMode::Spout);
-                if (!core.startCapture(versus::app::VideoSourceMode::Spout, selected->id)) {
+                if (!core.startCapture(versus::app::VideoSourceMode::Spout, selected->id, options.output.audioOnly)) {
                     spdlog::error("[Headless] Spout startCapture failed");
                     spdlog::default_logger()->flush();
                     QApplication::exit(3);
@@ -1291,7 +1311,7 @@ int main(int argc, char *argv[]) {
                                  selected->executableName,
                                  selected->width,
                                  selected->height);
-                    if (!core.startCapture(selected->id)) {
+                    if (!core.startCapture(versus::app::VideoSourceMode::Window, selected->id, options.output.audioOnly)) {
                         spdlog::error("[Headless] startCapture failed");
                         spdlog::default_logger()->flush();
                         QApplication::exit(3);

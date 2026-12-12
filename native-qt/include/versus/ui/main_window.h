@@ -81,6 +81,9 @@ class MainWindow : public QMainWindow {
     void applyDarkTheme();
     void updateStatus(const QString &text, const QString &statusClass);
     void updateGoLiveButton();
+    void updateShareLink();
+    void switchChunkcastSource();
+    bool chunkcastSelected() const;
     void refreshWindowList();
     void refreshMicrophoneDevices(const QString &preferredDeviceId = QString());
     void refreshSelectedWindowPreview();
@@ -187,6 +190,12 @@ class MainWindow : public QMainWindow {
     QWidget *vdoTargetPanel_ = nullptr;
     QLabel *heroSubtitle_ = nullptr;
     QLabel *outputSummaryLabel_ = nullptr;
+    QCheckBox *audioOnlyCheck_ = nullptr;
+    QPushButton *switchSourceButton_ = nullptr;
+    QPushButton *muteBroadcastButton_ = nullptr;
+    QString publishedSourceId_, publishedSourceMode_, publishedAudioMode_;
+    bool publishedWithAudio_ = false;
+    QString displayedLink_;
     QLabel *outputHelp_ = nullptr;
     QLabel *outputSecretLabel_ = nullptr;
     QLineEdit *outputUrlInput_ = nullptr;

@@ -86,6 +86,11 @@ void StatsPanel::updateStats(const StreamStats &stats) {
     frameRateValue_->setText(QString::number(stats.frameRate, 'f', 1) +
         (stats.frameRateIsTarget ? " fps target" : " fps"));
     resolutionValue_->setText(QString::number(stats.width) + "x" + QString::number(stats.height));
+    if (stats.audioOnly) {
+        videoBitrateValue_->setText("-");
+        frameRateValue_->setText("-");
+        resolutionValue_->setText("-");
+    }
     codecValue_->setText(QString::fromStdString(stats.codec));
     encoderValue_->setText(QString::fromStdString(stats.encoder));
     updateRttColor(stats.rtt);

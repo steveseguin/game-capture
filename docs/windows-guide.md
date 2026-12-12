@@ -52,12 +52,17 @@ Use the app's generated share link to preserve the selected channel mode in brow
 | Output | Destination | Media |
 | --- | --- | --- |
 | VDO.Ninja | Existing stream ID / room workflow | Existing codec choices, including experimental PCM / RED |
+| Chunkcast | Automatically generated viewer link | H.264 with optional AAC, or audio-only Opus |
 | WHIP | Complete HTTP(S) publishing endpoint; optional bearer token | H.264 + 48 kHz Opus, mono or stereo |
 | SRT | `srt://host:port`, optional stream ID and passphrase | H.264 + 48 kHz AAC in MPEG-TS; caller mode |
 | RTMP / RTMPS | Server URL and optional stream key, or a complete publishing URL | H.264 + 48 kHz AAC in FLV |
 | UDP / MPEG-TS (LAN) | `udp://receiver:5000` | H.264 + 48 kHz AAC in MPEG-TS; no server needed |
 | RIST | `rist://receiver:8194` | H.264 + 48 kHz AAC in MPEG-TS; Main profile with packet recovery |
 | RTSP / VRChat (TCP), RTSP (UDP) | RTSP publishing URL; TCP also accepts `rtspt://` | H.264 + 48 kHz AAC over RTP |
+
+For a one-time broadcast, select **Chunkcast**, click **Go Live**, then **Copy Link**. Share the entire link, including everything after `#`. The player uses it to verify the broadcast. No account, server or room setup is needed. Use **Switch source** during a broadcast to keep the link. Stopping and starting creates a new link.
+
+Choose **No audio** with no microphone for video only, or select an audio input and check **Audio only**.
 
 For VRChat, see the [RTSP publishing and viewing guide](rtsp-vrchat-output.md). A server is required; its viewing URL can differ from its publishing URL. RTSP uses the same bounded FFmpeg output path as RTMP/SRT, preserving capture timestamps and reconnecting with fresh media.
 
@@ -70,6 +75,7 @@ WHIP also exposes **ICE Mode** in advanced settings. **Relay Only** requires the
 Headless examples (add your normal source, resolution and audio-source arguments):
 
 ```powershell
+game-capture.exe --headless --output=chunkcast
 game-capture.exe --headless --output=whip --output-url=https://server.example/live/whip --output-token=TOKEN
 game-capture.exe --headless --output=srt --output-url=srt://server.example:8890 --srt-stream-id=publish:my-stream --srt-latency-ms=200 --aac-bitrate-kbps=192
 game-capture.exe --headless --output=rtmp --output-url=rtmps://server.example/live --output-key=STREAM_KEY --audio-channels=stereo

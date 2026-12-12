@@ -11,7 +11,7 @@
 
 namespace versus::output {
 
-enum class Protocol { VdoNinja, Whip, Srt, Rtmp, Rtsp, RtspUdp, Udp, Rist };
+enum class Protocol { VdoNinja, Whip, Srt, Rtmp, Rtsp, RtspUdp, Udp, Rist, Chunkcast };
 const char *protocolName(Protocol protocol);
 Protocol parseProtocol(const std::string &name);
 inline bool isRtsp(Protocol protocol) { return protocol == Protocol::Rtsp || protocol == Protocol::RtspUdp; }
@@ -25,6 +25,7 @@ struct Config {
     std::string passphrase;
     int latencyMs = 200;
     int aacBitrateKbps = defaults::AudioBitrateKbps;
+    bool audioOnly = false;
 };
 
 // Errors and destination labels never include URL paths, query strings or keys.
@@ -59,6 +60,9 @@ struct Status {
     int videoPlayoutMs = 0;
     bool videoNack = false, videoPli = false, videoRtx = false;
     uint64_t retransmitted = 0, repairMisses = 0;
+    std::string watchUrl, mimeType;
+    uint64_t chunks = 0, chunkBytes = 0, relayFrames = 0;
+    int viewers = 0, openPeers = 0;
 };
 
 // One destination per capture session. Network and muxer work run on an owned
@@ -74,6 +78,8 @@ class Session {
     bool wantsVideo() const;
     bool wantsAudio() const;
     bool usesPcmInput() const;
+    bool isChunkcast() const;
+    void muteBroadcast(bool muted);
     bool sendVideo(const webrtc::EncodedVideoPacket &packet, int width, int height);
     bool sendOpus(const webrtc::EncodedAudioPacket &packet);
     bool sendPcm(const std::vector<float> &stereo48k, int64_t pts);

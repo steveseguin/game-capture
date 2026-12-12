@@ -7,6 +7,7 @@
 namespace versus::ui {
 
 struct StreamStats {
+    bool audioOnly = false;
     double videoBitrate = 0.0;   // kbps
     bool videoBitrateIsTarget = false;
     bool audioBitrateIsTarget = false;
