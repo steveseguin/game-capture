@@ -1998,12 +1998,6 @@ void MainWindow::setupUI() {
     installSpinWheelGuard(customBitrateSpin_);
     advancedForm->addRow("Custom Bitrate", customBitrateSpin_);
 
-    videoPacingCheck_ = new QCheckBox("Video pacing", this);
-    videoPacingCheck_->setObjectName("videoPacingCheck");
-    videoPacingCheck_->setToolTip("Spread packets from large frames over a few milliseconds to reduce bursts "
-                                  "on busy connections. May add a little video delay.");
-    advancedForm->addRow(videoPacingCheck_);
-
     viewerLimitSpin_ = new QSpinBox(this);
     viewerLimitSpin_->setObjectName("viewerLimitSpin");
     viewerLimitSpin_->setRange(1, 50);
@@ -2314,6 +2308,12 @@ void MainWindow::setupUI() {
     ffmpegOptionsInput_->setToolTip(kFfmpegOptionsTooltip);
     ffmpegOptionsInput_->setEnabled(false);
     advancedForm->addRow("FFmpeg Options", ffmpegOptionsInput_);
+
+    videoPacingCheck_ = new QCheckBox("Video pacing", this);
+    videoPacingCheck_->setObjectName("videoPacingCheck");
+    videoPacingCheck_->setToolTip("Spread packets from large frames over a few milliseconds to reduce bursts "
+                                  "on busy connections. May add a little video delay.");
+    advancedForm->addRow(videoPacingCheck_);
 
     connect(encoderSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         syncCodecUiState();
