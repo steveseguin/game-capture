@@ -37,12 +37,14 @@ class ReceiverFeedback {
         result.retransmissions = retransmissions_;
         result.repairsLimited = limited_;
         result.fecPackets = fecPackets_;
-        if (mediaTime100ns() / 10000 - windowMs_ > 2000) {
+        const int64_t now = mediaTime100ns() / 10000;
+        result.repairSurge = surgeUntilMs_ > now;
+        if (now - windowMs_ > 2000) {
             result.sampled = result.congested = result.fecActive = false;
             result.videoKbps = 0;
             result.repairPercent = 0;
         }
-        if (videoReportMs_ && mediaTime100ns() / 10000 - videoReportMs_ < 10000) {
+        if (videoReportMs_ && now - videoReportMs_ < 10000) {
             result.rttMs = rttMs_;
             result.lossPercent = lossPercent_;
         }
@@ -53,7 +55,27 @@ class ReceiverFeedback {
     void videoSent(size_t bytes, size_t packets) {
         const auto now = mediaTime100ns() / 10000;
         std::lock_guard lock(mutex_);
-        repairBudget_ = std::min<size_t>(24000, repairBudget_ + bytes / 8);
+        // A single reordered burst should not force a quality switch. Require
+        // heavy repair demand in two adjacent short windows. The one-second
+        // counters below keep their original cadence for diagnostics and FEC.
+        if (!shortStartMs_ || now - shortStartMs_ > 500) {
+            shortStartMs_ = now;
+            shortPackets_ = shortRequests_ = 0;
+            previousHeavy_ = false;
+        }
+        shortPackets_ += packets;
+        if (now - shortStartMs_ >= 125) {
+            const bool heavy = shortRequests_ >= 5 && shortRequests_ * 100 >= shortPackets_ * 15;
+            if (heavy && previousHeavy_) surgeUntilMs_ = now + 350;
+            previousHeavy_ = heavy;
+            shortStartMs_ = now;
+            shortPackets_ = shortRequests_ = 0;
+        }
+        // Only Protect audio enforces this budget. Avoid sending a backlog
+        // of repairs into a saturated link while the encoder responds.
+        repairBudget_ = now < surgeUntilMs_
+            ? std::min<size_t>(3000, repairBudget_ + bytes / 32)
+            : std::min<size_t>(24000, repairBudget_ + bytes / 8);
         if (!windowMs_ || now - windowMs_ > 2500) {
             windowMs_ = now;
             bytes_ = packets_ = requests_ = 0;
@@ -80,6 +102,7 @@ class ReceiverFeedback {
     bool allowRepair(size_t bytes, bool limit) {
         std::lock_guard lock(mutex_);
         ++requests_;
+        ++shortRequests_;
         if (limit && bytes > repairBudget_) {
             ++limited_;
             return false;
@@ -107,7 +130,9 @@ class ReceiverFeedback {
     uint64_t reports_ = 0;
     uint64_t retransmissions_ = 0, limited_ = 0, fecPackets_ = 0;
     size_t repairBudget_ = 12000, bytes_ = 0, packets_ = 0, requests_ = 0;
-    int64_t windowMs_ = 0;
+    int64_t windowMs_ = 0, shortStartMs_ = 0, surgeUntilMs_ = 0;
+    size_t shortPackets_ = 0, shortRequests_ = 0;
+    bool previousHeavy_ = false;
     VideoTransportStats sample_;
     double previousRtt_ = -1;
     int64_t videoReportMs_ = 0;

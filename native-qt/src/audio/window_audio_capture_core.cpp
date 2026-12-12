@@ -585,7 +585,7 @@ void WindowAudioCaptureCore::StopCapture() {
             if (stopEvent_) {
                 SetEvent(static_cast<HANDLE>(stopEvent_));
             }
-            if (audioClient_) {
+            if (audioClient_ && !usingProcessLoopback_.load()) {
                 static_cast<IAudioClient *>(audioClient_)->Stop();
             }
         }
@@ -600,6 +600,11 @@ void WindowAudioCaptureCore::StopCapture() {
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        // Process loopback can invalidate an in-flight GetBuffer during
+        // Stop. Let the reader release its packet and exit first.
+        if (audioClient_ && usingProcessLoopback_.load()) {
+            static_cast<IAudioClient *>(audioClient_)->Stop();
+        }
         if (sampleReadyEvent_) {
             CloseHandle(static_cast<HANDLE>(sampleReadyEvent_));
             sampleReadyEvent_ = nullptr;
@@ -1192,7 +1197,7 @@ void WindowAudioCaptureCore::CaptureLoop() {
     detail::CaptureTrace trace(GetCurrentThreadId());
     HANDLE waitHandles[2] = {static_cast<HANDLE>(sampleReadyEvent_), static_cast<HANDLE>(stopEvent_)};
 
-    while (true) {
+    while (capturing_.load()) {
         DWORD wait = WaitForMultipleObjects(2, waitHandles, FALSE, INFINITE);
         if (wait == WAIT_OBJECT_0 + 1) {
             break;

@@ -151,7 +151,7 @@ Try one change at a time in advanced settings. These VDO.Ninja options start off
 | --- | --- | --- |
 | Prefer newest frame | Reduce capture delay by skipping older queued frames. Motion may be less even. | `--fresh-frames` |
 | Protect audio | Limit video resends and combine repeated keyframe requests when audio breaks up. Some video may take longer to recover. | `--protect-audio` |
-| Per-viewer quality | Switch a struggling direct H.264 viewer to 360p while another viewer stays at full quality. Requires a stream above 360p and 2 Mbps. The extra encoder uses CPU. | `--viewer-fallback` |
+| Per-viewer quality | Switch a struggling direct H.264 viewer to 360p while another viewer stays at full quality. Requires a stream above 360p and 2 Mbps. On Windows the extra encoder adjusts its bitrate as the connection changes. It uses extra CPU. | `--viewer-fallback` |
 | Adaptive bitrate | Let a compatible Windows H.264 encoder lower its target during sustained congestion across all high-quality viewers, then restore it gradually. | `--adaptive-bitrate` |
 | Video FEC | Send extra recovery packets to compatible H.264 viewers during light loss. Allow extra upload bandwidth. | `--video-fec` |
 

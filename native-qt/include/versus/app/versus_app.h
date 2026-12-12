@@ -536,6 +536,9 @@ class VersusApp {
     std::atomic<bool> viewerFallback_{false}, allowLiveTuning_{false};
     std::atomic<int> liveLimitKbps_{0};
     int64_t nextViewerSampleMs_ = 0, fallbackRetryMs_ = 0;
+    std::atomic<int> fallbackKbps_{0};
+    int64_t nextFallbackRateMs_ = 0, nextFallbackRaiseMs_ = 0, nextRateCheckMs_ = 0;
+    bool fallbackRateFixed_ = false;
     // Owned by the serialized HQ encode path.
     int64_t nextRateSampleMs_ = 0;
     int congestedSeconds_ = 0, clearSeconds_ = 0;
@@ -741,6 +744,9 @@ class VersusApp {
         // Direct viewer quality is owned by the video send thread under videoSendMutex_.
         bool reduced = false, preferReduced = false;
         int impairedSamples = 0, clearSamples = 0;
+        double primaryRttMs = -1, fallbackRttMs = -1;
+        int delayedSamples = 0;
+        int64_t lastSurgeMs = 0, fallbackAfterMs = 0;
         uint64_t qualityGeneration = 0;
         int64_t lastQualitySample = 0, nextPrimaryProbeMs = 0;
         // Wire/RTP clock watermark. This must never be compared with a source

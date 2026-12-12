@@ -204,7 +204,7 @@ register('diagnose', 'Compare capture, encoder and viewer activity over a short 
   const delta = key => after.video[key] - before.video[key];
   const viewers = (after.peers || []).map(({ uuid, room, transport: t = {} }) => ({
     uuid, tier: room?.assigned_tier, kbps: t.video_kbps, lossPercent: t.video_loss_percent, rttMs: t.video_rtt_ms,
-    retransmissions: t.video_retransmissions, repairPercent: t.repair_percent, limited: t.repairs_limited,
+    retransmissions: t.video_retransmissions, repairPercent: t.repair_percent, limited: t.repairs_limited, repairSurge: t.repair_surge,
     fecPackets: t.fec_packets, congested: t.congested, pacing: t.video_pacing
   }));
   if (!after.app.live) report('session', 'Idle', 'Select a source and run a local stream check.');
@@ -222,7 +222,7 @@ register('diagnose', 'Compare capture, encoder and viewer activity over a short 
     if (!after.output && !after.metrics.active_video_peers)
       report('receiver', 'No active video track', 'Open the viewer link and check that video is requested.');
     for (const v of viewers) {
-      if (v.congested || v.lossPercent >= 2)
+      if (v.repairSurge || v.congested || v.lossPercent >= 2)
         report('network', 'Loss or high repair demand for ' + v.uuid, 'Compare viewers before lowering the shared bitrate.');
     }
     if (after.metrics.active_video_peers && delta('frames_captured') > 0 && !delta('frames_sent'))
