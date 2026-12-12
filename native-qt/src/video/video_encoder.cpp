@@ -1881,30 +1881,43 @@ class VideoEncoder::Impl {
             return false;
         }
 
-        std::vector<uint8_t> &inputData = mfInputBuffer_;
-        if (!prepareInputBuffer(input, inputData)) {
+        // Matching RGB32 samples can go straight into the transform's own
+        // buffer. Keep the aspect-fit and YUV conversions for all other inputs.
+        const bool directRgb = input.format == CapturedFrame::Format::BGRA &&
+            inputPackingFromSubtype(inputSubtype_) == InputPacking::RGB32 &&
+            input.width == config_.width && input.height == config_.height &&
+            input.width > 0 && input.height > 0 && input.stride >= input.width * 4;
+        if (directRgb) {
+            const size_t lastRow = static_cast<size_t>(input.stride) * (input.height - 1);
+            if (input.data.size() < lastRow + static_cast<size_t>(input.width) * 4) return false;
+        } else if (!prepareInputBuffer(input, mfInputBuffer_)) {
             return false;
         }
+        const DWORD sampleBytes = directRgb ? sampleSizeForSubtype(inputSubtype_)
+                                            : static_cast<DWORD>(mfInputBuffer_.size());
 
         // Create input sample
         ComPtr<IMFSample> inputSample;
         ComPtr<IMFMediaBuffer> inputBuffer;
 
-        HRESULT hr = MFCreateMemoryBuffer(static_cast<DWORD>(inputData.size()), &inputBuffer);
+        HRESULT hr = MFCreateMemoryBuffer(sampleBytes, &inputBuffer);
         if (FAILED(hr)) return false;
 
         BYTE* bufferData = nullptr;
         hr = inputBuffer->Lock(&bufferData, nullptr, nullptr);
         if (FAILED(hr)) return false;
 
-        std::memcpy(bufferData, inputData.data(), inputData.size());
-        inputBuffer->Unlock();
-        inputBuffer->SetCurrentLength(static_cast<DWORD>(inputData.size()));
+        if (directRgb) {
+            copyOpaqueBgra(input, bufferData);
+        } else {
+            std::memcpy(bufferData, mfInputBuffer_.data(), sampleBytes);
+        }
+        if (FAILED(inputBuffer->Unlock()) || FAILED(inputBuffer->SetCurrentLength(sampleBytes))) return false;
 
         hr = MFCreateSample(&inputSample);
         if (FAILED(hr)) return false;
 
-        inputSample->AddBuffer(inputBuffer.Get());
+        if (FAILED(inputSample->AddBuffer(inputBuffer.Get()))) return false;
 
         const LONGLONG frameStep = std::max<LONGLONG>(1, 10000000LL / std::max(1, config_.frameRate));
         LONGLONG timestamp =
@@ -2057,18 +2070,6 @@ class VideoEncoder::Impl {
             packet.sourceTimestamp = takeSubmittedSource(outTimestamp);
             packet.isKeyframe = detail::h264AccessUnitIsKeyframe(packet.data);
 
-            static int nalLogCount = 0;
-            for (DWORD i = 0; i + 4 < encodedSize; i++) {
-                if ((encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 0 && encodedData[i+3] == 1) ||
-                    (encodedData[i] == 0 && encodedData[i+1] == 0 && encodedData[i+2] == 1)) {
-                    const int offset = (encodedData[i+2] == 1) ? 3 : 4;
-                    const uint8_t nalType = encodedData[i + offset] & 0x1F;
-                    if (nalLogCount < 40 && (nalType == 5 || nalType == 7 || nalType == 1)) {
-                        spdlog::debug("[MFEncoder] NAL type {} at offset {} (frame {})", nalType, i, frameCount_);
-                        nalLogCount++;
-                    }
-                }
-            }
             packet.codec = activeCodec();
 
             encodedBuffer->Unlock();
@@ -2077,17 +2078,29 @@ class VideoEncoder::Impl {
             }
             produced = true;
 
-            static bool firstEncoded = true;
-            if (firstEncoded) {
+            static std::once_flag firstEncoded;
+            std::call_once(firstEncoded, [&] {
                 std::string hexDump;
-                for (DWORD i = 0; i < std::min(encodedSize, DWORD(32)); i++) {
+                for (size_t i = 0; i < std::min<size_t>(packet.data.size(), 32); i++) {
                     char buf[4];
-                    snprintf(buf, sizeof(buf), "%02x ", encodedData[i]);
+                    snprintf(buf, sizeof(buf), "%02x ", packet.data[i]);
                     hexDump += buf;
                 }
-                spdlog::info("[MFEncoder] First frame encoded successfully, size={}", encodedSize);
+                spdlog::info("[MFEncoder] First frame encoded successfully, size={}", packet.data.size());
                 spdlog::info("[MFEncoder] First bytes: {}", hexDump);
-                firstEncoded = false;
+            });
+            static std::atomic<int> nalLogCount{0};
+            if (spdlog::should_log(spdlog::level::debug) && packet.codec == VideoCodec::H264) {
+                size_t pos = 0, prefix = 0;
+                while (nalLogCount.load(std::memory_order_relaxed) < 40 &&
+                       (pos = findAnnexBStartCode(packet.data, pos, prefix)) != std::string::npos) {
+                    const auto type = annexBNalType(packet.data, pos, prefix, packet.codec);
+                    if ((type == 5 || type == 7 || type == 1) &&
+                        nalLogCount.fetch_add(1, std::memory_order_relaxed) < 40) {
+                        spdlog::debug("[MFEncoder] NAL type {} at offset {} (frame {})", type, pos, frameCount_);
+                    }
+                    pos += prefix;
+                }
             }
             return S_OK;
         };
@@ -4826,15 +4839,20 @@ class VideoEncoder::Impl {
         return ordered;
     }
 
-    void convertBGRAtoNV12(const uint8_t* bgra, int srcW, int srcH, int srcStride,
-                          uint8_t* nv12, int dstW, int dstH) {
-        const size_t scratchSize = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4;
-        if (conversionScratchBgra_.size() != scratchSize) {
-            conversionScratchBgra_.resize(scratchSize);
+    const uint8_t *packedBgraForConversion(const uint8_t *bgra, int srcW, int srcH, int srcStride,
+                                           int dstW, int dstH) {
+        if (srcW == dstW && srcH == dstH && srcStride == dstW * 4) {
+            return bgra;
         }
+        conversionScratchBgra_.resize(static_cast<size_t>(dstW) * dstH * 4);
         blitBgraAspectFit(bgra, srcW, srcH, srcStride,
                           conversionScratchBgra_.data(), dstW, dstH, dstW * 4, config_);
+        return conversionScratchBgra_.data();
+    }
 
+    void convertBGRAtoNV12(const uint8_t* bgra, int srcW, int srcH, int srcStride,
+                          uint8_t* nv12, int dstW, int dstH) {
+        const auto *pixels = packedBgraForConversion(bgra, srcW, srcH, srcStride, dstW, dstH);
         uint8_t* yPlane = nv12;
         uint8_t* uvPlane = nv12 + dstW * dstH;
         if ((dstW & 1) != 0 || (dstH & 1) != 0) {
@@ -4842,7 +4860,7 @@ class VideoEncoder::Impl {
         }
 
         for (int y = 0; y < dstH; y++) {
-            const uint8_t* srcRow = conversionScratchBgra_.data() + static_cast<size_t>(y) * dstW * 4;
+            const uint8_t* srcRow = pixels + static_cast<size_t>(y) * dstW * 4;
             uint8_t* yRow = yPlane + static_cast<size_t>(y) * dstW;
             for (int x = 0; x < dstW; x++) {
                 const uint8_t* pixel = srcRow + static_cast<size_t>(x) * 4;
@@ -4857,12 +4875,10 @@ class VideoEncoder::Impl {
         }
 
         for (int y = 0; y + 1 < dstH; y += 2) {
-            const uint8_t* srcRow = conversionScratchBgra_.data() + static_cast<size_t>(y) * dstW * 4;
+            const uint8_t* row0 = pixels + static_cast<size_t>(y) * dstW * 4;
+            const uint8_t* row1 = row0 + static_cast<size_t>(dstW) * 4;
             uint8_t* uvRow = uvPlane + static_cast<size_t>(y / 2) * dstW;
             for (int x = 0; x + 1 < dstW; x += 2) {
-                const uint8_t* row0 = srcRow;
-                const uint8_t* row1 = conversionScratchBgra_.data() +
-                    static_cast<size_t>(std::min(y + 1, dstH - 1)) * dstW * 4;
                 const uint8_t* p00 = row0 + static_cast<size_t>(x) * 4;
                 const uint8_t* p01 = row0 + static_cast<size_t>(std::min(x + 1, dstW - 1)) * 4;
                 const uint8_t* p10 = row1 + static_cast<size_t>(x) * 4;
@@ -4885,12 +4901,7 @@ class VideoEncoder::Impl {
     void convertBGRAtoI420(const uint8_t *bgra, int srcW, int srcH, int srcStride,
                            uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane,
                            int dstW, int dstH) {
-        const size_t scratchSize = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 4;
-        if (conversionScratchBgra_.size() != scratchSize) {
-            conversionScratchBgra_.resize(scratchSize);
-        }
-        blitBgraAspectFit(bgra, srcW, srcH, srcStride,
-                          conversionScratchBgra_.data(), dstW, dstH, dstW * 4, config_);
+        const auto *pixels = packedBgraForConversion(bgra, srcW, srcH, srcStride, dstW, dstH);
 
         if ((dstW & 1) != 0 || (dstH & 1) != 0) {
             std::fill(uPlane, uPlane + (dstW * dstH / 4), static_cast<uint8_t>(128));
@@ -4898,7 +4909,7 @@ class VideoEncoder::Impl {
         }
 
         for (int y = 0; y < dstH; ++y) {
-            const uint8_t *srcRow = conversionScratchBgra_.data() + static_cast<size_t>(y) * dstW * 4;
+            const uint8_t *srcRow = pixels + static_cast<size_t>(y) * dstW * 4;
             uint8_t *yRow = yPlane + static_cast<size_t>(y) * dstW;
             for (int x = 0; x < dstW; ++x) {
                 const uint8_t *pixel = srcRow + static_cast<size_t>(x) * 4;
@@ -4911,9 +4922,8 @@ class VideoEncoder::Impl {
         }
 
         for (int y = 0; y + 1 < dstH; y += 2) {
-            const uint8_t *srcRow0 = conversionScratchBgra_.data() + static_cast<size_t>(y) * dstW * 4;
-            const uint8_t *srcRow1 = conversionScratchBgra_.data() +
-                static_cast<size_t>(std::min(y + 1, dstH - 1)) * dstW * 4;
+            const uint8_t *srcRow0 = pixels + static_cast<size_t>(y) * dstW * 4;
+            const uint8_t *srcRow1 = srcRow0 + static_cast<size_t>(dstW) * 4;
             uint8_t *uRow = uPlane + static_cast<size_t>(y / 2) * (dstW / 2);
             uint8_t *vRow = vPlane + static_cast<size_t>(y / 2) * (dstW / 2);
             for (int x = 0; x + 1 < dstW; x += 2) {
@@ -4935,6 +4945,22 @@ class VideoEncoder::Impl {
                 uRow[chromaX] = static_cast<uint8_t>(std::clamp(u, 0, 255));
                 vRow[chromaX] = static_cast<uint8_t>(std::clamp(v, 0, 255));
             }
+        }
+    }
+
+    static void copyOpaqueBgra(const CapturedFrame &input, uint8_t *dst) {
+        // Windows RGB32 is little-endian BGRA. Force opaque alpha on the copy
+        // only: the same source may also feed the separate alpha encoder.
+        const size_t rowBytes = static_cast<size_t>(input.width) * 4;
+        for (int y = 0; y < input.height; ++y) {
+            const auto *src = input.data.data() + static_cast<size_t>(y) * input.stride;
+            for (size_t x = 0; x < rowBytes; x += 4) {
+                uint32_t pixel;
+                std::memcpy(&pixel, src + x, sizeof(pixel));
+                pixel |= 0xff000000u;
+                std::memcpy(dst + x, &pixel, sizeof(pixel));
+            }
+            dst += rowBytes;
         }
     }
 

@@ -453,6 +453,7 @@ class WindowCapture::Impl {
     }
 
     void stopCapture() {
+        const bool hadSession = framePool_ || captureSession_ || captureThread_.joinable();
         capturing_.store(false, std::memory_order_release);
         if (captureThread_.joinable()) {
             captureThread_.join();
@@ -501,7 +502,7 @@ class WindowCapture::Impl {
         lastContentWidth_ = 0;
         lastContentHeight_ = 0;
         const uint64_t skipped = framesSkippedBeforeReadback_.load(std::memory_order_relaxed);
-        if (skipped > 0) {
+        if (hadSession && skipped > 0) {
             spdlog::info("[Capture::Impl] Skipped {} frame(s) before GPU readback", skipped);
         }
     }
@@ -1321,16 +1322,22 @@ class WindowCapture::Impl {
         frame.stride = frame.width * 4;
         frame.timestamp = timestamp;
         frame.format = CapturedFrame::Format::BGRA;
-        size_t dataSize = static_cast<size_t>(frame.stride) * static_cast<size_t>(frame.height);
-        frame.data.resize(dataSize);
-        const auto *mappedBytes = static_cast<const uint8_t *>(mapped.mapped.pData);
-        for (int y = 0; y < frame.height; ++y) {
-            const int readbackX = gpuScaled ? 0 : sourceX;
-            const int readbackY = gpuScaled ? y : sourceY + y;
-            const uint8_t *srcRow = mappedBytes + static_cast<size_t>(readbackY) * mapped.mapped.RowPitch +
-                                    static_cast<size_t>(readbackX) * 4;
-            uint8_t *dstRow = frame.data.data() + static_cast<size_t>(y) * frame.stride;
-            std::memcpy(dstRow, srcRow, static_cast<size_t>(frame.stride));
+        const size_t rowBytes = static_cast<size_t>(frame.stride);
+        const size_t dataSize = rowBytes * frame.height;
+        const size_t pitch = mapped.mapped.RowPitch;
+        const auto *firstRow = static_cast<const uint8_t *>(mapped.mapped.pData);
+        if (!gpuScaled) {
+            firstRow += static_cast<size_t>(sourceY) * pitch + static_cast<size_t>(sourceX) * 4;
+        }
+        // Construct from the mapped rows without first clearing the entire image.
+        if (pitch == rowBytes) {
+            frame.data.assign(firstRow, firstRow + dataSize);
+        } else {
+            frame.data.reserve(dataSize);
+            for (int y = 0; y < frame.height; ++y) {
+                const auto *row = firstRow + static_cast<size_t>(y) * pitch;
+                frame.data.insert(frame.data.end(), row, row + rowBytes);
+            }
         }
 
         if (!paced) {
