@@ -1279,7 +1279,11 @@ class WindowCapture::Impl {
         contentWidth = std::max(1, std::min<int>(contentWidth, static_cast<int>(desc.Width) - sourceX));
         contentHeight = std::max(1, std::min<int>(contentHeight, static_cast<int>(desc.Height) - sourceY));
 
-        ID3D11Texture2D *readbackSource = scaleFrameOnGpu(
+        // A same-size BGRA image already has the encoder's capture layout.
+        // Copy just its content rectangle, skipping the processor and borders.
+        const bool directCopy = !preserveAlpha_ && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM &&
+            desc.SampleDesc.Count == 1 && contentWidth == targetWidth_ && contentHeight == targetHeight_;
+        ID3D11Texture2D *readbackSource = directCopy ? nullptr : scaleFrameOnGpu(
             texture,
             desc,
             sourceX,
@@ -1293,6 +1297,10 @@ class WindowCapture::Impl {
 
         D3D11_TEXTURE2D_DESC readbackDesc;
         readbackSource->GetDesc(&readbackDesc);
+        if (directCopy) {
+            readbackDesc.Width = static_cast<UINT>(contentWidth);
+            readbackDesc.Height = static_cast<UINT>(contentHeight);
+        }
         if (!stagingTexture_ || stagingWidth_ != readbackDesc.Width || stagingHeight_ != readbackDesc.Height) {
             D3D11_TEXTURE2D_DESC stagingDesc = readbackDesc;
             stagingDesc.Usage = D3D11_USAGE_STAGING;
@@ -1306,7 +1314,15 @@ class WindowCapture::Impl {
             stagingHeight_ = readbackDesc.Height;
         }
 
-        context_->CopyResource(stagingTexture_.get(), readbackSource);
+        if (directCopy) {
+            const D3D11_BOX area{UINT(sourceX), UINT(sourceY), 0,
+                                 UINT(sourceX + contentWidth), UINT(sourceY + contentHeight), 1};
+            context_->CopySubresourceRegion(stagingTexture_.get(), 0, 0, 0, 0, texture, 0, &area);
+        } else {
+            context_->CopyResource(stagingTexture_.get(), readbackSource);
+        }
+        app::detail::FrameTrace::instance().record(directCopy ? "gpu-direct" :
+            gpuScaled ? "gpu-scaled" : "gpu-readback", nullptr, timestamp);
         ScopedD3DTextureMap mapped{context_.get(), stagingTexture_.get()};
         const HRESULT mapHr = context_->Map(stagingTexture_.get(), 0, D3D11_MAP_READ, 0, &mapped.mapped);
         if (FAILED(mapHr)) {
@@ -1326,7 +1342,7 @@ class WindowCapture::Impl {
         const size_t dataSize = rowBytes * frame.height;
         const size_t pitch = mapped.mapped.RowPitch;
         const auto *firstRow = static_cast<const uint8_t *>(mapped.mapped.pData);
-        if (!gpuScaled) {
+        if (!gpuScaled && !directCopy) {
             firstRow += static_cast<size_t>(sourceY) * pitch + static_cast<size_t>(sourceX) * 4;
         }
         // Construct from the mapped rows without first clearing the entire image.

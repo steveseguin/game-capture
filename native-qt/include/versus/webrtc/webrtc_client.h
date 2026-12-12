@@ -92,6 +92,7 @@ struct VideoTransportStats {
     double rttMs = -1, lossPercent = -1;
     uint64_t retransmissions = 0, repairsLimited = 0, fecPackets = 0;
     int videoKbps = 0;
+    int64_t sampleMs = 0;
     double repairPercent = 0;
     bool congested = false, sampled = false, fecNegotiated = false, fecActive = false;
 };

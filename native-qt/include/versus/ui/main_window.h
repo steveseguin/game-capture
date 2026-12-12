@@ -36,6 +36,7 @@ class MainWindow : public QMainWindow {
         bool persistedSettingsEnabled = true;
         bool systemIntegrationsEnabled = true;
         QString settingsDirectory;
+        bool allowLiveTuning = false;
     };
 
     struct ParsedStreamTarget {
@@ -150,6 +151,7 @@ class MainWindow : public QMainWindow {
     QCheckBox *freshFramesCheck_ = nullptr;
     QCheckBox *protectAudioCheck_ = nullptr;
     QCheckBox *adaptiveBitrateCheck_ = nullptr;
+    QCheckBox *viewerFallbackCheck_ = nullptr;
     QCheckBox *videoFecCheck_ = nullptr;
     QCheckBox *videoPacingCheck_ = nullptr;
     QLabel *roomModeLqAvailabilityLabel_ = nullptr;

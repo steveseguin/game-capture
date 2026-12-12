@@ -305,6 +305,10 @@ void LocalControlServer::setQuitCallback(QuitCallback callback) {
     quitCallback_ = std::move(callback);
 }
 
+void LocalControlServer::setBitrateLimitCallback(BitrateLimitCallback callback) {
+    bitrateLimitCallback_ = std::move(callback);
+}
+
 void LocalControlServer::setRefreshPeerTransportsCallback(RefreshPeerTransportsCallback callback) {
     refreshPeerTransportsCallback_ = std::move(callback);
 }
@@ -543,6 +547,20 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
             sendJson(socket, 200, QJsonDocument(response).toJson(QJsonDocument::Compact));
             return;
         }
+        if (command == "set_bitrate_limit") {
+            const int kbps = body.value("kbps").toInt(-1);
+            if (kbps != 0 && (kbps < 250 || kbps > 100000)) {
+                sendError(socket, 400, "Use an integer bitrate in kbps or 0 to restore the configured target.");
+                return;
+            }
+            if (!bitrateLimitCallback_ || !bitrateLimitCallback_(kbps)) {
+                sendError(socket, 409, "Enable live tuning on a compatible direct H.264 stream and stay within its configured bitrate.");
+                return;
+            }
+            const QJsonObject result{{"ok", true}, {"command", command}, {"kbps", kbps}};
+            sendJson(socket, 200, QJsonDocument(result).toJson(QJsonDocument::Compact));
+            return;
+        }
         if (command == "refresh_peer_transports") {
             if (!refreshPeerTransportsCallback_) {
                 sendError(socket, 500, "Peer transport refresh callback unavailable");
@@ -654,6 +672,11 @@ QByteArray LocalControlServer::schemaJson() const {
             {"body", QJsonObject{{"command", "export_diagnostics"}, {"path", "<optional-path>"}}},
         },
         QJsonObject{
+            {"command", "set_bitrate_limit"},
+            {"description", "Limit live video bitrate for this session with live tuning enabled. Use 0 to reset."},
+            {"body", QJsonObject{{"command", "set_bitrate_limit"}, {"kbps", 2500}}},
+        },
+        QJsonObject{
             {"command", "refresh_peer_transports"},
             {"description", "Rebuild each active peer transport while preserving its logical VDO.Ninja peer session."},
             {"body", QJsonObject{{"command", "refresh_peer_transports"}}},
@@ -754,7 +777,7 @@ bool LocalControlServer::writeDiscoveryFile() {
             "/logs/recent",
             "/commands",
         }},
-        {"commands", QJsonArray{"stop", "quit", "export_diagnostics", "refresh_peer_transports", "issue_report"}},
+        {"commands", QJsonArray{"stop", "quit", "export_diagnostics", "refresh_peer_transports", "set_bitrate_limit", "issue_report"}},
     };
     const QByteArray bytes = QJsonDocument(root).toJson(QJsonDocument::Indented) + '\n';
     if (!saveDocument(config_.discoveryPath, bytes)) {

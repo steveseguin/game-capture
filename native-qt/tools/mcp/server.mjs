@@ -202,8 +202,8 @@ register('diagnose', 'Compare capture, encoder and viewer activity over a short 
   const findings = [];
   const report = (stage, observation, action) => findings.push({ stage, observation, action });
   const delta = key => after.video[key] - before.video[key];
-  const viewers = (after.peers || []).map(({ uuid, transport: t = {} }) => ({
-    uuid, kbps: t.video_kbps, lossPercent: t.video_loss_percent, rttMs: t.video_rtt_ms,
+  const viewers = (after.peers || []).map(({ uuid, room, transport: t = {} }) => ({
+    uuid, tier: room?.assigned_tier, kbps: t.video_kbps, lossPercent: t.video_loss_percent, rttMs: t.video_rtt_ms,
     retransmissions: t.video_retransmissions, repairPercent: t.repair_percent, limited: t.repairs_limited,
     fecPackets: t.fec_packets, congested: t.congested, pacing: t.video_pacing
   }));
@@ -232,6 +232,14 @@ register('diagnose', 'Compare capture, encoder and viewer activity over a short 
   }
   return { seconds, findings, viewers, state: brief(after), captured: delta('frames_captured'), sent: delta('frames_sent'),
     encodeFailures: delta('encode_failures'), sendFailures: delta('send_failures') };
+});
+register('set_bitrate_limit', 'Only on explicit request. Temporarily cap a compatible direct H.264 stream launched with allowLiveTuning. Affects the shared high quality stream. Use zero to restore the configured bitrate.', {
+  kbps: z.union([z.literal(0), z.number().int().min(250).max(100000)])
+}, false, async ({ kbps }) => {
+  const c = await current();
+  const result = await request(c, '/commands', { command: 'set_bitrate_limit', kbps });
+  const d = await request(c, '/diagnostics');
+  return { ...result, configuredKbps: d.video.configured_bitrate_kbps, pipeline: d.pipeline };
 });
 register('monitor', 'Sample diagnostics over a bounded interval. Publisher state is not proof of receiver playback; inspect receiver statistics when diagnosing quality.', {
   brief: z.boolean().default(false),
@@ -296,6 +304,8 @@ const streamOptions = {
   freshFrames: z.boolean().optional().describe('Skip older queued frames to reduce capture delay. Motion may be less smooth. Off by default.'),
   protectAudio: z.boolean().optional().describe('Limit video repairs and combine repeated keyframe requests to leave more bandwidth for audio. Off by default.'),
   adaptiveBitrate: z.boolean().optional().describe('Reduce video bitrate when all high quality viewers have sustained congestion. Requires a compatible Windows H.264 encoder. Off by default.'),
+  viewerFallback: z.boolean().optional().describe('Let struggling direct H.264 viewers use 360p when a second viewer is healthy. Uses extra CPU. Off by default.'),
+  allowLiveTuning: z.boolean().optional().describe('Allow explicit local bitrate limits for this direct Windows H.264 session. Off by default.'),
   videoFec: z.boolean().optional().describe('Add recovery packets for H.264 viewers with light packet loss. Uses extra upload bandwidth. Off by default.'),
   videoPacing: z.boolean().optional().describe('Spread video packet bursts on busy connections. May add a few milliseconds of video delay. Off by default.'),
   audio: z.enum(['none', 'selected-window', 'default-output', 'communications-output', 'default-microphone']).default('none'),
@@ -343,9 +353,21 @@ register('launch', 'Open the app in inspect mode or start a VDO.Ninja stream. Pr
 }, false, opts => launch(opts, false));
 
 const { source, sourceId, sourcePid, codec, encoder, width, height, fps, bitrateKbps, audio, freshFrames } = streamOptions;
-register('test_stream', 'Capture and decode the selected source locally for eight seconds without publishing. Checks video, Opus and local output delay. No network playback check.', {
+register('test_stream', 'Capture and decode the selected source locally for eight seconds without publishing. Checks video, Opus and local output delay. Reuse recommendation.settings to retest, or add streamId for game_capture_plan. No network playback check.', {
   source, sourceId, sourcePid, codec, encoder, width, height, fps, bitrateKbps, audio, freshFrames
-}, false, opts => launch({ ...opts, mode: 'stream', streamId: 'local-test', durationSeconds: 12 }, true));
+}, false, async opts => {
+  const result = await launch({ ...opts, mode: 'stream', streamId: 'local-test', durationSeconds: 12 }, true);
+  const rec = result.recommendation;
+  if (rec) {
+    // Keep the exact source and MCP option names for a repeatable private check.
+    result.recommendation = {
+      reason: rec.reason, networkMeasured: rec.network_measured,
+      settings: { ...opts, width: rec.width, height: rec.height, fps: rec.fps,
+        bitrateKbps: rec.bitrate_kbps, encoder: rec.encoder === 'auto' ? 'auto' : opts.encoder }
+    };
+  }
+  return result;
+});
 
 async function launch(opts, localTest) {
   if (owned) throw new Error('An MCP-owned app is already running. Quit it before launching another.');
@@ -378,6 +400,8 @@ async function launch(opts, localTest) {
     if (opts.freshFrames) args.push('--fresh-frames');
     if (opts.protectAudio) args.push('--protect-audio');
     if (opts.adaptiveBitrate) args.push('--adaptive-bitrate');
+    if (opts.viewerFallback) args.push('--viewer-fallback');
+    if (opts.allowLiveTuning) args.push('--allow-live-tuning');
     if (opts.videoFec) args.push('--video-fec');
     if (opts.videoPacing) args.push('--video-pacing');
     if (opts.spoutPremultiplied) args.push('--spout-premultiplied');

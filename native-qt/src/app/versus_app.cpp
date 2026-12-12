@@ -1398,6 +1398,10 @@ bool VersusApp::goLive(const StartOptions &options) {
     freshFrames_ = options.freshFrames && (direct || options.testStream);
     protectAudio_ = direct && options.protectAudio;
     adaptiveBitrate_ = direct && options.adaptiveBitrate;
+    viewerFallback_ = direct && options.room.empty() && options.viewerFallback;
+    allowLiveTuning_ = direct && options.room.empty() && options.allowLiveTuning;
+    nextViewerSampleMs_ = fallbackRetryMs_ = 0;
+    liveLimitKbps_ = 0;
     adaptiveTarget_ = 0;
     lastViewerRequestMs_ = combinedRequests_ = 0;
     encodeSamples_ = encodeUs_ = freshSamples_ = frameWaitUs_ = 0;
@@ -1645,11 +1649,14 @@ void VersusApp::stopLive() {
     stopVideoMaintenanceThread();
     freshFrames_ = false;
     protectAudio_ = false;
-    if (adaptiveBitrate_.exchange(false)) {
+    viewerFallback_ = false;
+    const bool wasTunable = allowLiveTuning_.exchange(false);
+    if (adaptiveBitrate_.exchange(false) || wasTunable) {
         std::lock_guard lock(videoSendMutex_);
-        if (adaptiveTarget_ > 0 && adaptiveRevision_ == videoEncoder_.configurationRevision())
+        if ((adaptiveTarget_ > 0 || liveLimitKbps_) && adaptiveRevision_ == videoEncoder_.configurationRevision())
             videoEncoder_.tryLiveBitrate(videoConfig_.bitrate);
         adaptiveTarget_ = 0;
+        liveLimitKbps_ = 0;
     }
     if (external) {
         external->stop();
@@ -2547,6 +2554,8 @@ std::string VersusApp::buildDiagnosticsJson() const {
     root["pipeline"] = {
         {"fresh_frames", freshFrames_.load()}, {"protect_audio", protectAudio_.load()},
         {"adaptive_bitrate", adaptiveBitrate_.load()}, {"adaptive_target_kbps", adaptiveTarget_.load()},
+        {"viewer_fallback", viewerFallback_.load()}, {"allow_live_tuning", allowLiveTuning_.load()},
+        {"live_limit_kbps", liveLimitKbps_.load()},
         {"combined_keyframe_requests", combinedRequests_.load()},
         {"fresh_samples", fresh}, {"encode_samples", encoded},
         {"capture_to_worker_ms", fresh ? frameWaitUs_.load() * 0.001 / fresh : 0},
@@ -2743,6 +2752,37 @@ std::string VersusApp::buildDiagnosticsJson() const {
                 {"media_decoded", status.state == output::State::Live && status.decodedVideo >= 2 &&
                     (!audioEnabled || status.decodedAudio > 0)}
             };
+            // A local check can measure encoder headroom and delivered frames.
+            // It cannot estimate the user's upload capacity.
+            const auto &config = videoState.config;
+            const int fps = std::max(1, config.frameRate);
+            if (status.state == output::State::Live && status.decodedVideo >= uint64_t(std::max(2, fps)) &&
+                status.decodedFps > 0 && encoded > 0) {
+                const double encodeMs = root["pipeline"]["encode_ms"].get<double>();
+                const bool slowEncode = encodeMs >= 900.0 / fps;
+                const bool slowOutput = status.decodedFps < fps * 0.9;
+                const bool reduce = slowEncode || slowOutput;
+                int width = config.width, height = config.height, suggestedFps = fps;
+                if (reduce) {
+                    if (fps > 30) suggestedFps = 30;
+                    else if (width >= 640 && height >= 480) {
+                        const double scale = std::max(320.0 / width, std::min(0.75, 720.0 / height));
+                        width = int(width * scale) & ~1;
+                        height = int(height * scale) & ~1;
+                    } else suggestedFps = std::max(1, fps * 3 / 4);
+                }
+                const double ratio = double(width) * height * suggestedFps /
+                    (double(std::max(1, config.width)) * std::max(1, config.height) * fps);
+                const int kbps = std::min(config.bitrate, std::max(250,
+                    int(config.bitrate * std::sqrt(ratio) / 50 + 0.5) * 50));
+                root["stream_test"]["recommendation"] = {
+                    {"reason", slowEncode ? "encoder_time" : slowOutput ? "decoded_fps" : "on_target"},
+                    {"width", width}, {"height", height}, {"fps", suggestedFps},
+                    {"bitrate_kbps", reduce ? kbps : config.bitrate},
+                    {"encoder", slowEncode && !videoState.hardwareEncoder ? "auto" : videoState.requestedEncoderMode},
+                    {"network_measured", false}
+                };
+            }
         }
     }
     return root.dump(2);
@@ -4821,13 +4861,14 @@ void VersusApp::pruneTimedOutPeerInits(int64_t nowMs) {
     }
 }
 
-bool VersusApp::ensureLqEncoderInitializedLocked() {
+bool VersusApp::ensureLqEncoderInitializedLocked(bool directFallback) {
     bool lqRoutingAllowed = false;
     {
         std::lock_guard<std::mutex> decisionLock(roomQualityDecisionMutex_);
         lqRoutingAllowed = lqRoutingAllowedLocked(roomQualityState_.decision);
     }
-    if (!lqRoutingAllowed) {
+    if (!lqRoutingAllowed && !(directFallback && viewerFallback_ &&
+        videoConfig_.codec == video::VideoCodec::H264 && !videoConfig_.enableAlpha && !videoConfig_.packedAlpha)) {
         shutdownLqEncoderLocked();
         return false;
     }
@@ -4940,6 +4981,7 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
             peer,
             roomQuality,
             lqRoutingAllowedLocked(roomQuality));
+        if (!peer->roomMode && peer->reduced) assignedTier = StreamTier::LQ;
         alphaReceiverUsesHq =
             videoEnabled &&
             policyTier == StreamTier::LQ &&
@@ -4948,7 +4990,7 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
     }
 
     const bool peerWantsLq = assignedTier == StreamTier::LQ;
-    const int effectiveBitrate =
+    const int effectiveBitrate = !peer->roomMode && peerWantsLq ? kLqBitrateKbps :
         alphaReceiverUsesHq
             ? videoState.config.bitrate
             : (requestedVideoBitrate > 0
@@ -6615,9 +6657,85 @@ bool VersusApp::admitViewerKeyframe(int64_t nowMs) {
     return false;
 }
 
+bool VersusApp::selectViewerQualityLocked(const std::vector<std::shared_ptr<PeerSession>> &peers,
+                                           int64_t nowMs) {
+    const int target = adaptiveTarget_ > 0 ? adaptiveTarget_.load() :
+        liveLimitKbps_ > 0 ? liveLimitKbps_.load() : videoConfig_.bitrate;
+    const bool eligible = peers.size() >= 2 && nowMs >= fallbackRetryMs_ &&
+        videoConfig_.codec == video::VideoCodec::H264 && !videoConfig_.enableAlpha &&
+        !videoConfig_.packedAlpha && target > kLqBitrateKbps && activeHqWidth_ >= kLqWidth &&
+        activeHqHeight_ >= kLqHeight && (activeHqWidth_ > kLqWidth || activeHqHeight_ > kLqHeight);
+    if (eligible && nowMs >= nextViewerSampleMs_) {
+        nextViewerSampleMs_ = nowMs + 500;
+        for (const auto &peer : peers) {
+            if (peer->roomMode) continue;
+            std::unique_lock lock(peer->clientOperationMutex, std::try_to_lock);
+            if (!lock || !peer->client) continue;
+            const auto generation = peer->client->transportGeneration();
+            const auto sample = peer->client->videoTransportStats();
+            if (generation != peer->qualityGeneration) {
+                peer->qualityGeneration = generation;
+                peer->nextPrimaryProbeMs = peer->lastQualitySample = 0;
+                peer->preferReduced = false;
+                peer->impairedSamples = peer->clearSamples = 0;
+            } else if (nowMs - peer->lastQualitySample > 2500) {
+                peer->impairedSamples = peer->clearSamples = 0;
+            }
+            if (!sample.sampled || sample.sampleMs <= peer->lastQualitySample) continue;
+            peer->lastQualitySample = sample.sampleMs;
+            const bool clear = !sample.congested && sample.lossPercent >= 0 &&
+                sample.lossPercent < 1 && sample.repairPercent < 1;
+            peer->impairedSamples = sample.congested ? peer->impairedSamples + 1 : 0;
+            peer->clearSamples = clear ? peer->clearSamples + 1 : 0;
+        }
+        // Keep at least one healthy viewer on the primary stream. A common
+        // bottleneck belongs to the shared encoder's optional rate control.
+        const bool healthyPrimary = std::any_of(peers.begin(), peers.end(), [nowMs](const auto &p) {
+            return !p->roomMode && !p->reduced && p->clearSamples && nowMs - p->lastQualitySample < 2000;
+        });
+        for (const auto &peer : peers) {
+            if (!peer->reduced) {
+                peer->preferReduced = healthyPrimary && peer->impairedSamples >= 2 &&
+                    nowMs - peer->lastQualitySample < 2000;
+            } else if (peer->clearSamples >= 8 && nowMs >= peer->nextPrimaryProbeMs) {
+                peer->preferReduced = false;
+            }
+        }
+    }
+    bool needed = false;
+    for (const auto &peer : peers) {
+        if (!eligible || peer->roomMode) {
+            peer->nextPrimaryProbeMs = 0;
+            peer->preferReduced = false;
+            peer->impairedSamples = peer->clearSamples = 0;
+        }
+        needed |= peer->reduced || peer->preferReduced;
+    }
+    return needed;
+}
+
+bool VersusApp::setLocalBitrateLimit(int kbps) {
+    std::lock_guard lock(videoSendMutex_);
+    if (!allowLiveTuning_ || !live_ || !capturing_ || stopRequested_ || externalOutput_.load() ||
+        videoConfig_.codec != video::VideoCodec::H264 || videoConfig_.enableAlpha || videoConfig_.packedAlpha ||
+        (kbps && (kbps < 250 || kbps > videoConfig_.bitrate))) return false;
+    const int target = kbps ? kbps : videoConfig_.bitrate;
+    // Relaxing the manual ceiling must not undo a congestion response.
+    const int current = adaptiveTarget_.load();
+    const int applied = current > 0 && adaptiveRevision_ == videoEncoder_.configurationRevision()
+        ? std::min(target, current) : target;
+    if (!videoEncoder_.tryLiveBitrate(applied)) return false;
+    adaptiveRevision_ = videoEncoder_.configurationRevision();
+    liveLimitKbps_ = kbps;
+    adaptiveTarget_ = applied < target ? applied : 0;
+    clearSeconds_ = congestedSeconds_ = 0;
+    nextRateSampleMs_ = steadyNowMs() + 1000;
+    return true;
+}
+
 void VersusApp::adjustVideoRateLocked(const std::vector<std::shared_ptr<PeerSession>> &peers,
                                       int64_t nowMs) {
-    const int ceiling = videoConfig_.bitrate;
+    const int ceiling = liveLimitKbps_ > 0 ? liveLimitKbps_.load() : videoConfig_.bitrate;
     if (adaptiveRevision_ != videoEncoder_.configurationRevision()) {
         adaptiveRevision_ = videoEncoder_.configurationRevision();
         adaptiveTarget_ = 0;
@@ -6637,19 +6755,26 @@ void VersusApp::adjustVideoRateLocked(const std::vector<std::shared_ptr<PeerSess
     }
     // One shared HQ encoder. A single struggling receiver must not pull
     // down a healthy viewer. Never block an encode waiting on negotiation.
-    bool allCongested = true;
+    bool allCongested = true, allSevere = true;
+    bool sampledPrimary = false;
     for (const auto &peer : peers) {
         std::unique_lock lock(peer->clientOperationMutex, std::try_to_lock);
         if (!lock || !peer->client) { clearSeconds_ = congestedSeconds_ = 0; return; }
+        if (peer->reduced) continue;
+        sampledPrimary = true;
         const auto stats = peer->client->videoTransportStats();
         if (!stats.sampled) { clearSeconds_ = congestedSeconds_ = 0; return; }
         allCongested &= stats.congested;
+        allSevere &= stats.repairPercent >= 12;
     }
+    if (!sampledPrimary) return;
     congestedSeconds_ = allCongested ? congestedSeconds_ + 1 : 0;
     clearSeconds_ = allCongested ? 0 : clearSeconds_ + 1;
     const int current = adaptiveTarget_ > 0 ? adaptiveTarget_.load() : ceiling;
     int next = current;
-    if (congestedSeconds_ >= 2) {
+    // A full second of heavy repair demand on every primary link merits
+    // a faster cut. Smaller bursts still require two consecutive samples.
+    if (congestedSeconds_ >= 2 || (allSevere && allCongested)) {
         next = std::max(std::max(1, ceiling / 3), current * 4 / 5);
         congestedSeconds_ = 0;
     } else if (clearSeconds_ >= 5) {
@@ -6797,7 +6922,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                 peer,
                 roomQuality,
                 lqRoutingAllowed);
-            peer->assignedTier.store(tier, std::memory_order_relaxed);
+            peer->assignedTier.store(peer->reduced ? StreamTier::LQ : tier, std::memory_order_relaxed);
             if (tier == StreamTier::HQ) {
                 hqPeers.push_back(peer);
             } else if (tier == StreamTier::LQ) {
@@ -6823,7 +6948,10 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         }
     }
 
+    if (liveLimitKbps_ && adaptiveRevision_ != videoEncoder_.configurationRevision()) liveLimitKbps_ = 0;
     if (adaptiveBitrate_) adjustVideoRateLocked(hqPeers, nowMs);
+    const bool directFallback = viewerFallback_ && lqPeers.empty() &&
+        selectViewerQualityLocked(hqPeers, nowMs);
     bool requestKeyframe = forceKeyframe || pendingGlobalKeyframe_.exchange(false, std::memory_order_relaxed);
 
     video::EncodedPacket hqPacket;
@@ -7280,8 +7408,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     }
 
     bool lqFrameSkipped = false;
-    if (!lqPeers.empty()) {
-        if (ensureLqEncoderInitializedLocked()) {
+    if (!lqPeers.empty() || directFallback) {
+        if (ensureLqEncoderInitializedLocked(directFallback)) {
             if (requestKeyframe) {
                 videoEncoderLq_.requestKeyframe();
             }
@@ -7338,6 +7466,41 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         shutdownLqEncoderLocked();
     }
 
+    if (directFallback) {
+        // Continue sending the old tier until an independently decodable
+        // packet is available on the new one. Never send both for one slot.
+        const bool failed = !lqEncoderInitialized_ || (!haveLqPacket && !lqFrameSkipped &&
+            videoEncoderLq_.lastEncodeFailureKind() != video::EncodeFailureKind::OutputPending);
+        if (failed) {
+            fallbackRetryMs_ = nowMs + 30000;
+            shutdownLqEncoderLocked();
+        }
+        auto keep = hqPeers.begin();
+        for (const auto &peer : hqPeers) {
+            if (failed) {
+                peer->preferReduced = false;
+                if (peer->reduced) {
+                    peer->waitingForKeyframe = true;
+                    pendingGlobalKeyframe_ = true;
+                    peer->reduced = false;
+                }
+            } else if (peer->preferReduced != peer->reduced &&
+                       (peer->preferReduced ? haveLqPacket && lqPacket.isKeyframe
+                                            : haveHqPacket && hqPacket.isKeyframe)) {
+                peer->reduced = peer->preferReduced;
+                // A clean 360p link may still lack bandwidth for HQ. After
+                // a failed return, avoid repeating that spike every few seconds.
+                if (!peer->reduced) peer->nextPrimaryProbeMs = nowMs + 30000;
+                peer->waitingForKeyframe = true;
+                peer->clearSamples = peer->impairedSamples = 0;
+            }
+            peer->assignedTier = peer->reduced ? StreamTier::LQ : StreamTier::HQ;
+            if (peer->reduced) lqPeers.push_back(peer);
+            else *keep++ = peer;
+        }
+        hqPeers.erase(keep, hqPeers.end());
+    }
+
     std::vector<ExactAlphaFramePair> completedAlphaPairs;
     if (alphaWorkflowForFrame) {
         ExactAlphaFramePacket completedAlpha;
@@ -7369,7 +7532,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         packet.data = hqPacket.data;
         packet.pts = hqPacket.sourceTimestamp;
         packet.isKeyframe = hqPacket.isKeyframe;
-        packet.pacingBitrateKbps = adaptiveTarget_ > 0 ? adaptiveTarget_.load() : videoConfig_.bitrate;
+        packet.pacingBitrateKbps = adaptiveTarget_ > 0 ? adaptiveTarget_.load() :
+            liveLimitKbps_ > 0 ? liveLimitKbps_.load() : videoConfig_.bitrate;
         if (externalVideo) {
             if (external->sendVideo(packet, primaryFrameWidth, primaryFrameHeight)) {
                 sentAny = true; videoBytesSentThisCall += packet.data.size();
@@ -8404,6 +8568,7 @@ void VersusApp::startEncodeThread() {
         using Clock = std::chrono::steady_clock;
         video::detail::FrameWaiter frameWaiter;
         auto nextFrameDue = Clock::now();
+        int earlyFrames = 0;
         uint64_t sendFailCount = 0;
         while (encodeThreadRunning_.load()) {
             const VideoStateSnapshot videoState = videoStateSnapshot();
@@ -8445,6 +8610,7 @@ void VersusApp::startEncodeThread() {
                 std::lock_guard<std::mutex> frameLock(latestVideoFrameMutex_);
                 if (pendingVideoFrames_.empty()) {
                     frame = cachedVideoFrame_;
+                    earlyFrames = 0;
                 } else {
                     frame = std::move(pendingVideoFrames_.front());
                     pendingVideoFrames_.pop_front();
@@ -8455,10 +8621,13 @@ void VersusApp::startEncodeThread() {
                         // Move the next slot toward a regularly arriving source
                         // in small steps. Keep current PTS and cached repeats on
                         // their existing clock, including after encoder stalls.
-                        if (freshFrames_ && age > 20000 && age < frameInterval.count() / 100) {
-                            phaseAdvance = std::min(frameInterval / 12,
-                                std::chrono::nanoseconds((age - 20000) * 100));
-                        }
+                        // Ignore isolated jitter. Leave a small capture margin
+                        // so the next tick does not race the compositor.
+                        if (freshFrames_ && age > 40000 && age < frameInterval.count() / 100) {
+                            earlyFrames = std::min(earlyFrames + 1, 3);
+                            if (earlyFrames == 3) phaseAdvance = std::min({frameInterval / 20,
+                                std::chrono::nanoseconds(1500000), std::chrono::nanoseconds((age - 40000) * 100)});
+                        } else earlyFrames = 0;
                     }
                 }
                 encodeFrameReady_ = !pendingVideoFrames_.empty();

@@ -1045,6 +1045,7 @@ void MainWindow::loadPersistedSettings() {
     freshFramesCheck_->setChecked(settings.value("stream/freshFrames", false).toBool());
     protectAudioCheck_->setChecked(settings.value("stream/protectAudio", false).toBool());
     adaptiveBitrateCheck_->setChecked(settings.value("stream/adaptiveBitrate", false).toBool());
+    viewerFallbackCheck_->setChecked(settings.value("stream/viewerFallback", false).toBool());
     videoFecCheck_->setChecked(settings.value("stream/videoFec", false).toBool());
     videoPacingCheck_->setChecked(settings.value("stream/videoPacing", false).toBool());
     if (remoteControlTokenInput_) {
@@ -1211,6 +1212,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("stream/freshFrames", freshFramesCheck_->isChecked());
     settings.setValue("stream/protectAudio", protectAudioCheck_->isChecked());
     settings.setValue("stream/adaptiveBitrate", adaptiveBitrateCheck_->isChecked());
+    settings.setValue("stream/viewerFallback", viewerFallbackCheck_->isChecked());
     settings.setValue("stream/videoFec", videoFecCheck_->isChecked());
     settings.setValue("stream/videoPacing", videoPacingCheck_->isChecked());
     settings.setValue("ui/advancedVisible", advancedToggle_ ? advancedToggle_->isChecked() : false);
@@ -1385,6 +1387,7 @@ void MainWindow::connectPersistedSettingSignals() {
     }
     if (roomInput_) {
         connect(roomInput_, &QLineEdit::textChanged, this, saveNow);
+        connect(roomInput_, &QLineEdit::textChanged, this, &MainWindow::syncCodecUiState);
     }
     if (passwordInput_) {
         connect(passwordInput_, &QLineEdit::textChanged, this, saveNow);
@@ -1423,6 +1426,7 @@ void MainWindow::connectPersistedSettingSignals() {
     connect(freshFramesCheck_, &QCheckBox::toggled, this, saveNow);
     connect(protectAudioCheck_, &QCheckBox::toggled, this, saveNow);
     connect(adaptiveBitrateCheck_, &QCheckBox::toggled, this, saveNow);
+    connect(viewerFallbackCheck_, &QCheckBox::toggled, this, saveNow);
     connect(videoFecCheck_, &QCheckBox::toggled, this, saveNow);
     connect(videoPacingCheck_, &QCheckBox::toggled, this, saveNow);
     if (roomModeLqCheck_) {
@@ -2348,6 +2352,10 @@ void MainWindow::setupUI() {
     adaptiveBitrateCheck_->setObjectName("adaptiveBitrateCheck");
     adaptiveBitrateCheck_->setToolTip("Reduce video bitrate when all high quality viewers have sustained congestion. Requires a compatible Windows H.264 encoder.");
     advancedForm->addRow(adaptiveBitrateCheck_);
+    viewerFallbackCheck_ = new QCheckBox("Per-viewer quality", this);
+    viewerFallbackCheck_->setObjectName("viewerFallbackCheck");
+    viewerFallbackCheck_->setToolTip("Switch struggling direct viewers to 360p H.264 while others stay at full quality. Uses extra CPU.");
+    advancedForm->addRow(viewerFallbackCheck_);
     videoFecCheck_ = new QCheckBox("Video FEC", this);
     videoFecCheck_->setObjectName("videoFecCheck");
     videoFecCheck_->setToolTip("Add recovery packets for H.264 viewers with light packet loss. Uses extra upload bandwidth.");
@@ -3301,6 +3309,9 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     options.freshFrames = options.output.protocol == output::Protocol::VdoNinja && freshFramesCheck_->isChecked();
     options.protectAudio = options.output.protocol == output::Protocol::VdoNinja && protectAudioCheck_->isChecked();
     options.adaptiveBitrate = options.output.protocol == output::Protocol::VdoNinja && adaptiveBitrateCheck_->isEnabled() && adaptiveBitrateCheck_->isChecked();
+    options.viewerFallback = options.output.protocol == output::Protocol::VdoNinja && options.room.empty() &&
+        viewerFallbackCheck_->isEnabled() && viewerFallbackCheck_->isChecked();
+    options.allowLiveTuning = runtimeOptions_.allowLiveTuning;
     options.videoFec = options.output.protocol == output::Protocol::VdoNinja && videoFecCheck_->isEnabled() && videoFecCheck_->isChecked();
     options.videoPacing = options.output.protocol == output::Protocol::VdoNinja && videoPacingCheck_->isChecked();
     options.iceMode = iceModeFromUiValue(
@@ -3326,7 +3337,7 @@ void MainWindow::rebuildProfilesMenu() {
     const QList<QSpinBox *> numbers{customBitrateSpin_, audioBitrateSpin_, primaryAudioGainSpin_,
         microphoneAudioGainSpin_};
     const QList<QCheckBox *> switches{audioLimiterCheck_, audioRedCheck_, freshFramesCheck_,
-        protectAudioCheck_, adaptiveBitrateCheck_, videoFecCheck_, videoPacingCheck_};
+        protectAudioCheck_, adaptiveBitrateCheck_, viewerFallbackCheck_, videoFecCheck_, videoPacingCheck_};
     auto profiles = makeUiSettings().value("streamProfiles").toMap();
     auto *save = profilesMenu_->addAction("Save current settings...");
     connect(save, &QAction::triggered, this, [this, choices, numbers, switches, profiles]() mutable {
@@ -3401,8 +3412,8 @@ void MainWindow::showLivePanel(bool details) {
     layout->addWidget(label);
     QTableWidget *table = nullptr;
     if (details) {
-        table = new QTableWidget(0, 8, panel);
-        table->setHorizontalHeaderLabels({"Viewer", "Path", "kbps", "RTT ms", "Loss %", "Resent", "FEC", "Pace ms"});
+        table = new QTableWidget(0, 9, panel);
+        table->setHorizontalHeaderLabels({"Viewer", "Path", "Tier", "kbps", "RTT ms", "Loss %", "Resent", "FEC", "Pace ms"});
         table->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
         table->verticalHeader()->hide();
         table->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -3455,7 +3466,7 @@ void MainWindow::showLivePanel(bool details) {
             const auto id = peer["uuid"].toString();
             const auto viewer = peer["peer_label"].toString().trimmed();
             const QStringList fields{viewer.isEmpty() ? id.left(8) : viewer, t["selected_ice_path"].toString(),
-                number(t["video_kbps"]), number(t["video_rtt_ms"], 1), number(t["video_loss_percent"], 1),
+                peer["room"].toObject()["assigned_tier"].toString().toUpper(), number(t["video_kbps"]), number(t["video_rtt_ms"], 1), number(t["video_loss_percent"], 1),
                 number(t["video_retransmissions"]), t["fec_negotiated"].toBool() ? number(t["fec_packets"]) : "-",
                 number(t["video_pacing"].toObject()["mean_delay_ms"], 1)};
             for (int col = 0; col < fields.size(); ++col) {
@@ -3903,6 +3914,14 @@ void MainWindow::togglePublishing(bool localTest) {
                                 .arg(status.decodedFps, 0, 'f', 1)
                                 .arg(data["pipeline"].toObject()["encode_ms"].toDouble(), 0, 'f', 1)
                                 .arg(status.decodeDelayMs, 0, 'f', 0).arg(audio);
+                            const auto suggestion = result["recommendation"].toObject();
+                            if (!suggestion.isEmpty()) {
+                                const auto verb = suggestion["reason"].toString() == "on_target" ? "Keep" : "Try";
+                                self->localTestReport_ += QString("\n%1 %2x%3 at %4 fps, %5 kbps (%6)")
+                                    .arg(verb).arg(suggestion["width"].toInt()).arg(suggestion["height"].toInt())
+                                    .arg(suggestion["fps"].toInt()).arg(suggestion["bitrate_kbps"].toInt())
+                                    .arg(suggestion["encoder"].toString());
+                            }
                         }
                         self->requestStop();
                     });
@@ -4342,7 +4361,7 @@ void MainWindow::updateOutputControls() {
         ? "Share a game or app window with VDO.Ninja."
         : "Send a game or app window to your streaming server.");
     for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_, videoPacingCheck_,
-            freshFramesCheck_, protectAudioCheck_, adaptiveBitrateCheck_, videoFecCheck_,
+            freshFramesCheck_, protectAudioCheck_, adaptiveBitrateCheck_, viewerFallbackCheck_, videoFecCheck_,
              remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_, alphaTransportSelect_})
         setFormRowVisible(advancedForm_, field, vdo);
 #ifdef __APPLE__
@@ -4505,6 +4524,7 @@ void MainWindow::syncCodecUiState() {
     }
     const bool alphaWorkflowEnabled = alphaWorkflowSelected || browserAlphaEffectiveForSelectedCodec();
     const bool ordinaryH264 = !externalOutput && selectedCodec == video::VideoCodec::H264 && !alphaWorkflowEnabled;
+    viewerFallbackCheck_->setEnabled(configControlsEnabled_ && ordinaryH264 && roomInput_->text().trimmed().isEmpty());
     videoFecCheck_->setEnabled(configControlsEnabled_ && ordinaryH264);
 #ifdef _WIN32
     adaptiveBitrateCheck_->setEnabled(configControlsEnabled_ && ordinaryH264 && !enableFfmpegFields);
@@ -4999,6 +5019,7 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     freshFramesCheck_->setEnabled(enabled);
     protectAudioCheck_->setEnabled(enabled);
     adaptiveBitrateCheck_->setEnabled(enabled);
+    viewerFallbackCheck_->setEnabled(enabled);
     videoFecCheck_->setEnabled(enabled);
     videoPacingCheck_->setEnabled(enabled);
     if (customBitrateSpin_) {

@@ -174,6 +174,8 @@ struct StartOptions {
     std::string remoteControlToken;
     webrtc::IceMode iceMode = webrtc::IceMode::All;
     bool freshFrames = false, protectAudio = false, adaptiveBitrate = false, videoFec = false;
+    bool viewerFallback = false;
+    bool allowLiveTuning = false;
     bool testStream = false;
     bool videoPacing = false;
 };
@@ -236,6 +238,7 @@ class VersusApp {
     std::string buildDiagnosticsJson() const;
     bool writeDiagnosticsJson(const std::string &path) const;
     int refreshPeerTransportsForLocalControl();
+    bool setLocalBitrateLimit(int kbps);
 
     bool isLive() const { return live_; }
 
@@ -471,7 +474,8 @@ class VersusApp {
                                         bool videoEnabled,
                                         bool audioEnabled);
     void pruneTimedOutPeerInits(int64_t nowMs);
-    bool ensureLqEncoderInitializedLocked();
+    bool ensureLqEncoderInitializedLocked(bool directFallback = false);
+    bool selectViewerQualityLocked(const std::vector<std::shared_ptr<PeerSession>> &peers, int64_t nowMs);
     void shutdownLqEncoderLocked();
     bool isControlMessageAuthorized(const std::shared_ptr<PeerSession> &peer, const std::string &token) const;
     void recordPeerVideoSendFailure(PeerSession &peer, webrtc::VideoSendFailure reason);
@@ -529,6 +533,9 @@ class VersusApp {
     std::atomic<int64_t> lastViewerRequestMs_{0};
     std::atomic<uint64_t> combinedRequests_{0}, encodeSamples_{0}, encodeUs_{0}, frameWaitUs_{0}, freshSamples_{0};
     std::atomic<int> adaptiveTarget_{0};
+    std::atomic<bool> viewerFallback_{false}, allowLiveTuning_{false};
+    std::atomic<int> liveLimitKbps_{0};
+    int64_t nextViewerSampleMs_ = 0, fallbackRetryMs_ = 0;
     // Owned by the serialized HQ encode path.
     int64_t nextRateSampleMs_ = 0;
     int congestedSeconds_ = 0, clearSeconds_ = 0;
@@ -731,6 +738,11 @@ class VersusApp {
         std::atomic<uint64_t> packedAlphaReplyGeneration{0};
         std::atomic<bool> sawPeerInfoMessage{false};
         std::atomic<bool> waitingForKeyframe{true};
+        // Direct viewer quality is owned by the video send thread under videoSendMutex_.
+        bool reduced = false, preferReduced = false;
+        int impairedSamples = 0, clearSamples = 0;
+        uint64_t qualityGeneration = 0;
+        int64_t lastQualitySample = 0, nextPrimaryProbeMs = 0;
         // Wire/RTP clock watermark. This must never be compared with a source
         // capture timestamp because late exact pairs receive a newer wire PTS.
         std::atomic<int64_t> lastPrimaryPtsSent{std::numeric_limits<int64_t>::min()};

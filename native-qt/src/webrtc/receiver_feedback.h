@@ -63,6 +63,7 @@ class ReceiverFeedback {
         packets_ += packets;
         const auto elapsed = now - windowMs_;
         if (elapsed < 1000) return;
+        sample_.sampleMs = now;
         sample_.videoKbps = int(bytes_ * 8 / elapsed);
         sample_.repairPercent = 100.0 * requests_ / std::max<size_t>(1, packets_);
         const bool fresh = videoReportMs_ && now - videoReportMs_ < 3000;

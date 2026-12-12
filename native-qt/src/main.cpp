@@ -246,6 +246,7 @@ int main(int argc, char *argv[]) {
     bool freshFrames = false;
     bool protectAudio = false;
     bool adaptiveBitrate = false;
+    bool viewerFallback = false, allowLiveTuning = false;
     bool videoFec = false;
     bool videoPacing = false, testStream = false;
     std::string remoteControlToken;
@@ -502,6 +503,10 @@ int main(int argc, char *argv[]) {
             protectAudio = true;
         } else if (arg == "--adaptive-bitrate") {
             adaptiveBitrate = true;
+        } else if (arg == "--viewer-fallback") {
+            viewerFallback = true;
+        } else if (arg == "--allow-live-tuning") {
+            allowLiveTuning = true;
         } else if (arg == "--video-fec") {
             videoFec = true;
         } else if (arg == "--video-pacing") {
@@ -840,6 +845,9 @@ int main(int argc, char *argv[]) {
                 QApplication::quit();
             }, Qt::QueuedConnection);
         });
+        localControlServer->setBitrateLimitCallback([&core](int kbps) {
+            return core.setLocalBitrateLimit(kbps);
+        });
         localControlServer->setRefreshPeerTransportsCallback([&core]() {
             return core.refreshPeerTransportsForLocalControl();
         });
@@ -1084,6 +1092,8 @@ int main(int argc, char *argv[]) {
         options.freshFrames = freshFrames && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.protectAudio = protectAudio && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.adaptiveBitrate = adaptiveBitrate && outputConfig.protocol == versus::output::Protocol::VdoNinja;
+        options.viewerFallback = viewerFallback;
+        options.allowLiveTuning = allowLiveTuning && localControlEnabled;
         options.videoFec = videoFec && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.videoPacing = videoPacing && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.iceMode = iceMode;
@@ -1325,7 +1335,7 @@ int main(int argc, char *argv[]) {
     }
 
     // Normal GUI mode
-    versus::ui::MainWindow window(&core, {!temporarySettings, true, settingsDirectory});
+    versus::ui::MainWindow window(&core, {!temporarySettings, true, settingsDirectory, allowLiveTuning && bool(localControlServer)});
     guiWindow = &window;
     // Keep first launch usable on small screens and at high display scaling.
     // The content already scrolls; maximize rather than shrink its controls.

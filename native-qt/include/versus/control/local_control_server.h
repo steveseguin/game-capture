@@ -29,6 +29,7 @@ class LocalControlServer : public QObject {
     using SourcesProvider = std::function<QJsonArray()>;
     using StopCallback = std::function<void()>;
     using QuitCallback = std::function<void()>;
+    using BitrateLimitCallback = std::function<bool(int)>;
     using RefreshPeerTransportsCallback = std::function<int()>;
 
     explicit LocalControlServer(QObject *parent = nullptr);
@@ -52,6 +53,7 @@ class LocalControlServer : public QObject {
     void setAudioInputSourcesProvider(SourcesProvider provider);
     void setStopCallback(StopCallback callback);
     void setQuitCallback(QuitCallback callback);
+    void setBitrateLimitCallback(BitrateLimitCallback callback);
     void setRefreshPeerTransportsCallback(RefreshPeerTransportsCallback callback);
 
     static QString defaultDiscoveryPath();
@@ -92,6 +94,7 @@ class LocalControlServer : public QObject {
     SourcesProvider audioInputSourcesProvider_;
     StopCallback stopCallback_;
     QuitCallback quitCallback_;
+    BitrateLimitCallback bitrateLimitCallback_;
     RefreshPeerTransportsCallback refreshPeerTransportsCallback_;
     QHash<QTcpSocket*, QByteArray> buffers_;
     bool discoveryFileWritten_ = false;

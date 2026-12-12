@@ -47,7 +47,7 @@ Ask your assistant to "Find windows matching OBS. Show me a 720p stream plan wit
 
 The stream defaults to H.264, automatic encoder selection, 1280x720 at 30 fps, 6 Mbps and no audio. `durationSeconds` defaults to one hour and accepts 10 seconds to 24 hours. For transparent video, use `browserAlpha: true` with H.264 up to 1080p60 or `alpha: true` with H.264 or VP9 for the native OBS receiver. Use `spoutPremultiplied: true` only for premultiplied Spout2 input. See the [transparency guide](https://steveseguin.github.io/game-capture/transparency-guide/).
 
-For optional [delivery settings](windows-guide.md#streaming-defaults-direct-receivers-and-microphones), use `freshFrames`, `protectAudio`, `adaptiveBitrate` or `videoFec`. To smooth video bursts, set `videoPacing` to `true` in a plan or launch. It can add a few milliseconds of delay. Use full status to compare [network measurements](local-control-api.md#video-send-diagnostics) under `peers[].transport`.
+For optional [delivery settings](windows-guide.md#streaming-defaults-direct-receivers-and-microphones), use `freshFrames`, `protectAudio`, `adaptiveBitrate`, `viewerFallback` or `videoFec`. To smooth video bursts, set `videoPacing` to `true` in a plan or launch. It can add a few milliseconds of delay. Use full status to compare [network measurements](local-control-api.md#video-send-diagnostics) under `peers[].transport`.
 
 An omitted password keeps the app's default behavior. The string `"false"` disables it. Stream passwords passed at launch can be visible in local process listings.
 
@@ -62,8 +62,9 @@ An omitted password keeps the app's default behavior. The string `"false"` disab
 | Tool | Use |
 | --- | --- |
 | `game_capture_status` | Use `brief: true` for capture, encoder, audio level, peer and frame counters. Use `full: true` for complete diagnostics. |
-| `game_capture_test_stream` | Before launching, provide `source` and `sourceId` to decode video locally for eight seconds. Set `audio` to check Opus too. No stream ID is needed. |
+| `game_capture_test_stream` | Before launching, provide `source` and `sourceId` to decode video locally for eight seconds. Set `audio` to check Opus too. Pass `recommendation.settings` back to repeat the local check, or add `streamId` for `game_capture_plan`. |
 | `game_capture_diagnose` | Compare capture, encoding and viewer activity over 1 to 10 seconds. Check actual playback on the receiving device. |
+| `game_capture_set_bitrate_limit` | Launch a direct Windows H.264 stream with `allowLiveTuning: true` to allow temporary limits on compatible encoders. Pass `kbps` from 250 to the configured bitrate, or 0 to remove the limit. This affects all HQ viewers. |
 | `game_capture_monitor` | Collect samples for 1 to 20 seconds. Use `brief: true` to keep replies short. |
 | `game_capture_wait` | Wait up to 20 seconds for `live`, `sending` or `stopped`. |
 | `game_capture_schema` | Read the selected app's version, endpoints and commands. |
