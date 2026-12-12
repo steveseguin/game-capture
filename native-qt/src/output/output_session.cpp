@@ -30,6 +30,9 @@
 #include <thread>
 #ifdef _WIN32
 #include <windows.h>
+#include <timeapi.h>
+#include <QOperatingSystemVersion>
+#include <QScopeGuard>
 #endif
 
 namespace versus::output {
@@ -514,7 +517,9 @@ struct Session::Impl {
                 args << "-max_interleave_delta" << "0" << "-flush_packets" << "1"
                      << "-threads" << "1" << "-f" << "mp4" << "-movflags"
                      << "+frag_keyframe+delay_moov+default_base_moof+skip_trailer"
-                     << "-frag_duration" << "400000" << "pipe:1";
+                     // Keep player buffer updates small. Leave room for MP4
+                     // boxes and signatures under Fastcast's 2 MB limit.
+                     << "-frag_duration" << "200000" << "-frag_size" << "1200000" << "pipe:1";
             } else {
                 args << "-max_interleave_delta" << "100000" << "-flush_packets" << "1" << "-stats_period" << "0.5"
                      << "-progress" << "pipe:1" << "-rw_timeout" << "5000000";
@@ -730,13 +735,22 @@ bool Session::start() {
         if (!impl_->config.audioOnly) {
             impl_->worker = std::thread([this] {
                 try {
-                    // Keep the same SDK publisher and signing identity during
-                    // network recovery. The SDK asks for a new keyframe.
+                    // Keep the muxer and signing identity across reconnects.
+                    // The publisher starts a fresh segment on a keyframe.
                     while (!impl_->stopping && !impl_->chunkcast->acceptsMedia()) {
                         if (impl_->chunkcast->status().state == State::Error) return;
                         impl_->pause(20);
                     }
-                    if (!impl_->stopping) impl_->runMux(false);
+                    if (!impl_->stopping) {
+                        // Without an audio device clock, short waits in the Windows
+                        // encoder can consume a full 60 fps frame. Request finer
+                        // timing only where Windows scopes it to this process.
+                        const QOperatingSystemVersion windows10_2004(QOperatingSystemVersion::Windows, 10, 0, 19041);
+                        const bool precise = !impl_->media.audioEnabled && impl_->media.fps > 30 &&
+                            QOperatingSystemVersion::current() >= windows10_2004 && timeBeginPeriod(1) == TIMERR_NOERROR;
+                        const auto releaseTimer = qScopeGuard([precise] { if (precise) timeEndPeriod(1); });
+                        impl_->runMux(false);
+                    }
                 } catch (const OutputError &error) {
                     if (!impl_->stopping) {
                         impl_->chunkcast->fail(error.what());

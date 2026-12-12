@@ -174,7 +174,7 @@ struct Chunkcast::Impl {
     std::deque<SignedChunk> cache;
     qsizetype cacheBytes = 0;
     Audio audio;
-    Clock::time_point lastKeyframe{}, heartbeat{}, connected{};
+    Clock::time_point lastKeyframe{}, heartbeat{}, connected{}, lastFeedback{};
     bool relayActive = false, live = false;
 
     void keyframe() {
@@ -203,8 +203,9 @@ struct Chunkcast::Impl {
         return cache.back().sequence + 1;
     }
 
+    struct RelayStalled {};
     void relayFrame(const QByteArray &frame) {
-        if (socket->bufferedAmount() > maxFragment) throw std::runtime_error("Chunkcast relay stalled.");
+        if (socket->bufferedAmount() + size_t(frame.size()) > size_t(maxFragment)) throw RelayStalled{};
         send(*socket, frame);
         std::lock_guard lock(mutex);
         ++state.relayFrames;
@@ -271,6 +272,7 @@ struct Chunkcast::Impl {
 
     void receive(const QByteArray &frame) {
         if (frame[0] == Feedback && frame.size() >= 10) {
+            lastFeedback = Clock::now();
             if (qFromLittleEndian<quint32>(frame.constData()+5) || frame[9]) keyframe();
             std::lock_guard lock(mutex);
             state.viewers = int(qFromLittleEndian<quint32>(frame.constData()+1));
@@ -281,6 +283,7 @@ struct Chunkcast::Impl {
         const auto type = msg["type"].toString();
         if (type == "welcome" && peerId.isEmpty()) {
             peerId = msg["peerId"].toString();
+            connected = lastFeedback = Clock::now();
             signalRelay({{"type", "mesh-capacity"}, {"topologyMode", "server-assigned"},
                          {"seedRole", "publisher"}, {"maxDownstreamPeers", maxPeers}});
             { std::lock_guard lock(mutex); peerOffline = false; accepting = true; }
@@ -501,6 +504,9 @@ struct Chunkcast::Impl {
                                 if (frame.isEmpty()) break;
                                 receive(frame);
                             }
+                            // A broken route can leave TCP open. Fastcast answers every
+                            // publisher heartbeat, including when there are no viewers.
+                            if (!peerId.isEmpty() && Clock::now() - lastFeedback >= 10s) break;
                             if (Clock::now() - heartbeat >= 2s) {
                                 send(*socket, QByteArray(1, Heartbeat));
                                 heartbeat = Clock::now();
@@ -508,8 +514,12 @@ struct Chunkcast::Impl {
                             pumpPeers();
                         }
                         pumpMedia();
-                        if (live) attempts = 0;
+                        // A short-lived welcome must not reset the retry budget.
+                        if (live && lastFeedback - connected >= 5s) attempts = 0;
                     }
+                } catch (const RelayStalled &) {
+                    // Drop the backed-up socket and resume on a new signed segment.
+                    spdlog::warn("[Chunkcast] Relay send queue full. Reconnecting.");
                 } catch (const std::exception &) {
                     if (socket->isOpen()) throw;
                 }

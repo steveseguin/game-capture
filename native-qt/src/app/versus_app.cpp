@@ -3066,7 +3066,17 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         return false;
     };
     const auto startMicrophoneAsPrimary = [&]() {
-        return startMicrophone(primaryCallback, "Primary");
+        if (audioSourceMode == AudioSourceMode::DefaultMicrophone)
+            return startMicrophone(primaryCallback, "Primary");
+        // Capture can start before the output session. For Chunkcast, an
+        // added mic must keep its gain and meter even when it is the only
+        // source. The additional input already supports standalone audio.
+        return startMicrophone([this](audio::StreamChunk &&chunk) {
+            if (auto output = externalOutput_.load(); output && output->isChunkcast())
+                handleAdditionalAudioChunk(std::move(chunk));
+            else
+                handlePrimaryAudioChunk(std::move(chunk));
+        }, "Primary");
     };
 
     audio::CaptureResult result;
