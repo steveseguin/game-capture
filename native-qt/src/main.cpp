@@ -819,6 +819,9 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    // An unknown codec leaves the encoder at its default. Only a recognized
+    // H.264 request (or no override) is valid for an external destination.
+    bool externalCodecAllowed = videoCodecArg.empty();
     if (!videoCodecArg.empty()) {
         std::string normalized = videoCodecArg;
         std::transform(normalized.begin(), normalized.end(), normalized.begin(), [](unsigned char ch) {
@@ -826,6 +829,7 @@ int main(int argc, char *argv[]) {
         });
 
         if (normalized == "h264" || normalized == "avc") {
+            externalCodecAllowed = true;
             encoderOverride.codec = versus::video::VideoCodec::H264;
             hasVideoConfigOverride = true;
         } else if (normalized == "h265" || normalized == "hevc") {
@@ -911,7 +915,7 @@ int main(int argc, char *argv[]) {
         if (!headless) { spdlog::error("Use advanced output settings in the GUI, or add --headless for output arguments"); return 2; }
         const auto error = versus::output::validateConfig(outputConfig);
         if (!error.empty()) { spdlog::error("{}", error); return 2; }
-        if ((!videoCodecArg.empty() && videoCodecArg != "h264") || alphaWorkflowEnabled || browserAlphaEnabled || pcmAudio || audioRed) {
+        if (!externalCodecAllowed || alphaWorkflowEnabled || browserAlphaEnabled || pcmAudio || audioRed) {
             spdlog::error("External outputs require H.264 and Opus/AAC; alpha, PCM and RED are available with VDO.Ninja"); return 2;
         }
         encoderOverride.codec = versus::video::VideoCodec::H264;

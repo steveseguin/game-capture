@@ -83,6 +83,7 @@ class MainWindow : public QMainWindow {
     void refreshMicrophoneDevices(const QString &preferredDeviceId = QString());
     void refreshSelectedWindowPreview();
     void refreshPublisherCameraPreview();
+    QString effectiveCodecValue() const;
     bool alphaWorkflowEffectiveForSelectedCodec() const;
     QString textureAlphaPreviewText() const;
     bool browserAlphaEffectiveForSelectedCodec() const;

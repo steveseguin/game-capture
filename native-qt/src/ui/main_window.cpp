@@ -3080,7 +3080,15 @@ void MainWindow::refreshMicrophoneDevices(const QString &preferredDeviceId) {
     }
 }
 
+QString MainWindow::effectiveCodecValue() const {
+    // External destinations always use H.264. Keep the VDO.Ninja selection for switching back.
+    if (!codecSelect_ || (outputSelect_ && outputSelect_->currentData().toString() != "vdo"))
+        return QStringLiteral("h264");
+    return codecSelect_->currentData().toString();
+}
+
 bool MainWindow::alphaWorkflowEffectiveForSelectedCodec() const {
+    if (outputSelect_ && outputSelect_->currentData().toString() != "vdo") return false;
     if (alphaTransportSelect_ && alphaTransportSelect_->currentData().toString() == "browser") return false;
     if (!alphaWorkflowCheck_ || !alphaWorkflowCheck_->isChecked()) {
         return false;
@@ -3089,9 +3097,7 @@ bool MainWindow::alphaWorkflowEffectiveForSelectedCodec() const {
     if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() != "window" &&
         sourceModeSelect_->currentData().toString() != "syphon") return false;
 #endif
-    const versus::video::VideoCodec selectedCodec = codecFromUiValue(
-        codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
-    return codecSupportsAlphaWorkflow(selectedCodec);
+    return codecSupportsAlphaWorkflow(codecFromUiValue(effectiveCodecValue()));
 }
 
 QString MainWindow::textureAlphaPreviewText() const {
@@ -3102,6 +3108,11 @@ QString MainWindow::textureAlphaPreviewText() const {
     }
     if (alphaBackgroundModeSelect_ && alphaBackgroundModeSelect_->currentData().toString() == "chroma")
         return QString("Chroma output over %1").arg(colorToHex(alphaBackgroundColor_));
+    if (outputSelect_ && outputSelect_->currentData().toString() != "vdo") {
+        if (alphaBackgroundModeSelect_ && alphaBackgroundModeSelect_->currentData().toString() == "opaque")
+            return QString("Opaque background %1").arg(colorToHex(alphaBackgroundColor_));
+        return "For transparency: use a chroma background";
+    }
     return "For transparency: enable alpha or a chroma background";
 }
 
@@ -3122,8 +3133,7 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
     int fps,
     int bitrate) const {
     versus::video::EncoderConfig config;
-    config.codec = codecFromUiValue(
-        codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
+    config.codec = codecFromUiValue(effectiveCodecValue());
     config.enableAlpha = alphaWorkflowEffectiveForSelectedCodec();
     config.packedAlpha = browserAlphaEffectiveForSelectedCodec();
     config.spoutPremultiplied = spoutPremultipliedCheck_->isChecked();
@@ -3158,9 +3168,6 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
     config.alphaBackgroundBlue = static_cast<uint8_t>(
         std::clamp(alphaBackgroundColor_.blue(), 0, 255));
 
-    if (config.enableAlpha && !codecSupportsAlphaWorkflow(config.codec)) {
-        config.enableAlpha = false;
-    }
     if (config.enableAlpha || config.packedAlpha) {
         config.alphaBackgroundMode = versus::video::AlphaBackgroundMode::None;
     }
@@ -3192,9 +3199,6 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
         config.explicitEncoderSelection = false;
     }
     if (outputSelect_ && outputSelect_->currentData().toString() != "vdo") {
-        config.codec = versus::video::VideoCodec::H264;
-        config.enableAlpha = false;
-        config.packedAlpha = false;
         config.bFrames = 0;
     }
 #ifdef __APPLE__
@@ -3421,7 +3425,7 @@ void MainWindow::onGoLiveClicked() {
         }
 
         const QString encoderMode = encoderSelect_->currentData().toString();
-        const QString codecValue = codecSelect_ ? codecSelect_->currentData().toString() : QString("h264");
+        const QString codecValue = effectiveCodecValue();
         const QString audioSourceValue = audioSourceSelect_
             ? audioSourceSelect_->currentData().toString()
             : QString("selected-window");
@@ -4157,10 +4161,10 @@ void MainWindow::syncCodecUiState() {
 
     const bool externalOutput = outputSelect_ && outputSelect_->currentData().toString() != "vdo";
     const bool muxedOutput = outputSelect_ && ((outputSelect_->currentData().toString() == "srt" || outputSelect_->currentData().toString() == "udp" || outputSelect_->currentData().toString() == "rist") || (outputSelect_->currentData().toString() == "rtmp" || outputSelect_->currentData().toString().startsWith("rtsp")));
-    const versus::video::VideoCodec selectedCodec = externalOutput ? versus::video::VideoCodec::H264 : codecFromUiValue(codecSelect_->currentData().toString());
+    const auto selectedCodec = codecFromUiValue(effectiveCodecValue());
     const bool usesExternalFfmpeg = codecUsesExternalFfmpeg(selectedCodec);
     const QString mode = encoderSelect_->currentData().toString();
-    const bool alphaWorkflowSelected = !externalOutput && alphaWorkflowEffectiveForSelectedCodec();
+    const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec();
     const bool enableFfmpegFields = muxedOutput || mode == "ffmpeg_nvenc" || mode == "qsv" || mode == "amf" || usesExternalFfmpeg || alphaWorkflowSelected;
     if (ffmpegPathInput_) {
         ffmpegPathInput_->setEnabled(configControlsEnabled_ && enableFfmpegFields);
@@ -4285,12 +4289,9 @@ void MainWindow::refreshFfmpegStatus() {
     if (ffmpegProbeTimer_) {
         ffmpegProbeTimer_->stop();
     }
-    const bool externalOutput = outputSelect_ && outputSelect_->currentData().toString() != "vdo";
     const bool muxedOutput = outputSelect_ && ((outputSelect_->currentData().toString() == "srt" || outputSelect_->currentData().toString() == "udp" || outputSelect_->currentData().toString() == "rist") || (outputSelect_->currentData().toString() == "rtmp" || outputSelect_->currentData().toString().startsWith("rtsp")));
-    const bool alphaWorkflowSelected = !externalOutput && alphaWorkflowEffectiveForSelectedCodec();
-    const auto selectedCodec = codecSelect_ && !externalOutput
-        ? codecFromUiValue(codecSelect_->currentData().toString())
-        : versus::video::VideoCodec::H264;
+    const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec();
+    const auto selectedCodec = codecFromUiValue(effectiveCodecValue());
     const bool needsFfmpeg =
         codecSelect_ &&
         (muxedOutput || codecUsesExternalFfmpeg(selectedCodec) ||
@@ -4361,9 +4362,7 @@ void MainWindow::startFfmpegStatusProbe() {
 
 void MainWindow::showFfmpegStatus(const versus::video::FfmpegProbeInfo &info) {
     const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec();
-    const auto selectedCodec = codecSelect_
-        ? codecFromUiValue(codecSelect_->currentData().toString())
-        : versus::video::VideoCodec::H264;
+    const auto selectedCodec = codecFromUiValue(effectiveCodecValue());
     if (!info.error.empty()) {
         ffmpegStatusLabel_->setText(QString("FFmpeg unavailable: %1. Choose a working FFmpeg path or repair the bundled installation.")
             .arg(QString::fromStdString(info.error)));

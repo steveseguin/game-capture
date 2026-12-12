@@ -2493,6 +2493,14 @@ void TestMainWindow::testFfmpegAlphaStatusMessaging() {
     QVERIFY(statusLabel->text().contains("FFmpeg/libvpx", Qt::CaseInsensitive) ||
             statusLabel->text().contains("using", Qt::CaseInsensitive));
 
+    auto *output = window_->findChild<QComboBox*>("outputSelect");
+    QVERIFY(output);
+    output->setCurrentIndex(output->findData("udp"));
+    QTRY_VERIFY_WITH_TIMEOUT(!statusLabel->text().startsWith("Checking"), 8000);
+    QVERIFY(!statusLabel->text().contains("libvpx-vp9", Qt::CaseInsensitive));
+    QVERIFY(!statusLabel->text().contains("alpha mask", Qt::CaseInsensitive));
+    output->setCurrentIndex(output->findData("vdo"));
+
     const int h264Index = codecCombo->findData("h264");
     QVERIFY(h264Index >= 0);
     codecCombo->setCurrentIndex(h264Index);
@@ -2606,6 +2614,39 @@ void TestMainWindow::testBrowserAlphaSelection() {
     QVERIFY(background->isEnabled());
     QVERIFY(!alpha->isEnabled());
     QVERIFY(alpha->toolTip().contains("VDO.Ninja output only"));
+
+    // External outputs keep the user's VDO.Ninja choices for the return trip.
+    // A hidden native mask must not discard a background selected here.
+    background->setCurrentIndex(background->findData("chroma"));
+    config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1280, 720, 60, 4000);
+    QVERIFY(config.alphaBackgroundMode == versus::video::AlphaBackgroundMode::Chroma);
+    output->setCurrentIndex(output->findData("vdo"));
+    transport->setCurrentIndex(transport->findData("native"));
+    codec->setCurrentIndex(codec->findData("vp9"));
+    using Mode = versus::video::AlphaBackgroundMode;
+    const std::pair<const char *, Mode> modes[] = {
+        {"chroma", Mode::Chroma}, {"opaque", Mode::Opaque}, {"none", Mode::None}
+    };
+    for (const auto &destination : {"whip", "srt", "rtmp", "rtsp", "rtsp-udp", "udp", "rist"}) {
+        output->setCurrentIndex(output->findData(destination));
+        QCOMPARE(output->currentData().toString(), QString::fromLatin1(destination));
+        QVERIFY(background->isEnabled());
+        for (const auto &[mode, expected] : modes) {
+            background->setCurrentIndex(background->findData(mode));
+            config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1280, 720, 60, 4000);
+            QVERIFY(config.codec == versus::video::VideoCodec::H264);
+            QVERIFY(!config.packedAlpha && !config.enableAlpha);
+            QCOMPARE(config.alphaBackgroundMode, expected);
+        }
+    }
+    background->setCurrentIndex(background->findData("chroma"));
+    output->setCurrentIndex(output->findData("vdo"));
+    config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1280, 720, 60, 4000);
+    QVERIFY(config.codec == versus::video::VideoCodec::VP9);
+    QVERIFY(config.enableAlpha && !config.packedAlpha);
+    QVERIFY(config.alphaBackgroundMode == versus::video::AlphaBackgroundMode::None);
+    QVERIFY(!background->isEnabled());
+    QCOMPARE(background->currentData().toString(), QString("chroma"));
 }
 
 QTEST_MAIN(TestMainWindow)
