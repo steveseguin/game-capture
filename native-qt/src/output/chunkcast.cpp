@@ -93,7 +93,7 @@ struct Peer {
     std::shared_ptr<rtc::DataChannel> channel;
     QString connection = QUuid::createUuid().toString(QUuid::WithoutBraces);
     std::vector<rtc::Candidate> pending;
-    Clock::time_point created = Clock::now(), lastReplay{}, lastRepair{};
+    Clock::time_point created = Clock::now(), lastReplayRequest{}, lastRepair{};
     bool offered = false, answered = false, started = false;
     quint32 messageId = 0, next = 0;
 
@@ -260,7 +260,11 @@ struct Chunkcast::Impl {
                 rtc::Candidate item(candidate["candidate"].toString().toStdString(), candidate["sdpMid"].toString().toStdString());
                 if (peer.answered) peer.pc->addRemoteCandidate(item);
                 else if (peer.pending.size() < 64) peer.pending.push_back(std::move(item));
-            } else if (data.contains("startupRequest") && peer.started && Clock::now() - peer.lastReplay > 2s) {
+            } else if (data.contains("startupRequest") && peer.started) {
+                // The initial send must not delay a viewer's first recovery request.
+                const auto now = Clock::now();
+                if (peer.lastReplayRequest != Clock::time_point{} && now - peer.lastReplayRequest <= 2s) return;
+                peer.lastReplayRequest = now;
                 peer.started = false;
                 peer.next = 0;
                 keyframe();
@@ -359,7 +363,6 @@ struct Chunkcast::Impl {
             peer.write(header);
             peer.write(*base);
             peer.started = true;
-            peer.lastReplay = Clock::now();
         }
         // Each peer advances its own cursor through the same bounded cache.
         // A lagging peer must not stall the encoder or create unsigned gaps.
