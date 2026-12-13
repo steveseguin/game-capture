@@ -3,10 +3,12 @@
 #include <QByteArray>
 #include <QHash>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QObject>
 #include <QString>
 
 #include <functional>
+#include <utility>
 
 class QTcpServer;
 class QTcpSocket;
@@ -26,6 +28,7 @@ class LocalControlServer : public QObject {
 
   public:
     using DiagnosticsProvider = std::function<QByteArray()>;
+    using UiCallback = std::function<QJsonObject(const QJsonObject &)>;
     using SourcesProvider = std::function<QJsonArray()>;
     using StopCallback = std::function<void()>;
     using QuitCallback = std::function<void()>;
@@ -44,6 +47,7 @@ class LocalControlServer : public QObject {
     QString discoveryPath() const;
 
     void setDiagnosticsProvider(DiagnosticsProvider provider);
+    void setUiCallback(UiCallback callback) { uiCallback_ = std::move(callback); }
     void setWindowSourcesProvider(SourcesProvider provider);
     void setCameraSourcesProvider(SourcesProvider provider);
     void setSpoutSourcesProvider(SourcesProvider provider);
@@ -85,6 +89,7 @@ class LocalControlServer : public QObject {
     QTcpServer *server_ = nullptr;
     LocalControlServerConfig config_;
     DiagnosticsProvider diagnosticsProvider_;
+    UiCallback uiCallback_;
     SourcesProvider windowSourcesProvider_;
     SourcesProvider cameraSourcesProvider_;
     SourcesProvider spoutSourcesProvider_;

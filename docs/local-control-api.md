@@ -11,6 +11,12 @@ headers, with a separate 16 KiB header limit. Transfer-Encoding and duplicate
 framing/authentication headers are rejected. Use a fixed Content-Length for JSON
 bodies, measured in UTF-8 bytes. Normal fragmented requests are supported.
 
+### Optional desktop controls
+
+Start the GUI with `--local-control-ui` for [in-app controls](ai-control.md#control-the-app-without-moving-the-mouse). Use `--local-control-ui=background` for an offscreen session with temporary settings. Both enable local control. Check `GET /schema` for `/ui` before use.
+
+Authenticated `GET /ui` returns the current controls, choices and enabled states. Send one change at a time to `POST /ui`, such as `{"control":"advanced","value":true,"confirm":true}`. The special request `{"control":"screenshot","confirm":true}` returns a base64 PNG in `png`. It can include source previews. Ordinary `--local-control` and headless sessions omit these endpoints.
+
 ## Find a source before launch on Windows
 
 From a Windows package that includes the [MCP bridge](ai-control.md), run this in PowerShell to list windows without starting capture, opening the GUI or enabling HTTP.

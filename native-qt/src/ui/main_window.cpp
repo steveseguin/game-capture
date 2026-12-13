@@ -1193,6 +1193,7 @@ void MainWindow::loadPersistedSettings() {
     }
     previousOutput_ = "vdo";
     audioOnlyCheck_->setChecked(settings.value("output/chunkcastAudioOnly", false).toBool());
+    chunkcastRecoveryCheck_->setChecked(settings.value("output/chunkcastExtendedRecovery", false).toBool());
     { QSignalBlocker block(outputSelect_); restoreComboByData(outputSelect_, settings.value("output/protocol", "vdo")); }
     switchOutputProtocol();
     syncCodecUiState();
@@ -1259,8 +1260,10 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("control/token", remoteControlTokenInput_ ? remoteControlTokenInput_->text().trimmed() : QString());
     if (outputSelect_) {
         const auto name = outputSelect_->currentData().toString();
-        if (name == "chunkcast") settings.setValue("output/chunkcastAudioOnly", audioOnlyCheck_->isChecked());
-        else if (name != "vdo") outputProfiles_.insert(name, outputConfigFromUi());
+        if (name == "chunkcast") {
+            settings.setValue("output/chunkcastAudioOnly", audioOnlyCheck_->isChecked());
+            settings.setValue("output/chunkcastExtendedRecovery", chunkcastRecoveryCheck_->isChecked());
+        } else if (name != "vdo") outputProfiles_.insert(name, outputConfigFromUi());
         QJsonObject profiles;
         for (auto it = outputProfiles_.cbegin(); it != outputProfiles_.cend(); ++it) {
             const auto &config = it.value();
@@ -1434,6 +1437,7 @@ void MainWindow::connectPersistedSettingSignals() {
     connect(viewerFallbackCheck_, &QCheckBox::toggled, this, saveNow);
     connect(videoFecCheck_, &QCheckBox::toggled, this, saveNow);
     connect(videoPacingCheck_, &QCheckBox::toggled, this, saveNow);
+    connect(chunkcastRecoveryCheck_, &QCheckBox::toggled, this, saveNow);
     if (roomModeLqCheck_) {
         connect(roomModeLqCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
             roomModeLqPreference_ = checked;
@@ -1968,6 +1972,12 @@ void MainWindow::setupUI() {
         syncCodecUiState();
         savePersistedSettings();
     });
+    chunkcastRecoveryCheck_ = new QCheckBox("Extended recovery", this);
+    chunkcastRecoveryCheck_->setObjectName("chunkcastExtendedRecovery");
+    chunkcastRecoveryCheck_->setToolTip("Keep unsent media during short interruptions. Viewers may pause longer "
+                                        "but skip less of the broadcast.");
+    advancedForm->addRow(chunkcastRecoveryCheck_);
+    chunkcastRecoveryCheck_->hide();
     outputPanel_ = new QWidget(this);
     outputPanel_->setObjectName("outputPanel");
     outputForm_ = new QFormLayout(outputPanel_);
@@ -4530,6 +4540,7 @@ output::Config MainWindow::outputConfigFromUi() const {
     config.protocol = output::parseProtocol(outputSelect_->currentData().toString().toStdString());
     if (chunkcastSelected() && !switchingOutput_) {
         config.audioOnly = audioOnlyCheck_->isChecked();
+        config.chunkcastExtendedRecovery = chunkcastRecoveryCheck_->isChecked();
         return config;
     }
     config.url = outputUrlInput_->text().trimmed().toStdString();
@@ -4585,6 +4596,7 @@ void MainWindow::updateOutputControls() {
     const bool chunkcast = chunkcastSelected();
     setFormRowVisible(advancedForm_, outputPanel_, !vdo && !chunkcast);
     setFormRowVisible(advancedForm_, audioOnlyCheck_, chunkcast);
+    setFormRowVisible(advancedForm_, chunkcastRecoveryCheck_, chunkcast);
 #ifdef _WIN32
     const bool video = !chunkcast || !audioOnlyCheck_->isChecked();
     for (QWidget *field : std::initializer_list<QWidget *>{encoderSelect_, resolutionSelect_, fpsSelect_,
@@ -5214,6 +5226,7 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     configControlsEnabled_ = enabled;
     const bool switchingSource = isLive_ && chunkcastSelected() && !startInProgress_ && !stopInProgress_ && !testingLocally_;
     audioOnlyCheck_->setEnabled(enabled);
+    chunkcastRecoveryCheck_->setEnabled(enabled);
     for (QWidget *field : std::initializer_list<QWidget *>{outputSelect_, outputUrlInput_, outputSecretInput_,
             outputSecretRevealButton_, outputStreamIdInput_, outputLatencySpin_, aacBitrateSpin_})
         if (field) field->setEnabled(enabled && platform::capabilities().canPublish());

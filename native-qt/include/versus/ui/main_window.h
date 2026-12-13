@@ -18,6 +18,7 @@
 #include <QColor>
 #include <QFormLayout>
 #include <QHash>
+#include <QJsonObject>
 #include <vector>
 
 #include "versus/app/versus_app.h"
@@ -53,6 +54,7 @@ class MainWindow : public QMainWindow {
         const RuntimeOptions &runtimeOptions,
         QWidget *parent = nullptr);
     ~MainWindow() override;
+    QJsonObject controlUi(const QJsonObject &action);
     static ParsedStreamTarget parseStreamTargetInput(const QString &input);
     static versus::webrtc::IceMode iceModeFromUiValue(const QString &value);
 
@@ -191,6 +193,7 @@ class MainWindow : public QMainWindow {
     QLabel *heroSubtitle_ = nullptr;
     QLabel *outputSummaryLabel_ = nullptr;
     QCheckBox *audioOnlyCheck_ = nullptr;
+    QCheckBox *chunkcastRecoveryCheck_ = nullptr;
     QPushButton *switchSourceButton_ = nullptr;
     QPushButton *muteBroadcastButton_ = nullptr;
     QString publishedSourceId_, publishedSourceMode_, publishedAudioMode_;

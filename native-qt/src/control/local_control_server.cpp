@@ -467,6 +467,20 @@ void LocalControlServer::routeRequest(QTcpSocket *socket, const HttpRequest &req
         return;
     }
 
+    if (uiCallback_ && path == "/ui" && (request.method == "GET" || request.method == "POST")) {
+        QJsonObject action;
+        if (request.method == "POST") {
+            action = jsonDocumentFromBytes(request.body).object();
+            if (!action.value("confirm").toBool() || action.value("control").toString().isEmpty()) {
+                sendError(socket, 400, "Provide a control and confirm=true.");
+                return;
+            }
+        }
+        const auto result = uiCallback_(action);
+        sendJson(socket, result.value("ok").toBool() ? 200 : 409, QJsonDocument(result).toJson(QJsonDocument::Compact));
+        return;
+    }
+
     if (request.method == "GET" && path == "/sources/windows") {
         sendJson(socket, 200, sourcesJson(windowSourcesProvider_));
         return;
@@ -655,6 +669,13 @@ QByteArray LocalControlServer::schemaJson() const {
         QJsonObject{{"method", "GET"}, {"path", "/logs/recent?lines=250"}, {"auth_required", true}},
         QJsonObject{{"method", "POST"}, {"path", "/commands"}, {"auth_required", true}},
     };
+    if (uiCallback_) {
+        auto endpoints = root.value("endpoints").toArray();
+        for (const auto method : {"GET", "POST"}) {
+            endpoints.append(QJsonObject{{"method", method}, {"path", "/ui"}, {"auth_required", true}});
+        }
+        root["endpoints"] = endpoints;
+    }
     root["commands"] = QJsonArray{
         QJsonObject{
             {"command", "stop"},

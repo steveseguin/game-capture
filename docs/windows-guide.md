@@ -62,6 +62,8 @@ Use the app's generated share link to preserve the selected channel mode in brow
 
 For a one-time broadcast, select **Chunkcast**, click **Go Live**, then **Copy Link**. Share the entire link, including everything after `#`. The player uses it to verify the broadcast. No account, server or room setup is needed. Use **Switch source** during a broadcast to keep the link. Stopping and starting creates a new link.
 
+Turn on **Extended recovery** in Advanced settings if viewers prefer a longer pause to skipping ahead after a brief outage. For headless publishing, add `--chunkcast-extended-recovery` to `--output=chunkcast`.
+
 Choose **No audio** with no microphone for video only, or select an audio input and check **Audio only**.
 
 For VRChat, see the [RTSP publishing and viewing guide](rtsp-vrchat-output.md). A server is required; its viewing URL can differ from its publishing URL. RTSP uses the same bounded FFmpeg output path as RTMP/SRT, preserving capture timestamps and reconnecting with fresh media.

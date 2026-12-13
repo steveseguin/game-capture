@@ -1,6 +1,6 @@
 # Control Game Capture with an AI assistant
 
-Use an MCP client on Windows to find a specific window, camera or Spout2 sender, preview the settings, then start and monitor a VDO.Ninja stream. For scripts without MCP, use the [local control API](local-control-api.md).
+Use an MCP client on Windows to find a window, camera or Spout2 sender and publish to VDO.Ninja or Chunkcast. For scripts without MCP, use the [local control API](local-control-api.md).
 
 ## Connect your client
 
@@ -26,7 +26,7 @@ If the package has no `tools\mcp` folder, run `.\native-qt\tools\mcp\setup.ps1 -
 
 ## Try it
 
-For Chunkcast, ask your assistant to plan a stream with `"destination": "chunkcast"` and the exact source ID. Omit the stream ID, room and password. For audio only, choose an audio source and set `"audioOnly": true`. Launch returns the full signed viewer link in `diagnostics.watchUrl` in brief mode or `diagnostics.output.watch_url` in full mode.
+For Chunkcast, ask your assistant to plan a stream with `"destination": "chunkcast"` and the exact source ID. Omit the stream ID, room and password. For audio only, choose an audio source and set `"audioOnly": true`. To keep more media during short interruptions, set `"extendedRecovery": true`. Viewers may pause longer while catching up. Launch returns the full signed viewer link in `diagnostics.watchUrl` in brief mode or `diagnostics.output.watch_url` in full mode.
 
 Ask your assistant to "Find windows matching OBS. Show me a 720p stream plan with no audio and stream ID demo_123. Wait for me to approve it before going live."
 
@@ -52,6 +52,17 @@ The stream defaults to H.264, automatic encoder selection, 1280x720 at 30 fps, 6
 For optional [delivery settings](windows-guide.md#streaming-defaults-direct-receivers-and-microphones), use `freshFrames`, `protectAudio`, `adaptiveBitrate`, `viewerFallback` or `videoFec`. To smooth video bursts, set `videoPacing` to `true` in a plan or launch. It can add a few milliseconds of delay. Use full status to compare [network measurements](local-control-api.md#video-send-diagnostics) under `peers[].transport`.
 
 An omitted password keeps the app's default behavior. The string `"false"` disables it. Stream passwords passed at launch can be visible in local process listings.
+
+## Control the app without moving the mouse
+
+Use `game_capture_connection` to check for a running app. To work in the background, call `game_capture_launch` with `{"mode":"desktop"}`. This uses an offscreen window and temporary settings. To control your visible window instead, start Game Capture with `--local-control-ui` and use `game_capture_attach`. Set `waitSeconds` to wait up to 20 seconds for startup. Changes in a regular window can update your saved settings.
+
+1. Call `game_capture_inspect_app_window` for available controls. Use `game_capture_interact_app_window` with `{"control":"advanced","value":true,"confirm":true}` to expose more settings. Each action returns the updated choices.
+2. Set `sourceMode` by its exact label, then set `sourceId` from `game_capture_sources`. Choose the output, audio and video settings the same way. For VDO.Ninja, set `streamId` to a plain ID.
+3. After approval, set `control` to `goLive` and `value` to the inspected output code (`vdo` or `chunkcast`). Include `confirm: true`, the inspected `sourceMode` code and `sourceId`. For windows, also pass `sourcePid` from discovery. Use `game_capture_wait` to check startup.
+4. For Chunkcast, set `broadcastMuted` to mute or unmute. To change sources, select another source and use `switchSource` with the same fields as `goLive`. Use `game_capture_command` to stop or quit.
+
+For a visual check, `game_capture_capture_app_window` with `{"confirm":true}` returns an image of Game Capture. It can include private source names and previews.
 
 ## Inspect or attach
 

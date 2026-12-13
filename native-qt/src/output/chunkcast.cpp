@@ -29,6 +29,7 @@ namespace {
 constexpr qsizetype maxFragment = 8 * 1024 * 1024;
 constexpr int maxPeers = 5;
 constexpr size_t maxBuffered = 4 * 1024 * 1024;
+constexpr qsizetype maxUnsentBytes = 16 * 1024 * 1024;
 
 void send(rtc::Channel &channel, const QByteArray &bytes) {
     // false means the transport queued the message, not a send error.
@@ -97,6 +98,27 @@ struct Peer {
     bool offered = false, answered = false, started = false;
     quint32 messageId = 0, next = 0;
 
+    // Only an established peer may keep unsent pairs past cache eviction.
+    // QByteArray shares their payloads across peers. Repairs still use the cache.
+    std::deque<SignedChunk> unsent;
+    qsizetype unsentBytes = 0;
+    Clock::time_point lastCatchup{}, lastSigned{};
+
+    void retainUnsent(const SignedChunk &pair) {
+        if (!started || next + unsent.size() != pair.sequence ||
+            unsent.size() >= 16 || unsentBytes + pair.size() > maxUnsentBytes) return;
+        unsent.push_back(pair);
+        unsentBytes += pair.size();
+    }
+
+    void restart() {
+        started = false;
+        next = 0;
+        unsent.clear();
+        unsentBytes = 0;
+        lastCatchup = {};
+    }
+
     Peer() {
         rtc::Configuration config;
         config.disableAutoNegotiation = true;
@@ -125,9 +147,10 @@ struct Peer {
 } // namespace
 
 struct Chunkcast::Impl {
-    Impl(bool audioOnly, std::function<void()> keyframe)
-        : audioOnly(audioOnly), requestKeyframe(std::move(keyframe)) {}
-    const bool audioOnly;
+    Impl(const Config &config, std::function<void()> keyframe)
+        : audioOnly(config.audioOnly), extendedRecovery(config.chunkcastExtendedRecovery),
+          requestKeyframe(std::move(keyframe)) {}
+    const bool audioOnly, extendedRecovery;
     std::function<void()> requestKeyframe;
     std::mutex mutex;
     Status state;
@@ -265,8 +288,7 @@ struct Chunkcast::Impl {
                 const auto now = Clock::now();
                 if (peer.lastReplayRequest != Clock::time_point{} && now - peer.lastReplayRequest <= 2s) return;
                 peer.lastReplayRequest = now;
-                peer.started = false;
-                peer.next = 0;
+                peer.restart();
                 keyframe();
             }
         } catch (const std::exception &) {
@@ -382,11 +404,38 @@ struct Chunkcast::Impl {
         }
         // Each peer advances its own cursor through the same bounded cache.
         // A lagging peer must not stall the encoder or create unsigned gaps.
-        if (peer.next < cache.front().sequence) return false;
-        while (auto pair = cached(peer.next)) {
+        if (peer.next + peer.unsent.size() < cache.front().sequence) {
+            spdlog::debug("[Chunkcast] Reconnecting a peer past its backlog limit");
+            return false;
+        }
+        for (;;) {
+            const auto pair = peer.unsent.empty() ? cached(peer.next) : &peer.unsent.front();
+            if (!pair) {
+                if (peer.lastCatchup != Clock::time_point{})
+                    spdlog::debug("[Chunkcast] Peer caught up to live");
+                peer.lastCatchup = {};
+                break;
+            }
+            // After an overrun, drain at 1.5x the original cadence until live.
+            // Keep normal delivery, startup and explicit repairs unpaced.
+            const bool catchingUp = !peer.unsent.empty() || peer.lastCatchup != Clock::time_point{};
+            const auto now = catchingUp ? Clock::now() : Clock::time_point{};
+            if (peer.lastCatchup != Clock::time_point{} &&
+                now - peer.lastCatchup < (pair->signedAt - peer.lastSigned) * 2 / 3) break;
             const auto buffered = peer.channel->bufferedAmount();
             if (buffered && buffered + pair->size() > maxBuffered) break;
             peer.write(*pair);
+            if (catchingUp) {
+                if (peer.lastCatchup == Clock::time_point{})
+                    spdlog::debug("[Chunkcast] Catching up a peer after {} ms",
+                        std::chrono::duration_cast<std::chrono::milliseconds>(now - pair->signedAt).count());
+                peer.lastCatchup = now;
+                peer.lastSigned = pair->signedAt;
+            }
+            if (!peer.unsent.empty()) {
+                peer.unsentBytes -= pair->size();
+                peer.unsent.pop_front();
+            }
             ++peer.next;
         }
         return true;
@@ -435,6 +484,9 @@ struct Chunkcast::Impl {
         cacheBytes += pair.size();
         cache.push_back(std::move(pair));
         while (cache.size() > 1 && (cacheBytes > maxFragment || cache.size() > 160)) {
+            if (extendedRecovery) {
+                for (auto &[id, peer] : peers) peer->retainUnsent(cache.front());
+            }
             cacheBytes -= cache.front().size();
             cache.pop_front();
         }
@@ -568,8 +620,8 @@ struct Chunkcast::Impl {
     }
 };
 
-Chunkcast::Chunkcast(bool audioOnly, std::function<void()> requestKeyframe)
-    : impl_(std::make_unique<Impl>(audioOnly, std::move(requestKeyframe))) {}
+Chunkcast::Chunkcast(const Config &config, std::function<void()> requestKeyframe)
+    : impl_(std::make_unique<Impl>(config, std::move(requestKeyframe))) {}
 Chunkcast::~Chunkcast() { stop(); }
 
 bool Chunkcast::start() {

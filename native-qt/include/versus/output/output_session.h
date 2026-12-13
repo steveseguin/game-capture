@@ -26,6 +26,7 @@ struct Config {
     int latencyMs = 200;
     int aacBitrateKbps = defaults::AudioBitrateKbps;
     bool audioOnly = false;
+    bool chunkcastExtendedRecovery = false;
 };
 
 // Errors and destination labels never include URL paths, query strings or keys.

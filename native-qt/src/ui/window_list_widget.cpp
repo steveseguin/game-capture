@@ -397,6 +397,13 @@ QString WindowListWidget::selectedWindowId() const {
     return selectedWindowId_;
 }
 
+bool WindowListWidget::selectWindowId(const QString &id) {
+    auto *item = windowItems_.value(id);
+    if (!item || item->isHidden() || !(item->flags() & Qt::ItemIsEnabled)) return false;
+    listWidget_->setCurrentItem(item, QItemSelectionModel::ClearAndSelect);
+    return selectedWindowId_ == id;
+}
+
 void WindowListWidget::clearSelection() {
     const bool hadSelection = !selectedWindowId_.isEmpty();
     selectedWindowId_.clear();

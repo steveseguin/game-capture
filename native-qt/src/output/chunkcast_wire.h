@@ -3,6 +3,7 @@
 #include <QByteArray>
 #include <QJsonObject>
 #include <QString>
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -18,6 +19,7 @@ struct SignedChunk {
     quint32 sequence;
     bool keyframe;
     QByteArray signature, media;
+    std::chrono::steady_clock::time_point signedAt = std::chrono::steady_clock::now();
     qsizetype size() const { return signature.size() + media.size(); }
     size_t wireSize() const;
 };

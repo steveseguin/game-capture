@@ -24,6 +24,7 @@ class WindowListWidget : public QWidget {
     void setWindowList(const std::vector<versus::video::WindowInfo> &windows);
     QString selectedWindowId() const;
     QString selectedWindowName() const;
+    bool selectWindowId(const QString &id);
     void setAutoRefreshEnabled(bool enabled);
     void requestThumbnailRefresh();
     void setHeaderText(const QString &text);

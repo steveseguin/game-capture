@@ -260,6 +260,8 @@ int main(int argc, char *argv[]) {
     std::string microphoneDeviceId;
     std::string diagnosticsOutArg;
     bool localControlEnabled = false;
+    bool localControlUi = false;
+    bool backgroundUi = false;
     int localControlPort = 0;
     bool localControlPortSpecified = false;
     std::string localControlTokenArg;
@@ -289,6 +291,8 @@ int main(int argc, char *argv[]) {
 #endif
         } else if (arg == "--chunkcast-audio-only") {
             outputConfig.audioOnly = true;
+        } else if (arg == "--chunkcast-extended-recovery") {
+            outputConfig.chunkcastExtendedRecovery = true;
         } else if (arg == "--output=local-test") {
             testStream = true;
         } else if (arg.rfind("--output=", 0) == 0) {
@@ -554,6 +558,9 @@ int main(int argc, char *argv[]) {
             }
         } else if (arg == "--local-control") {
             localControlEnabled = true;
+        } else if (arg == "--local-control-ui" || arg == "--local-control-ui=background") {
+            localControlEnabled = localControlUi = true;
+            backgroundUi = arg == "--local-control-ui=background";
         } else if (arg.find("--local-control-port=") == 0) {
             const auto parsed = parseNonNegativeInteger(arg.substr(21));
             if (parsed) {
@@ -587,9 +594,9 @@ int main(int argc, char *argv[]) {
         }
         const QJsonObject result{{"ok", true}, {"version", QString(APP_VERSION)}, {"exact_source_id", true},
 #ifdef _WIN32
-                                 {"chunkcast", true},
+                                 {"chunkcast", true}, {"chunkcast_extended_recovery", true},
 #endif
-                                 {"kind", QString::fromStdString(*listSources)}, {"sources", sources}};
+                                 {"desktop_control", true}, {"kind", QString::fromStdString(*listSources)}, {"sources", sources}};
         const auto json = QJsonDocument(result).toJson(QJsonDocument::Compact);
         return std::printf("%s\n", json.constData()) < 0 ? 3 : 0;
     }
@@ -997,6 +1004,10 @@ int main(int argc, char *argv[]) {
         return 2;
     }
 
+    if (outputConfig.chunkcastExtendedRecovery && outputConfig.protocol != versus::output::Protocol::Chunkcast) {
+        spdlog::error("--chunkcast-extended-recovery requires --output=chunkcast");
+        return 2;
+    }
     if (outputConfig.audioOnly && outputConfig.protocol != versus::output::Protocol::Chunkcast) {
         spdlog::error("--chunkcast-audio-only requires --output=chunkcast");
         return 2;
@@ -1355,13 +1366,19 @@ int main(int argc, char *argv[]) {
     }
 
     // Normal GUI mode
-    versus::ui::MainWindow window(&core, {!temporarySettings, true, settingsDirectory, allowLiveTuning && bool(localControlServer)});
+    if (backgroundUi && !localControlServer) return 2;
+    versus::ui::MainWindow window(&core, {!temporarySettings && !backgroundUi, !backgroundUi, settingsDirectory,
+                                          allowLiveTuning && bool(localControlServer)});
     guiWindow = &window;
+    if (localControlUi && localControlServer) {
+        localControlServer->setUiCallback([&window](const QJsonObject &action) { return window.controlUi(action); });
+    }
+    if (backgroundUi) window.setAttribute(Qt::WA_DontShowOnScreen);
     // Keep first launch usable on small screens and at high display scaling.
     // The content already scrolls; maximize rather than shrink its controls.
     const auto *screen = window.screen();
     const auto available = screen ? screen->availableGeometry().size() - QSize(16, 48) : QSize();
-    if (screen && (window.width() > available.width() || window.height() > available.height()))
+    if (!backgroundUi && screen && (window.width() > available.width() || window.height() > available.height()))
         window.showMaximized();
     else
         window.show();

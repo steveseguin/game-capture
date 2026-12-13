@@ -249,6 +249,7 @@ set(VERSUS_COMMON_SOURCES
     src/control/local_control_server.cpp
     src/diagnostics/crash_reporter.cpp
     src/ui/main_window.cpp
+    src/ui/main_window_control.cpp
     src/ui/update_checker.cpp
     src/ui/window_list_widget.cpp
     src/ui/stats_panel.cpp
