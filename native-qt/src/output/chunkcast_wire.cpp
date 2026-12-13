@@ -142,10 +142,22 @@ SignedChunk Broadcast::sign(const QByteArray &data, bool keyframe) {
     return {next_++, keyframe, signature, QByteArray(1, Chunk) + data};
 }
 
+namespace {
+constexpr int messageLimit = 16384, fragmentHeader = 17, capacity = messageLimit - fragmentHeader;
+
+int fragmentCount(const QByteArray &frame) {
+    if (frame.size() <= messageLimit) return 0;
+    return int((frame.size() + capacity - 1) / capacity);
+}
+} // namespace
+
+size_t SignedChunk::wireSize() const {
+    return size_t(size()) + fragmentHeader * (fragmentCount(signature) + fragmentCount(media));
+}
+
 std::vector<QByteArray> fragment(const QByteArray &frame, quint32 id) {
-    constexpr int limit = 16384, capacity = limit - 17;
-    if (frame.size() <= limit) return {frame};
-    const int count = int((frame.size() + capacity - 1) / capacity);
+    const int count = fragmentCount(frame);
+    if (!count) return {frame};
     std::vector<QByteArray> packets;
     packets.reserve(count);
     for (int i = 0; i < count; ++i) {

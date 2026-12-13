@@ -320,11 +320,27 @@ struct Chunkcast::Impl {
         const auto last = qFromLittleEndian<quint32>(msg.constData() + 17);
         if (last < first || last - first >= 16) return;
         peer.lastRepair = Clock::now();
+
+        // Echo the request ID, segment and inclusive range on the same ordered channel.
+        auto reply = [&](bool complete) {
+            auto result = msg.left(21);
+            result[4] = 4; // MESH_CONTROL_REPAIR_RESULT
+            result.append(char(complete));
+            send(*peer.channel, result);
+        };
+
+        // The publisher thread owns the cache. Admit the entire replay before
+        // sending a signature so a miss can immediately go to another peer.
+        size_t queued = peer.channel->bufferedAmount() + 22; // Include the result frame.
         for (quint32 n = 0; n <= last - first; ++n) {
             const auto pair = cached(first + n);
-            if (!pair || peer.channel->bufferedAmount() + pair->size() > maxBuffered) break;
-            peer.write(*pair);
+            if (!pair) return reply(false);
+            queued += pair->wireSize();
+            if (queued > maxBuffered) return reply(false);
         }
+        for (quint32 n = 0; n <= last - first; ++n)
+            peer.write(*cached(first + n));
+        reply(true);
     }
 
     bool pumpPeer(const QString &id, Peer &peer) {

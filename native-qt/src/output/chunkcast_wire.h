@@ -19,6 +19,7 @@ struct SignedChunk {
     bool keyframe;
     QByteArray signature, media;
     qsizetype size() const { return signature.size() + media.size(); }
+    size_t wireSize() const;
 };
 
 // A broadcast keeps its identity across WebSocket reconnects. A segment
