@@ -54,6 +54,7 @@ extern "C" {
 #include <dxgi1_2.h>
 #include <strmif.h>  // For ICodecAPI
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #pragma comment(lib, "mfplat.lib")
 #pragma comment(lib, "mfuuid.lib")
@@ -1550,6 +1551,7 @@ class VideoEncoder::Impl {
         return subtypeName(inputSubtype_);
     }
     bool isHardwareEncoder() const { return usingHardware_.load(std::memory_order_relaxed); }
+    bool supportsInputBufferReuse() const { return reusableRgbBytes_ != 0; }
     EncodeFailureKind lastEncodeFailureKind() const {
         return lastEncodeFailureKind_.load(std::memory_order_relaxed);
     }
@@ -1870,7 +1872,8 @@ class VideoEncoder::Impl {
 
     bool encode(const CapturedFrame &input,
                 EncodedPacket &output,
-                int64_t sourceTimestamp) {
+                int64_t sourceTimestamp,
+                bool allowInputBufferReuse = false) {
         lastEncodeFailureKind_.store(EncodeFailureKind::None, std::memory_order_relaxed);
         if (usingExternalFfmpeg_) {
             return encodeExternalFfmpegNvenc(input, output, sourceTimestamp);
@@ -1900,7 +1903,11 @@ class VideoEncoder::Impl {
         ComPtr<IMFSample> inputSample;
         ComPtr<IMFMediaBuffer> inputBuffer;
 
-        HRESULT hr = MFCreateMemoryBuffer(sampleBytes, &inputBuffer);
+        if (allowInputBufferReuse && directRgb && supportsInputBufferReuse() && sampleBytes == reusableRgbBytes_) {
+            inputBuffer = acquireRgbBuffer(sampleBytes);
+        }
+        const bool reusedStorage = inputBuffer != nullptr;
+        HRESULT hr = reusedStorage ? S_OK : MFCreateMemoryBuffer(sampleBytes, &inputBuffer);
         if (FAILED(hr)) return false;
 
         BYTE* bufferData = nullptr;
@@ -2147,6 +2154,10 @@ class VideoEncoder::Impl {
             }
 
             hr = transform_->ProcessInput(0, inputSample.Get(), 0);
+            if (reusedStorage && FAILED(hr) && hr != MF_E_NOTACCEPTING) {
+                // A driver that rejects wrapped buffers gets ordinary samples from here on.
+                resetRgbBuffers();
+            }
             if (hr == MF_E_NOTACCEPTING) {
                 pendingNeedInputEvents_ = 0;
                 pumpAsyncEvents();
@@ -3774,6 +3785,49 @@ class VideoEncoder::Impl {
     }
 
   private:
+    // An asynchronous MFT may keep the buffer even after releasing the sample.
+    // Only the last COM release makes its storage available to the encoder again.
+    struct RgbStorage {
+        ComPtr<IMFMediaBuffer> buffer;
+        std::atomic<bool> busy{false};
+    };
+
+    class RgbBufferLease final : public Microsoft::WRL::RuntimeClass<
+            Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IMFMediaBuffer> {
+      public:
+        explicit RgbBufferLease(const std::shared_ptr<RgbStorage> &storage) : storage_(storage) {}
+        ~RgbBufferLease() { storage_->busy.store(false, std::memory_order_release); }
+        STDMETHODIMP Lock(BYTE **data, DWORD *capacity, DWORD *length) override {
+            return storage_->buffer->Lock(data, capacity, length);
+        }
+        STDMETHODIMP Unlock() override { return storage_->buffer->Unlock(); }
+        STDMETHODIMP GetCurrentLength(DWORD *length) override { return storage_->buffer->GetCurrentLength(length); }
+        STDMETHODIMP SetCurrentLength(DWORD length) override { return storage_->buffer->SetCurrentLength(length); }
+        STDMETHODIMP GetMaxLength(DWORD *length) override { return storage_->buffer->GetMaxLength(length); }
+      private:
+        std::shared_ptr<RgbStorage> storage_;
+    };
+
+    ComPtr<IMFMediaBuffer> acquireRgbBuffer(DWORD bytes) {
+        for (auto &slot : rgbBuffers_) {
+            if (!slot) {
+                auto storage = std::make_shared<RgbStorage>();
+                if (FAILED(MFCreateMemoryBuffer(bytes, &storage->buffer))) return {};
+                slot = std::move(storage);
+            }
+            if (slot->busy.exchange(true, std::memory_order_acquire)) continue;
+            auto lease = Microsoft::WRL::Make<RgbBufferLease>(slot);
+            if (!lease) slot->busy.store(false, std::memory_order_release);
+            return lease;
+        }
+        return {}; // Never wait for the MFT on the frame submission path.
+    }
+
+    void resetRgbBuffers() {
+        reusableRgbBytes_ = 0;
+        rgbBuffers_ = {};
+    }
+
     void setActiveEncoderName(std::string name) {
         std::lock_guard<std::mutex> lock(activeEncoderNameMutex_);
         activeEncoderName_ = std::move(name);
@@ -4218,6 +4272,12 @@ class VideoEncoder::Impl {
         }
 
         inputSubtype_ = selectedSubtype;
+        if (asyncMft_ && usingHardware_ && inputSubtype_ == MFVideoFormat_ARGB32 &&
+            config_.codec == VideoCodec::H264 && !config_.enableAlpha && !config_.packedAlpha &&
+            config_.width == 1920 && config_.height == 1080 && config_.frameRate == 60 &&
+            matchesPreferredHardware(activeEncoderName(), HardwareEncoder::NVENC)) {
+            reusableRgbBytes_ = sampleSizeForSubtype(inputSubtype_);
+        }
         spdlog::info("[VideoEncoder] Input type set: {}", subtypeName(inputSubtype_));
 
         hr = transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -4566,6 +4626,7 @@ class VideoEncoder::Impl {
             codecApi_->Release();
             codecApi_ = nullptr;
         }
+        resetRgbBuffers();
         const bool wasAsyncMft = asyncMft_;
         asyncMft_ = false;
         if (transform_) {
@@ -4999,6 +5060,8 @@ class VideoEncoder::Impl {
     ComPtr<IMFMediaEventGenerator> eventGenerator_;
     ICodecAPI* codecApi_ = nullptr;
     GUID inputSubtype_ = MFVideoFormat_NV12;
+    DWORD reusableRgbBytes_ = 0;
+    std::array<std::shared_ptr<RgbStorage>, 2> rgbBuffers_;
     UINT dxgiResetToken_ = 0;
     bool comInitialized_ = false;
     bool asyncMft_ = false;
@@ -5380,7 +5443,8 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
 bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
                                              EncodedPacket &packet,
                                              int64_t sourceTimestamp,
-                                             int64_t presentationTimestamp) {
+                                             int64_t presentationTimestamp,
+                                             bool allowInputBufferReuse) {
     if (!initialized_) {
         return false;
     }
@@ -5393,9 +5457,14 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
         if (!detail::buildPackedAlphaFrame(frame, config_.width, config_.height, *packedFrame_)) return false;
         input = packedFrame_.get();
     }
-#ifdef __APPLE__
+#if defined(_WIN32) && !defined(VERSUS_HAS_FFMPEG)
+    (void)presentationTimestamp;
+    bool ok = impl_->encode(*input, packet, sourceTimestamp, allowInputBufferReuse);
+#elif defined(__APPLE__)
+    (void)allowInputBufferReuse;
     bool ok = impl_->encode(*input, packet, sourceTimestamp, presentationTimestamp);
 #else
+    (void)allowInputBufferReuse;
     (void)presentationTimestamp;
     bool ok = impl_->encode(*input, packet, sourceTimestamp);
 #endif
@@ -5487,6 +5556,14 @@ std::string VideoEncoder::activeInputFormatName() const {
 
 bool VideoEncoder::isHardwareEncoderActive() const {
     return impl_->isHardwareEncoder();
+}
+
+bool VideoEncoder::supportsInputBufferReuse() const {
+#if defined(_WIN32) && !defined(VERSUS_HAS_FFMPEG)
+    return impl_->supportsInputBufferReuse();
+#else
+    return false;
+#endif
 }
 
 EncodeFailureKind VideoEncoder::lastEncodeFailureKind() const {

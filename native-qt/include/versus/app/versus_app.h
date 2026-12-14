@@ -301,6 +301,7 @@ class VersusApp {
         std::string codecName;
         std::string encoderInputFormat;
         bool hardwareEncoder = false;
+        bool reusableInput = false;
         bool lqEncoderInitialized = false;
         std::string lqEncoderName;
     };

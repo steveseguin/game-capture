@@ -225,7 +225,8 @@ class VideoEncoder {
     bool encodeWithSourceTimestamp(const CapturedFrame &frame,
                                    EncodedPacket &packet,
                                    int64_t sourceTimestamp,
-                                   int64_t presentationTimestamp);
+                                   int64_t presentationTimestamp,
+                                   bool allowInputBufferReuse = false);
     void setBitrate(int kbps);
     bool tryLiveBitrate(int kbps);
     void requestKeyframe();
@@ -238,6 +239,7 @@ class VideoEncoder {
     std::string encoderFallbackReason() const;
     std::string activeInputFormatName() const;
     bool isHardwareEncoderActive() const;
+    bool supportsInputBufferReuse() const;
     EncodeFailureKind lastEncodeFailureKind() const;
 
     static std::string resolveFfmpegPath(const std::string &configuredPath = {});

@@ -467,6 +467,7 @@ class WindowCapture::Impl {
             frameCallbackState_->owner = nullptr;
         }
         frameCallbackState_.reset();
+        readbackCache_.reset();
         // Retire the frame pool before releasing resources used by its callbacks.
         if (framePool_) {
             framePool_.Close();
@@ -509,6 +510,11 @@ class WindowCapture::Impl {
 
     void setFrameCallback(FrameCallback callback) {
         frameCallback_ = std::move(callback);
+    }
+
+    std::shared_ptr<const CapturedFrame> shareReadback(CapturedFrame frame) {
+        if (!readbackCache_) readbackCache_ = std::make_shared<ReadbackCache>();
+        return std::make_shared<SharedReadback>(std::move(frame), readbackCache_);
     }
 
     std::string lastError() const {
@@ -621,6 +627,23 @@ class WindowCapture::Impl {
     bool isCapturing() const { return capturing_.load(std::memory_order_acquire); }
 
   private:
+    // Keep one spare allocation per session. A queued or repeated frame keeps
+    // its own pixels until the final reader releases it, even across a stop.
+    struct ReadbackCache {
+        std::mutex mutex;
+        std::vector<uint8_t> spare;
+    };
+    struct SharedReadback : CapturedFrame {
+        SharedReadback(CapturedFrame frame, std::shared_ptr<ReadbackCache> cache)
+            : CapturedFrame(std::move(frame)), cache(std::move(cache)) {}
+        ~SharedReadback() {
+            std::lock_guard lock(cache->mutex);
+            if (cache->spare.empty()) cache->spare.swap(data);
+        }
+        std::shared_ptr<ReadbackCache> cache;
+    };
+    std::shared_ptr<ReadbackCache> readbackCache_;
+
 #ifdef VERSUS_USE_GRAPHICS_CAPTURE
     void requestBorderlessCaptureAccess() {
         if (borderlessAccessRequested_) {
@@ -1345,6 +1368,13 @@ class WindowCapture::Impl {
         if (!gpuScaled && !directCopy) {
             firstRow += static_cast<size_t>(sourceY) * pitch + static_cast<size_t>(sourceX) * 4;
         }
+        if (readbackCache_) {
+            std::lock_guard lock(readbackCache_->mutex);
+            if (readbackCache_->spare.size() == dataSize) {
+                frame.data.swap(readbackCache_->spare);
+                frame.data.clear();
+            }
+        }
         // Construct from the mapped rows without first clearing the entire image.
         if (pitch == rowBytes) {
             frame.data.assign(firstRow, firstRow + dataSize);
@@ -1516,6 +1546,12 @@ void WindowCapture::setFrameCallback(FrameCallback cb) {
     frameCallback_ = std::move(cb);
     impl_->setFrameCallback(frameCallback_);
 }
+
+#ifdef _WIN32
+std::shared_ptr<const CapturedFrame> WindowCapture::shareReadback(CapturedFrame frame) {
+    return impl_->shareReadback(std::move(frame));
+}
+#endif
 
 void WindowCapture::setFrameAdmissionCallback(FrameAdmissionCallback cb) {
     frameAdmissionCallback_ = std::move(cb);

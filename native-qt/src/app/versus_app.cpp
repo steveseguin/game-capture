@@ -7224,7 +7224,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             frame,
             hqPacket,
             encoderSourceTimestamp,
-            frameOutputTimestamp);
+            frameOutputTimestamp,
+            externalVideo && external->isChunkcast());
         hqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - encodeStart)
                                  .count();
@@ -8094,13 +8095,22 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
     videoFramesCaptured_.fetch_add(1, std::memory_order_relaxed);
     updateSourceHealthFromFrame(frame);
 
-    const video::EncoderConfig config = videoStateSnapshot().config;
-    compositeAlphaBackground(frame, config);
+    const auto videoState = videoStateSnapshot();
+    compositeAlphaBackground(frame, videoState.config);
 
     frame.published100ns = outputFrameTimestamp100ns(std::chrono::steady_clock::now());
     detail::FrameTrace::instance().record("capture", &frame, 0);
 
-    const auto sharedFrame = std::make_shared<const video::CapturedFrame>(std::move(frame));
+    std::shared_ptr<const video::CapturedFrame> sharedFrame;
+#ifdef _WIN32
+    if (videoState.reusableInput && frame.width == videoState.hqWidth && frame.height == videoState.hqHeight &&
+        windowCapture_.isCapturing() && !windowCapture_.usingCompatibilityCapture()) {
+        if (auto output = externalOutput_.load(); output && output->isChunkcast() && output->wantsVideo()) {
+            sharedFrame = windowCapture_.shareReadback(std::move(frame));
+        }
+    }
+#endif
+    if (!sharedFrame) sharedFrame = std::make_shared<const video::CapturedFrame>(std::move(frame));
     // Publish to the paced encode worker without encoding on the capture thread.
     {
         std::lock_guard<std::mutex> notifyLock(encodeNotifyMutex_);
@@ -9039,6 +9049,7 @@ VersusApp::VideoStateSnapshot VersusApp::buildVideoStateSnapshotLocked() const {
     snapshot.codecName = videoEncoder_.activeCodecName();
     snapshot.encoderInputFormat = videoEncoder_.activeInputFormatName();
     snapshot.hardwareEncoder = videoEncoder_.isHardwareEncoderActive();
+    snapshot.reusableInput = videoEncoder_.supportsInputBufferReuse();
     snapshot.lqEncoderInitialized = lqEncoderInitialized_.load(std::memory_order_relaxed);
     if (snapshot.lqEncoderInitialized) {
         snapshot.lqEncoderName = videoEncoderLq_.activeEncoderName();

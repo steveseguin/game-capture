@@ -85,6 +85,10 @@ class WindowCapture {
 #endif
 
     void setFrameCallback(FrameCallback cb);
+#ifdef _WIN32
+    // Call from the frame callback to return the pixels after the last reader.
+    std::shared_ptr<const CapturedFrame> shareReadback(CapturedFrame frame);
+#endif
     void setFrameAdmissionCallback(FrameAdmissionCallback cb);
     uint64_t framesSkippedBeforeReadback() const;
 
