@@ -735,8 +735,10 @@ MainWindow::MainWindow(
     setupUI();
     if (runtimeOptions_.persistedSettingsEnabled) {
         loadPersistedSettings();
-        connectPersistedSettingSignals();
     }
+    // Offscreen sessions need the same UI updates. savePersistedSettings()
+    // already skips writes when persistence is disabled.
+    connectSettingSignals();
     if (!platform::capabilities().canPublish() || !platform::capabilities().microphoneCapture) {
         setConfigControlsEnabled(true);
     }
@@ -1111,10 +1113,6 @@ void MainWindow::loadPersistedSettings() {
 #ifdef __APPLE__
     restoreComboByData(syphonAlphaSelect_, settings.value("syphon/alpha", "straight"));
 #endif
-    if (cameraOptionsPanel_ && sourceModeSelect_) {
-        cameraOptionsPanel_->setVisible(
-            sourceModeSelect_->currentData().toString() == "camera");
-    }
     restoreComboByData(audioSourceSelect_, settings.value("audio/source", "selected-window"));
     if (sourceModeSelect_ && audioSourceSelect_) {
         const QString sourceMode = sourceModeSelect_->currentData().toString();
@@ -1380,7 +1378,20 @@ void MainWindow::onResetToDefaults() {
     }
 }
 
-void MainWindow::connectPersistedSettingSignals() {
+void MainWindow::connectSettingSignals() {
+    // Clear only validation feedback for the setting being edited. Capture
+    // and connection failures remain visible when the user edits settings.
+    auto edited = [this](QWidget *field) {
+        if (invalidField_ && (!field || invalidField_ == field)) updateSourceStatus();
+    };
+    connect(outputSelect_, &QComboBox::currentIndexChanged, this, [edited] { edited(nullptr); });
+    connect(audioOnlyCheck_, &QCheckBox::toggled, this, [edited] { edited(nullptr); });
+    connect(outputUrlInput_, &QLineEdit::textChanged, this, [this, edited] { edited(outputUrlInput_); });
+    connect(resolutionSelect_, &QComboBox::editTextChanged, this, [this, edited] { edited(resolutionSelect_); });
+    for (auto *source : {audioSourceSelect_, microphoneDeviceSelect_}) {
+        connect(source, &QComboBox::currentIndexChanged, this, [this, edited] { edited(audioSourceSelect_); });
+    }
+
     auto saveNow = [this]() {
         savePersistedSettings();
         if (!isLive_) resetOperatorHealthUi();
@@ -1653,9 +1664,7 @@ void MainWindow::setupUI() {
         const QString sourceMode = sourceModeSelect_
             ? sourceModeSelect_->currentData().toString()
             : QStringLiteral("window");
-        if (cameraOptionsPanel_) {
-            cameraOptionsPanel_->setVisible(sourceMode == "camera");
-        }
+        updateVideoFormatControls();
 #ifdef __APPLE__
         if (syphonAlphaSelect_) syphonAlphaSelect_->setVisible(sourceMode == "syphon");
         // Restore this choice before the existing window-preference lookup.
@@ -3025,11 +3034,14 @@ void MainWindow::applyDarkTheme() {
 
 void MainWindow::onWindowSelected(const QString &windowId) {
     selectedWindowId_ = windowId;
-    const bool hasSelection = !windowId.isEmpty();
     refreshSelectedWindowPreview();
     updateGoLiveButton();
     if (isLive_ && chunkcastSelected()) return;
-    if (hasSelection) {
+    updateSourceStatus();
+}
+
+void MainWindow::updateSourceStatus() {
+    if (!selectedWindowId_.isEmpty()) {
         const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
         updateStatus(
 #ifdef __APPLE__
@@ -3761,24 +3773,24 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
             cameraMode && cameraFpsSelect_
                 ? cameraFpsSelect_
                 : fpsSelect_;
+        const bool audioOnly = chunkcastSelected() && audioOnlyCheck_->isChecked();
         const QString resolutionText = canonicalResolution(activeResolutionSelect
             ? (cameraMode ? activeResolutionSelect->currentData().toString() : activeResolutionSelect->currentText())
             : QString("1920x1080"));
-        if (resolutionText.isEmpty()) {
-            updateStatus("Enter an even resolution: width 160–3840, height 90–2160 (for example 2560x1440).", "error");
-            if (resolutionSelect_) resolutionSelect_->setFocus();
+        // A partially edited video size is hidden and unused in audio-only mode.
+        if (!audioOnly && resolutionText.isEmpty()) {
+            showInputError(resolutionSelect_, "Enter an even resolution from 160x90 to 3840x2160, such as 2560x1440.");
             return;
         }
         const QStringList parts = resolutionText.split('x');
-        const int width = parts.size() > 0 ? parts[0].toInt() : 1920;
-        const int height = parts.size() > 1 ? parts[1].toInt() : 1080;
+        const int width = parts.size() == 2 ? parts[0].toInt() : defaults::VideoWidth;
+        const int height = parts.size() == 2 ? parts[1].toInt() : defaults::VideoHeight;
         const int fps = activeFpsSelect
             ? activeFpsSelect->currentData().toInt()
             : (cameraMode ? 30 : 60);
         const int bitrate = selectedBitrateKbps();
 
         const auto *trial = localTest && !trials_.empty() ? &trials_[trialIndex_] : nullptr;
-        const bool audioOnly = chunkcastSelected() && audioOnlyCheck_->isChecked();
         const QString encoderMode = trial ? trial->encoder : audioOnly ? "auto" : encoderSelect_->currentData().toString();
         auto config = buildEncoderConfigFromUi(trial ? trial->width : width, trial ? trial->height : height,
                                                trial ? trial->fps : fps, bitrate, encoderMode);
@@ -3896,13 +3908,19 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         }
         versus::app::StartOptions options = localTest ? app::StartOptions{} : buildStartOptionsFromUi();
         if (options.output.audioOnly && audioSourceValue == "none" && !includeMicrophone) {
-            updateStatus("Choose an audio source or microphone to broadcast audio only.", "error");
+            showInputError(audioSourceSelect_, "Choose an audio source or microphone to broadcast audio only.");
             return;
         }
         options.testStream = localTest;
         if (localTest) options.freshFrames = !externalOutput && freshFramesCheck_->isChecked();
         const auto outputError = output::validateConfig(options.output);
-        if (!outputError.empty()) { updateStatus(QString::fromStdString(outputError), "error"); return; }
+        if (!outputError.empty()) {
+            if (externalOutput && !chunkcastSelected() && outputUrlInput_->text().trimmed().isEmpty())
+                showInputError(outputUrlInput_, QString::fromStdString(outputError));
+            else
+                updateStatus(QString::fromStdString(outputError), "error");
+            return;
+        }
 
         if (compare) {
             if (externalOutput || config.codec != video::VideoCodec::H264) {
@@ -4356,7 +4374,15 @@ void MainWindow::updateGoLiveButton() {
     }
 }
 
+void MainWindow::showInputError(QWidget *field, const QString &message) {
+    advancedToggle_->setChecked(true);
+    field->setFocus();
+    updateStatus(message, "error");
+    invalidField_ = field;
+}
+
 void MainWindow::updateStatus(const QString &text, const QString &statusClass) {
+    invalidField_ = nullptr;
     if (!statusLabel_) {
         return;
     }
@@ -4588,6 +4614,17 @@ void MainWindow::switchOutputProtocol() {
     savePersistedSettings();
 }
 
+void MainWindow::updateVideoFormatControls() {
+    const bool camera = sourceModeSelect_->currentData().toString() == "camera";
+    const bool video = !chunkcastSelected() || !audioOnlyCheck_->isChecked();
+    if (cameraOptionsPanel_) cameraOptionsPanel_->setVisible(camera && video);
+#ifdef _WIN32
+    // Camera capture publishes at the size and rate selected above the preview.
+    setFormRowVisible(advancedForm_, resolutionSelect_, video && !camera);
+    setFormRowVisible(advancedForm_, fpsSelect_, video && !camera);
+#endif
+}
+
 void MainWindow::updateOutputControls() {
     if (!outputSelect_ || !audioCodecSelect_ || switchingOutput_) return;
     const QString protocol = outputSelect_->currentData().toString();
@@ -4597,9 +4634,10 @@ void MainWindow::updateOutputControls() {
     setFormRowVisible(advancedForm_, outputPanel_, !vdo && !chunkcast);
     setFormRowVisible(advancedForm_, audioOnlyCheck_, chunkcast);
     setFormRowVisible(advancedForm_, chunkcastRecoveryCheck_, chunkcast);
+    updateVideoFormatControls();
 #ifdef _WIN32
     const bool video = !chunkcast || !audioOnlyCheck_->isChecked();
-    for (QWidget *field : std::initializer_list<QWidget *>{encoderSelect_, resolutionSelect_, fpsSelect_,
+    for (QWidget *field : std::initializer_list<QWidget *>{encoderSelect_,
             bitrateSelect_, customBitrateSpin_, ffmpegPathInput_, ffmpegOptionsInput_, ffmpegStatusLabel_})
         setFormRowVisible(advancedForm_, field, video);
     for (QWidget *field : std::initializer_list<QWidget *>{alphaBackgroundModeSelect_, alphaBackgroundColorButton_, audioEncodingToggle_})
@@ -4613,6 +4651,7 @@ void MainWindow::updateOutputControls() {
     outputSummaryLabel_->setText(QString::fromStdString(output::destinationLabel(outputConfigFromUi())));
     if (heroSubtitle_) heroSubtitle_->setText(vdo
         ? "Share a game or app window with VDO.Ninja."
+        : chunkcast && audioOnlyCheck_->isChecked() ? "Share an audio-only Chunkcast broadcast."
         : chunkcast ? "Go live and share your Chunkcast viewer link."
         : "Send a game or app window to your streaming server.");
     for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_, videoPacingCheck_,

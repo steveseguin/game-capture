@@ -82,6 +82,8 @@ class MainWindow : public QMainWindow {
     void setupTrayIcon();
     void applyDarkTheme();
     void updateStatus(const QString &text, const QString &statusClass);
+    void updateSourceStatus();
+    void showInputError(QWidget *field, const QString &message);
     void updateGoLiveButton();
     void updateShareLink();
     void switchChunkcastSource();
@@ -111,7 +113,7 @@ class MainWindow : public QMainWindow {
     void showFirewallWarningIfNeeded();
     void maybeQuitAfterPendingOperations();
     void savePersistedSettings();
-    void connectPersistedSettingSignals();
+    void connectSettingSignals();
     int selectedBitrateKbps() const;
     versus::video::EncoderConfig buildEncoderConfigFromUi(
         int width,
@@ -184,6 +186,7 @@ class MainWindow : public QMainWindow {
     output::Config outputConfigFromUi() const;
     void switchOutputProtocol();
     void updateOutputControls();
+    void updateVideoFormatControls();
     QComboBox *outputSelect_ = nullptr;
     QWidget *outputPanel_ = nullptr;
     QFormLayout *outputForm_ = nullptr;
@@ -227,6 +230,7 @@ class MainWindow : public QMainWindow {
     QLineEdit *ffmpegPathInput_ = nullptr;
     QLineEdit *ffmpegOptionsInput_ = nullptr;
     QLabel *statusLabel_ = nullptr;
+    QWidget *invalidField_ = nullptr;
     QLabel *shareLabel_ = nullptr;
     QPushButton *copyShareLinkButton_ = nullptr;
     QPushButton *openShareLinkButton_ = nullptr;

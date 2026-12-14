@@ -1145,9 +1145,16 @@ int main(int argc, char *argv[]) {
             outputHealthTimer.start(500);
         }
 
+        const auto finishHeadless = [&writeDiagnostics]() {
+            spdlog::info("[Headless] Timeout, exiting");
+            writeDiagnostics("headless-timeout");
+            QApplication::quit();
+        };
         QTimer::singleShot(
             1000,
             [&core,
+             finishHeadless,
+             durationMs,
              options,
              windowFilterArg,
              videoSourceMode,
@@ -1344,17 +1351,18 @@ int main(int argc, char *argv[]) {
                 QApplication::exit(3);
                 return;
             }
-            if (options.testStream) spdlog::info("[Headless] Testing local decode");
-            else spdlog::info("[Headless] Stream started, waiting for connections...");
+            if (options.testStream) {
+                // Camera startup and hardware encoder warm-up can consume the
+                // entire local check before MCP gets its first decoded sample.
+                QTimer::singleShot(durationMs, finishHeadless);
+                spdlog::info("[Headless] Testing local decode");
+            } else {
+                spdlog::info("[Headless] Stream started, waiting for connections...");
+            }
             spdlog::default_logger()->flush();
         });
 
-        // Run for configurable duration then exit
-        QTimer::singleShot(durationMs, [&writeDiagnostics]() {
-            spdlog::info("[Headless] Timeout, exiting");
-            writeDiagnostics("headless-timeout");
-            QApplication::quit();
-        });
+        if (!testStream) QTimer::singleShot(durationMs, finishHeadless);
 
         const int result = app.exec();
         if (app.property("force_exit_without_shutdown").toBool()) {
