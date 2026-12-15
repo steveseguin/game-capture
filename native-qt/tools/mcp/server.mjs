@@ -379,7 +379,8 @@ function validateStream(opts) {
   if (opts.destination === 'chunkcast') {
     if (!opts.source || !opts.sourceId || opts.streamId || opts.room || opts.password)
       throw new Error('For Chunkcast, provide an exact sourceId and omit streamId, room and password.');
-    if (opts.codec !== 'h264' || opts.alpha || opts.browserAlpha || opts.freshFrames || opts.protectAudio ||
+    if (opts.audioOnly && opts.freshFrames) throw new Error('Prefer newest frame requires video.');
+    if (opts.codec !== 'h264' || opts.alpha || opts.browserAlpha || opts.protectAudio ||
         opts.adaptiveBitrate || opts.videoFec || opts.videoPacing || opts.viewerFallback || opts.allowLiveTuning)
       throw new Error('Use H.264 without VDO.Ninja stream options for Chunkcast.');
   } else if (!opts.source || !opts.streamId || (!opts.sourceId && !opts.sourceName)) {
@@ -401,6 +402,8 @@ async function exactSource(opts) {
     throw new Error('This installation does not support Chunkcast.');
   if (opts.extendedRecovery && !listing.chunkcast_extended_recovery)
     throw new Error('This installation does not support extended recovery.');
+  if (opts.destination === 'chunkcast' && opts.freshFrames && !listing.chunkcast_fresh_frames)
+    throw new Error('This installation does not support Prefer newest frame for Chunkcast.');
   const source = listing.sources.find(s => s.id === opts.sourceId && (!opts.sourcePid || opts.sourcePid === s.processId));
   if (!source) throw new Error('That source ID or process is no longer available. Run game_capture_sources again.');
   return source;

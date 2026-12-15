@@ -197,6 +197,7 @@ class MainWindow : public QMainWindow {
     QLabel *outputSummaryLabel_ = nullptr;
     QCheckBox *audioOnlyCheck_ = nullptr;
     QCheckBox *chunkcastRecoveryCheck_ = nullptr;
+    QCheckBox *chunkcastFreshFramesCheck_ = nullptr;
     QPushButton *switchSourceButton_ = nullptr;
     QPushButton *muteBroadcastButton_ = nullptr;
     QString publishedSourceId_, publishedSourceMode_, publishedAudioMode_;

@@ -1192,6 +1192,7 @@ void MainWindow::loadPersistedSettings() {
     previousOutput_ = "vdo";
     audioOnlyCheck_->setChecked(settings.value("output/chunkcastAudioOnly", false).toBool());
     chunkcastRecoveryCheck_->setChecked(settings.value("output/chunkcastExtendedRecovery", false).toBool());
+    chunkcastFreshFramesCheck_->setChecked(settings.value("output/chunkcastFreshFrames", false).toBool());
     { QSignalBlocker block(outputSelect_); restoreComboByData(outputSelect_, settings.value("output/protocol", "vdo")); }
     switchOutputProtocol();
     syncCodecUiState();
@@ -1261,6 +1262,7 @@ void MainWindow::savePersistedSettings() {
         if (name == "chunkcast") {
             settings.setValue("output/chunkcastAudioOnly", audioOnlyCheck_->isChecked());
             settings.setValue("output/chunkcastExtendedRecovery", chunkcastRecoveryCheck_->isChecked());
+            settings.setValue("output/chunkcastFreshFrames", chunkcastFreshFramesCheck_->isChecked());
         } else if (name != "vdo") outputProfiles_.insert(name, outputConfigFromUi());
         QJsonObject profiles;
         for (auto it = outputProfiles_.cbegin(); it != outputProfiles_.cend(); ++it) {
@@ -1449,6 +1451,7 @@ void MainWindow::connectSettingSignals() {
     connect(videoFecCheck_, &QCheckBox::toggled, this, saveNow);
     connect(videoPacingCheck_, &QCheckBox::toggled, this, saveNow);
     connect(chunkcastRecoveryCheck_, &QCheckBox::toggled, this, saveNow);
+    connect(chunkcastFreshFramesCheck_, &QCheckBox::toggled, this, saveNow);
     if (roomModeLqCheck_) {
         connect(roomModeLqCheck_, &QCheckBox::toggled, this, [this, saveNow](bool checked) {
             roomModeLqPreference_ = checked;
@@ -2393,6 +2396,12 @@ void MainWindow::setupUI() {
     freshFramesCheck_->setObjectName("freshFramesCheck");
     freshFramesCheck_->setToolTip("Skip older queued frames to reduce capture delay. Motion may be less smooth.");
     advancedForm->addRow(freshFramesCheck_);
+    // Keep each destination opt-in independent, including existing VDO.Ninja profiles.
+    chunkcastFreshFramesCheck_ = new QCheckBox(freshFramesCheck_->text(), this);
+    chunkcastFreshFramesCheck_->setObjectName("chunkcastFreshFrames");
+    chunkcastFreshFramesCheck_->setToolTip(freshFramesCheck_->toolTip());
+    advancedForm->addRow(chunkcastFreshFramesCheck_);
+    chunkcastFreshFramesCheck_->hide();
     protectAudioCheck_ = new QCheckBox("Protect audio", this);
     protectAudioCheck_->setObjectName("protectAudioCheck");
     protectAudioCheck_->setToolTip("Limit video repairs and combine repeated keyframe requests to leave more bandwidth for audio.");
@@ -3369,6 +3378,8 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     options.maxViewers = viewerLimitSpin_ ? viewerLimitSpin_->value() : 10;
     options.roomModeLqEnabled = roomModeLqPreference_;
     options.freshFrames = options.output.protocol == output::Protocol::VdoNinja && freshFramesCheck_->isChecked();
+    if (options.output.protocol == output::Protocol::Chunkcast && !options.output.audioOnly)
+        options.freshFrames = chunkcastFreshFramesCheck_->isChecked();
     options.protectAudio = options.output.protocol == output::Protocol::VdoNinja && protectAudioCheck_->isChecked();
     options.adaptiveBitrate = options.output.protocol == output::Protocol::VdoNinja && adaptiveBitrateCheck_->isEnabled() && adaptiveBitrateCheck_->isChecked();
     options.viewerFallback = options.output.protocol == output::Protocol::VdoNinja && options.room.empty() &&
@@ -4634,6 +4645,7 @@ void MainWindow::updateOutputControls() {
     setFormRowVisible(advancedForm_, outputPanel_, !vdo && !chunkcast);
     setFormRowVisible(advancedForm_, audioOnlyCheck_, chunkcast);
     setFormRowVisible(advancedForm_, chunkcastRecoveryCheck_, chunkcast);
+    setFormRowVisible(advancedForm_, chunkcastFreshFramesCheck_, chunkcast && !audioOnlyCheck_->isChecked());
     updateVideoFormatControls();
 #ifdef _WIN32
     const bool video = !chunkcast || !audioOnlyCheck_->isChecked();
@@ -5331,6 +5343,7 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
         bitrateSelect_->setEnabled(enabled);
     }
     freshFramesCheck_->setEnabled(enabled);
+    chunkcastFreshFramesCheck_->setEnabled(enabled);
     protectAudioCheck_->setEnabled(enabled);
     adaptiveBitrateCheck_->setEnabled(enabled);
     viewerFallbackCheck_->setEnabled(enabled);

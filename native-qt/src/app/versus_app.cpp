@@ -1413,7 +1413,13 @@ bool VersusApp::goLive(const StartOptions &options) {
     stopRequested_.store(false);
     resetDuplicateOfferRecheckSchedulerForLive();
     const bool direct = options.output.protocol == output::Protocol::VdoNinja && !options.testStream;
-    freshFrames_ = options.freshFrames && (direct || options.testStream);
+    auto queueMode = FrameQueueMode::Normal;
+    if (options.freshFrames) {
+        if (direct || options.testStream) queueMode = FrameQueueMode::LatestOnly;
+        else if (options.output.protocol == output::Protocol::Chunkcast && !options.output.audioOnly)
+            queueMode = FrameQueueMode::LowDelay;
+    }
+    frameQueueMode_ = queueMode;
     protectAudio_ = direct && options.protectAudio;
     adaptiveBitrate_ = direct && options.adaptiveBitrate;
     viewerFallback_ = direct && options.room.empty() && options.viewerFallback;
@@ -1666,7 +1672,7 @@ void VersusApp::stopLive() {
     pendingGlobalKeyframe_.store(false);
     stopSignalingRecoveryThread();
     stopVideoMaintenanceThread();
-    freshFrames_ = false;
+    frameQueueMode_ = FrameQueueMode::Normal;
     protectAudio_ = false;
     viewerFallback_ = false;
     const bool wasTunable = allowLiveTuning_.exchange(false);
@@ -2579,7 +2585,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
     root["pending_remote_candidate_queues"] = std::move(pendingRemoteCandidateQueues);
     const auto fresh = freshSamples_.load(), encoded = encodeSamples_.load();
     root["pipeline"] = {
-        {"fresh_frames", freshFrames_.load()}, {"protect_audio", protectAudio_.load()},
+        {"fresh_frames", frameQueueMode_.load() != FrameQueueMode::Normal}, {"protect_audio", protectAudio_.load()},
         {"adaptive_bitrate", adaptiveBitrate_.load()}, {"adaptive_target_kbps", adaptiveTarget_.load()},
         {"viewer_fallback", viewerFallback_.load()}, {"allow_live_tuning", allowLiveTuning_.load()},
         {"live_limit_kbps", liveLimitKbps_.load()}, {"fallback_target_kbps", fallbackKbps_.load()},
@@ -8115,7 +8121,8 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
     {
         std::lock_guard<std::mutex> notifyLock(encodeNotifyMutex_);
         std::lock_guard<std::mutex> lock(latestVideoFrameMutex_);
-        while (pendingVideoFrames_.size() >= (freshFrames_ ? 1u : 2u)) {
+        const auto capacity = frameQueueMode_ == FrameQueueMode::LatestOnly ? 1u : 2u;
+        while (pendingVideoFrames_.size() >= capacity) {
             pendingVideoFrames_.pop_front();
             videoFramesDropped_.fetch_add(1, std::memory_order_relaxed);
         }
@@ -8778,9 +8785,19 @@ void VersusApp::startEncodeThread() {
                     frame = cachedVideoFrame_;
                     earlyFrames = 0;
                 } else {
+                    const auto mode = frameQueueMode_.load();
+                    const auto now = outputFrameTimestamp100ns(Clock::now());
+                    const auto interval100ns = frameInterval.count() / 100;
+                    // Chunkcast can absorb a pair of closely spaced captures. Skip
+                    // the older one only if it is already well past its slot.
+                    if (mode == FrameQueueMode::LowDelay && pendingVideoFrames_.size() > 1 &&
+                        now - pendingVideoFrames_.front()->published100ns > interval100ns * 3 / 2) {
+                        pendingVideoFrames_.pop_front();
+                        videoFramesDropped_.fetch_add(1, std::memory_order_relaxed);
+                    }
                     frame = std::move(pendingVideoFrames_.front());
                     pendingVideoFrames_.pop_front();
-                    const auto age = outputFrameTimestamp100ns(Clock::now()) - frame->published100ns;
+                    const auto age = now - frame->published100ns;
                     if (age >= 0 && age < 100000000) {
                         frameWaitUs_ += age / 10;
                         ++freshSamples_;
@@ -8789,10 +8806,12 @@ void VersusApp::startEncodeThread() {
                         // their existing clock, including after encoder stalls.
                         // Ignore isolated jitter. Leave a small capture margin
                         // so the next tick does not race the compositor.
-                        if (freshFrames_ && age > 40000 && age < frameInterval.count() / 100) {
+                        const bool lowDelay = mode == FrameQueueMode::LowDelay;
+                        const auto margin = lowDelay ? interval100ns / 3 : 40000;
+                        if (mode != FrameQueueMode::Normal && age > margin && age < interval100ns * (lowDelay ? 2 : 1)) {
                             earlyFrames = std::min(earlyFrames + 1, 3);
                             if (earlyFrames == 3) phaseAdvance = std::min({frameInterval / 20,
-                                std::chrono::nanoseconds(1500000), std::chrono::nanoseconds((age - 40000) * 100)});
+                                std::chrono::nanoseconds(1500000), std::chrono::nanoseconds((age - margin) * 100)});
                         } else earlyFrames = 0;
                     }
                 }

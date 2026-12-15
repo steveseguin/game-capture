@@ -155,11 +155,11 @@ VP9 alpha is CPU-encoded and software-heavy because Game Capture encodes both th
 
 If viewers see glitches during sudden scene changes, try **Advanced > Video pacing** for VDO.Ninja. This optional setting spreads video packets over a few milliseconds and can add delay. Use `--video-pacing` for headless publishing. Hover over the live media stats for reported loss, resends and pacing delay.
 
-Try one change at a time in advanced settings. These VDO.Ninja options start off.
+These VDO.Ninja options are off by default. **Prefer newest frame** is also available for Chunkcast video. Each destination remembers its own setting.
 
 | Option | When to try it | Headless flag |
 | --- | --- | --- |
-| Prefer newest frame | Reduce capture delay by skipping older queued frames. Motion may be less even. | `--fresh-frames` |
+| Prefer newest frame | Try this if video lags behind audio. Skipping older frames can make motion less smooth. | `--fresh-frames` |
 | Protect audio | Limit video resends and combine repeated keyframe requests when audio breaks up. Some video may take longer to recover. | `--protect-audio` |
 | Per-viewer quality | Switch a struggling direct H.264 viewer to 360p while others stay at full quality. With one viewer, this only activates under severe loss. Requires a stream above 360p and 2 Mbps. On Windows the extra encoder adjusts its bitrate as the connection changes. It uses extra CPU. | `--viewer-fallback` |
 | Adaptive bitrate | Let a compatible Windows H.264 encoder lower its target during sustained congestion across all high-quality viewers, then restore it gradually. | `--adaptive-bitrate` |

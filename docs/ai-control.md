@@ -26,7 +26,11 @@ If the package has no `tools\mcp` folder, run `.\native-qt\tools\mcp\setup.ps1 -
 
 ## Try it
 
-For Chunkcast, ask your assistant to plan a stream with `"destination": "chunkcast"` and the exact source ID. Omit the stream ID, room and password. For audio only, choose an audio source and set `"audioOnly": true`. To keep more media during short interruptions, set `"extendedRecovery": true`. Viewers may pause longer while catching up. Launch returns the full signed viewer link in `diagnostics.watchUrl` in brief mode or `diagnostics.output.watch_url` in full mode.
+For Chunkcast, use `"destination": "chunkcast"` and the exact source ID. Omit the stream ID, room and password. Launch returns the full signed viewer link in `diagnostics.watchUrl` in brief mode or `diagnostics.output.watch_url` in full mode.
+
+- For audio only, choose an audio source and set `"audioOnly": true`.
+- If video lags behind audio, try `"freshFrames": true`. Motion may be less smooth.
+- To keep more media during short interruptions, set `"extendedRecovery": true`. Viewers may pause longer while catching up.
 
 Ask your assistant to "Find windows matching OBS. Show me a 720p stream plan with no audio and stream ID demo_123. Wait for me to approve it before going live."
 

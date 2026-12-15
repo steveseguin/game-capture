@@ -531,7 +531,9 @@ class VersusApp {
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> reconnecting_{false};
     std::atomic<bool> videoTrackActive_{false};
-    std::atomic<bool> freshFrames_{false}, protectAudio_{false}, adaptiveBitrate_{false};
+    enum class FrameQueueMode { Normal, LatestOnly, LowDelay };
+    std::atomic<FrameQueueMode> frameQueueMode_{FrameQueueMode::Normal};
+    std::atomic<bool> protectAudio_{false}, adaptiveBitrate_{false};
     std::atomic<int64_t> lastViewerRequestMs_{0};
     std::atomic<uint64_t> combinedRequests_{0}, encodeSamples_{0}, encodeUs_{0}, frameWaitUs_{0}, freshSamples_{0};
     std::atomic<int> adaptiveTarget_{0};

@@ -594,7 +594,7 @@ int main(int argc, char *argv[]) {
         }
         const QJsonObject result{{"ok", true}, {"version", QString(APP_VERSION)}, {"exact_source_id", true},
 #ifdef _WIN32
-                                 {"chunkcast", true}, {"chunkcast_extended_recovery", true},
+                                 {"chunkcast", true}, {"chunkcast_extended_recovery", true}, {"chunkcast_fresh_frames", true},
 #endif
                                  {"desktop_control", true}, {"kind", QString::fromStdString(*listSources)}, {"sources", sources}};
         const auto json = QJsonDocument(result).toJson(QJsonDocument::Compact);
@@ -1115,7 +1115,8 @@ int main(int argc, char *argv[]) {
         options.remoteControlEnabled = remoteControlEnabled;
         options.remoteControlToken = remoteControlToken;
         options.roomModeLqEnabled = roomModeLqEnabled;
-        options.freshFrames = freshFrames && outputConfig.protocol == versus::output::Protocol::VdoNinja;
+        options.freshFrames = freshFrames && (outputConfig.protocol == versus::output::Protocol::VdoNinja ||
+            (outputConfig.protocol == versus::output::Protocol::Chunkcast && !outputConfig.audioOnly));
         options.protectAudio = protectAudio && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.adaptiveBitrate = adaptiveBitrate && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.viewerFallback = viewerFallback;
