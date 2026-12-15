@@ -112,6 +112,7 @@ struct Session::Impl {
     Status current;
 #ifdef _WIN32
     std::unique_ptr<Chunkcast> chunkcast;
+    bool chunkcastNeedsKeyframe = false;
     std::atomic<bool> muted{false};
 #endif
     std::vector<webrtc::IceServerConfig> cachedIceServers;
@@ -129,15 +130,31 @@ struct Session::Impl {
     }
     bool push(Packet packet) {
         if (stopping.load() || packet.data.isEmpty()) return false;
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
         if (current.state == State::Error) return false;
         if (queuedBytes + size_t(packet.data.size()) > kMaximumQueueBytes ||
             (!queue.empty() && packet.pts - queue.front().pts > kMaximumQueueAge100ns)) {
             queue.clear(); queuedBytes = 0;
+#ifdef _WIN32
+            if (chunkcast) {
+                // Keep the live muxer, signed segment and peer tree. The next
+                // video packet must not depend on any discarded frames.
+                chunkcastNeedsKeyframe = true;
+                lock.unlock();
+                requestKeyframe();
+                return false;
+            }
+#endif
             restartRequested.store(true);
             ready.notify_one();
             return false;
         }
+#ifdef _WIN32
+        if (chunkcastNeedsKeyframe && packet.kind == Packet::Kind::Video) {
+            if (!packet.keyframe) return false;
+            chunkcastNeedsKeyframe = false;
+        }
+#endif
         queuedBytes += size_t(packet.data.size()); queue.push_back(std::move(packet));
         ready.notify_one();
         return true;

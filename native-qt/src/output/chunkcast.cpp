@@ -289,6 +289,12 @@ struct Chunkcast::Impl {
                 if (peer.answered) peer.pc->addRemoteCandidate(item);
                 else if (peer.pending.size() < 64) peer.pending.push_back(std::move(item));
             } else if (data.contains("startupRequest") && peer.started) {
+                // A repair miss can race the ordered channel when the relay is
+                // ahead. Restarting would discard the only unsent copy.
+                if (!peer.unsent.empty() || peer.lastCatchup != Clock::time_point{}) {
+                    const auto reason = data["startupRequest"].toObject()["reason"].toString();
+                    if (reason == "repair-unavailable" || reason == "repair-timeout") return;
+                }
                 // The initial send must not delay a viewer's first recovery request.
                 const auto now = Clock::now();
                 if (peer.lastReplayRequest != Clock::time_point{} && now - peer.lastReplayRequest <= 2s) return;
