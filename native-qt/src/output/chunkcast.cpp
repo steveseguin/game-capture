@@ -147,10 +147,10 @@ struct Peer {
 } // namespace
 
 struct Chunkcast::Impl {
-    Impl(const Config &config, std::function<void()> keyframe)
-        : audioOnly(config.audioOnly), extendedRecovery(config.chunkcastExtendedRecovery),
+    Impl(const Config &config, const MediaConfig &media, std::function<void()> keyframe)
+        : audioOnly(config.audioOnly), hasAudio(media.audioEnabled), extendedRecovery(config.chunkcastExtendedRecovery),
           requestKeyframe(std::move(keyframe)) {}
-    const bool audioOnly, extendedRecovery;
+    const bool audioOnly, hasAudio, extendedRecovery;
     std::function<void()> requestKeyframe;
     std::mutex mutex;
     Status state;
@@ -219,6 +219,11 @@ struct Chunkcast::Impl {
         if (cache.empty() || sequence < cache.front().sequence || sequence > cache.back().sequence) return nullptr;
         return &cache[sequence - cache.front().sequence];
     }
+    bool canResume(quint32 next) const {
+        // A signed resume names the next missing chunk. One past the cache
+        // means the viewer is current and needs no historical media.
+        return !cache.empty() && next >= cache.front().sequence && next <= quint64(cache.back().sequence) + 1;
+    }
     quint32 startup() const {
         if (cache.empty()) return 1;
         for (auto it = cache.rbegin(); it != cache.rend(); ++it)
@@ -248,7 +253,7 @@ struct Chunkcast::Impl {
         auto first = startup();
         const auto from = message["replayFromSequence"].toInteger(-1);
         if (message["replayBaseOnly"].toBool() && message["replaySegmentId"].toInteger() == identity->segment()
-            && from > 0 && from <= UINT32_MAX && cached(quint32(from))) first = quint32(from);
+            && from > 0 && from <= UINT32_MAX && canResume(quint32(from))) first = quint32(from);
         for (const auto &pair : cache) {
             if (pair.sequence < first) continue;
             relayFrame(pair.signature);
@@ -396,8 +401,11 @@ struct Chunkcast::Impl {
         }
         if (!peer.started) {
             if (peer.channel->bufferedAmount() > 512 * 1024) return true;
-            if (!cached(peer.next)) peer.next = startup();
-            if (!cached(peer.next)) { keyframe(); return true; }
+            if (!canResume(peer.next)) {
+                const auto first = startup();
+                if (!cached(first)) { keyframe(); return true; }
+                peer.next = first;
+            }
             peer.write(header);
             peer.write(*base);
             peer.started = true;
@@ -423,7 +431,7 @@ struct Chunkcast::Impl {
             if (peer.lastCatchup != Clock::time_point{} &&
                 now - peer.lastCatchup < (pair->signedAt - peer.lastSigned) * 2 / 3) break;
             const auto buffered = peer.channel->bufferedAmount();
-            if (buffered && buffered + pair->size() > maxBuffered) break;
+            if (buffered && buffered + pair->wireSize() > maxBuffered) break;
             peer.write(*pair);
             if (catchingUp) {
                 if (peer.lastCatchup == Clock::time_point{})
@@ -468,7 +476,7 @@ struct Chunkcast::Impl {
     void publish(const QByteArray &payload, bool key) {
         if (!base) {
             if (!key || init.isEmpty()) { keyframe(); return; }
-            header = identity->startSegment(init, audioOnly);
+            header = identity->startSegment(init, audioOnly, hasAudio);
             base = identity->sign(init, false);
             if (relayActive) {
                 relayFrame(header);
@@ -524,7 +532,7 @@ struct Chunkcast::Impl {
             } else if (bytes.mid(4, 4) == "ftyp") {
                 init = bytes;
             } else {
-                publish(bytes, randomAccess(bytes));
+                publish(bytes, randomAccess(bytes, hasAudio));
             }
         }
     }
@@ -620,8 +628,8 @@ struct Chunkcast::Impl {
     }
 };
 
-Chunkcast::Chunkcast(const Config &config, std::function<void()> requestKeyframe)
-    : impl_(std::make_unique<Impl>(config, std::move(requestKeyframe))) {}
+Chunkcast::Chunkcast(const Config &config, const MediaConfig &media, std::function<void()> requestKeyframe)
+    : impl_(std::make_unique<Impl>(config, media, std::move(requestKeyframe))) {}
 Chunkcast::~Chunkcast() { stop(); }
 
 bool Chunkcast::start() {

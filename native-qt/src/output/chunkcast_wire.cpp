@@ -98,8 +98,7 @@ QString Broadcast::watchUrl(const QString &relay, const QString &watch) const {
         escape(key_->publicKey) + "&alg=" + algorithm + "&sid=" + stream_;
 }
 
-QByteArray Broadcast::startSegment(const QByteArray &init, bool audioOnly) {
-    const bool audio = audioOnly || init.contains("mp4a");
+QByteArray Broadcast::startSegment(const QByteArray &init, bool audioOnly, bool hasAudio) {
     if (audioOnly) {
         mime_ = "audio/webm;codecs=opus";
     } else {
@@ -107,7 +106,7 @@ QByteArray Broadcast::startSegment(const QByteArray &init, bool audioOnly) {
         if (avcc < 0 || init.size() < avcc + 8 || init[avcc + 4] != 1)
             throw std::runtime_error("Chunkcast requires H.264 video.");
         mime_ = "video/mp4;codecs=\"avc1." + QString::fromLatin1(init.mid(avcc + 5, 3).toHex())
-              + (audio ? ",mp4a.40.2\"" : "\"");
+              + (hasAudio ? ",mp4a.40.2\"" : "\"");
     }
     segment_ = std::max(segment_ + 1, QDateTime::currentMSecsSinceEpoch());
     previous_ = QByteArray(32, 0);
@@ -116,7 +115,7 @@ QByteArray Broadcast::startSegment(const QByteArray &init, bool audioOnly) {
                           {"streamId", stream_}, {"segmentId", segment_}};
     // The version 1 header retains the original name even for ISO BMFF.
     return jsonFrame(Header, {{"type", "chunkcast-webm"}, {"version", 1}, {"room", room_}, {"streamId", stream_},
-        {"mimeType", mime_}, {"timestamp", segment_}, {"hasVideo", !audioOnly}, {"hasAudio", audio}, {"signature", signature}});
+        {"mimeType", mime_}, {"timestamp", segment_}, {"hasVideo", !audioOnly}, {"hasAudio", hasAudio}, {"signature", signature}});
 }
 
 SignedChunk Broadcast::sign(const QByteArray &data, bool keyframe) {
@@ -173,27 +172,35 @@ std::vector<QByteArray> fragment(const QByteArray &frame, quint32 id) {
     return packets;
 }
 
-bool randomAccess(const QByteArray &fragment) {
-    // Our FFmpeg mux uses default-base-is-moof and video track 1. Locate
-    // the first video run, then inspect its length-prefixed AVC NAL units.
+bool randomAccess(const QByteArray &fragment, bool hasAudio) {
+    // FFmpeg maps video to track 1 and optional AAC to track 2. A short
+    // keyframe fragment can lack an AAC sample. It is playable in sequence
+    // but cannot start a new viewer that expects both tracks.
+    if (fragment.size() < 16) return false;
     const auto read = [&](qsizetype pos) { return qFromBigEndian<quint32>(fragment.constData() + pos); };
     const qsizetype end = read(0);
+    if (end < 8 || end > fragment.size() - 8) return false;
+    bool idr = false, audio = false;
     for (qsizetype pos = 8; pos + 8 <= end;) {
         const auto size = read(pos);
         if (size < 8 || pos + size > end) return false;
         if (fragment.mid(pos + 4, 4) == "traf") {
-            bool video = false;
+            quint32 track = 0;
             for (qsizetype box = pos + 8; box + 8 <= pos + size;) {
                 const auto length = read(box);
                 if (length < 8 || box + length > pos + size) return false;
                 const auto type = fragment.mid(box + 4, 4);
-                if (type == "tfhd" && length >= 16) video = read(box + 12) == 1;
-                if (video && type == "trun" && length >= 20 && read(box + 12) && (read(box + 8) & 1)) {
-                    for (qsizetype at = read(box + 16); at + 5 <= fragment.size();) {
+                if (type == "tfhd" && length >= 16) track = read(box + 12);
+                if (type == "trun" && length >= 20 && read(box + 12) && (read(box + 8) & 1)) {
+                    qsizetype at = read(box + 16); // default-base-is-moof
+                    if (at < end + 8 || at >= fragment.size()) return false;
+                    if (track == 2) audio = true;
+                    while (track == 1 && !idr && at + 5 <= fragment.size()) {
                         const auto bytes = read(at);
                         if (!bytes || at + 4 + bytes > fragment.size()) return false;
                         const int nal = fragment[at + 4] & 31;
-                        if (nal == 5 || nal == 1) return nal == 5;
+                        if (nal == 1) return false;
+                        idr = nal == 5;
                         at += 4 + bytes;
                     }
                 }
@@ -202,6 +209,6 @@ bool randomAccess(const QByteArray &fragment) {
         }
         pos += size;
     }
-    return false;
+    return idr && (!hasAudio || audio);
 }
 } // namespace versus::output::chunkcast

@@ -730,7 +730,7 @@ bool Session::start() {
         if (impl_->config.audioOnly && !impl_->media.audioEnabled) {
             impl_->setState(State::Error, "Choose an audio source for Chunkcast."); return false;
         }
-        impl_->chunkcast = std::make_unique<Chunkcast>(impl_->config, impl_->requestKeyframe);
+        impl_->chunkcast = std::make_unique<Chunkcast>(impl_->config, impl_->media, impl_->requestKeyframe);
         if (!impl_->chunkcast->start()) return false;
         if (!impl_->config.audioOnly) {
             impl_->worker = std::thread([this] {

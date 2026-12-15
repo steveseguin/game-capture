@@ -6,7 +6,7 @@
 namespace versus::output {
 class Chunkcast {
 public:
-    Chunkcast(const Config &config, std::function<void()> requestKeyframe);
+    Chunkcast(const Config &config, const MediaConfig &media, std::function<void()> requestKeyframe);
     ~Chunkcast();
     bool start();
     void stop();

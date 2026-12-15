@@ -13,7 +13,7 @@ enum Frame : char { Header = 0, Chunk = 1, Heartbeat = 2, Feedback = 3, Signatur
                     Signal = 5, Fragment = 6, Control = 7 };
 QByteArray jsonFrame(Frame type, const QJsonObject &object);
 std::vector<QByteArray> fragment(const QByteArray &frame, quint32 id);
-bool randomAccess(const QByteArray &fragment);
+bool randomAccess(const QByteArray &fragment, bool hasAudio);
 
 struct SignedChunk {
     quint32 sequence;
@@ -32,7 +32,7 @@ public:
     ~Broadcast();
     QString publishUrl(const QString &relay) const;
     QString watchUrl(const QString &relay, const QString &watch) const;
-    QByteArray startSegment(const QByteArray &init, bool audioOnly);
+    QByteArray startSegment(const QByteArray &init, bool audioOnly, bool hasAudio);
     SignedChunk sign(const QByteArray &data, bool keyframe);
     qint64 segment() const { return segment_; }
     const QString &mime() const { return mime_; }
