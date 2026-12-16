@@ -450,15 +450,17 @@ struct WindowAudioCaptureCore::LinuxImpl {
                     const bool timed = pa_stream_get_latency(tap.stream, &latency, &negative) == 0 && latency < 2000000;
                     const int64_t estimatedTime = timed ? now + (negative ? 1 : -1) * int64_t(latency) * 10 : now - frames * 10000000 / 48000;
                     const int64_t estimatedFrame = (estimatedTime - epoch) * 48000 / 10000000;
-                    if (tap.next >= 0 && std::abs(estimatedFrame - tap.next) > 2400)
+                    const auto unreadFrames = int64_t(available / (2 * sizeof(float)));
+                    const auto firstUnread = (now - epoch) * 48000 / 10000000 - unreadFrames;
+                    block.first = monitorBlockStart(tap.next, estimatedFrame, firstUnread, outputFrame);
+                    const bool clockReset = tap.next < 0 || block.first != tap.next;
+                    if (tap.next >= 0 && clockReset)
                         spdlog::debug("[LinuxAudio] App playback {} clock discontinuity: deltaFrames={} latencyUs={} negative={} outputOffset={} blockFrames={}",
-                            index, estimatedFrame - tap.next, latency, negative, estimatedFrame - outputFrame, frames);
-                    const bool clockReset = tap.next < 0 || std::abs(estimatedFrame - tap.next) > 2400;
+                            index, block.first - tap.next, latency, negative, block.first - outputFrame, frames);
                     if (clockReset) {
                         tap.blocks.clear(); // Never mix overlapping generations after a clock discontinuity.
-                        tap.next = estimatedFrame;
                     }
-                    block.first = tap.next; tap.next += frames;
+                    tap.next = block.first + frames;
                     if (pa_stream_drop(tap.stream) < 0) { fail(server.failure("Could not release app samples")); return; }
                     const bool kept = block.first + frames > outputFrame && block.first < outputFrame + 48000;
                     if (timingTrace.enabled()) timingTrace.record("input", now, {
