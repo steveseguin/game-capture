@@ -8,6 +8,7 @@ through its own decoded frame PTS, never through a presumed gapless PCM clock.
 This does not establish continuous recording coverage between pulses.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -163,14 +164,20 @@ def main():
                 if digest(args.report/phase[kind]['path']) != phase[kind]['sha256']:
                     raise AssertionError('Recording changed after capture')
             source, receiver = [analyze(args.report/phase[k]['path'], args.ffmpeg) for k in ('source', 'receiver')]
-            source_pairs = {p['id']: p for p in source['pairs']}
+            # A repeat on either side is ambiguous. Keep the raw pairs in the
+            # source/receiver evidence but don't let that ID affect this gate.
+            source_counts = Counter(p['id'] for p in source['pairs'])
+            receiver_counts = Counter(p['id'] for p in receiver['pairs'])
+            source_pairs = {p['id']: p for p in source['pairs'] if source_counts[p['id']] == 1}
             pairs = [{'pulseId': p['id'], 'sourceOffsetMs': source_pairs[p['id']]['offsetMs'],
                       'receiverOffsetMs': p['offsetMs'], 'additionalOffsetMs': p['offsetMs']-source_pairs[p['id']]['offsetMs']}
-                     for p in receiver['pairs'] if p['id'] in source_pairs]
+                     for p in receiver['pairs'] if receiver_counts[p['id']] == 1 and p['id'] in source_pairs]
             offsets = [p['additionalOffsetMs'] for p in pairs]
             passed = bool(source['mediaPassed'] and receiver['mediaPassed'] and len(pairs) >= max(8, workflow['seconds']//2-4)
                           and max(map(abs, offsets), default=float('inf')) <= args.maximum_skew_ms+1e-6)
             entry = {'name': phase['name'], 'source': source, 'receiver': receiver, 'pairs': pairs,
+                     'ambiguousSourcePulseIds': sorted(i for i, n in source_counts.items() if n > 1),
+                     'ambiguousReceiverPulseIds': sorted(i for i, n in receiver_counts.items() if n > 1),
                      'medianAdditionalOffsetMs': float(np.median(offsets)) if offsets else None, 'passed': passed}
             result['phases'].append(entry)
         result['passed'] = bool(result['phases']) and all(p['passed'] for p in result['phases'])
