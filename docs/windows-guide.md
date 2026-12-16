@@ -155,7 +155,7 @@ VP9 alpha is CPU-encoded and software-heavy because Game Capture encodes both th
 
 If viewers see glitches during sudden scene changes, try **Advanced > Video pacing** for VDO.Ninja. This optional setting spreads video packets over a few milliseconds and can add delay. Use `--video-pacing` for headless publishing. Hover over the live media stats for reported loss, resends and pacing delay.
 
-These VDO.Ninja options are off by default. **Prefer newest frame** is also available for Chunkcast video. Each destination remembers its own setting.
+These VDO.Ninja options are off by default. **Prefer newest frame** is also available for Chunkcast video. Each destination remembers its own setting. With `--chunkcast-audio-only`, the CLI warns and ignores `--fresh-frames` so existing scripts keep streaming. The MCP planner rejects this combination before launch.
 
 | Option | When to try it | Headless flag |
 | --- | --- | --- |
