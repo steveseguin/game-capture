@@ -75,7 +75,7 @@ jobs:
         run: |
           Expand-Archive "$env:RUNNER_TEMP/input.zip" native-qt/build-windows-hosted/bin
           ./native-qt/tools/fetch-ffmpeg-lgpl.ps1
-      - uses: steveseguin/desktop-studio-mixer/.github/actions/windows-signing@9f304098f597259ba51179558791bec1111a2bed
+      - uses: steveseguin/desktop-studio-mixer/.github/actions/windows-signing@8cedc15bbbe5ff51d3508a4a3258c45f3c8305bb
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
