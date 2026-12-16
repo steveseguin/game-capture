@@ -8,6 +8,7 @@ through its own decoded frame PTS, never through a presumed gapless PCM clock.
 This does not establish continuous recording coverage between pulses.
 """
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -147,6 +148,30 @@ def analyze(file, ffmpeg):
             'videoObservations': observations, 'audioPulseTimes': beeps}
 
 
+def compare_phase(name, source, receiver, seconds, maximum_skew_ms):
+    # One timestamp per ID on each side. Keep all decoded rows for diagnosis.
+    # Discarding both readings alone could turn an out-of-limit repeat into
+    # a pass when enough other marks remain, so ambiguous evidence fails.
+    def duplicates(media):
+        counts = Counter(p['id'] for p in media['pairs'])
+        return sorted(key for key, count in counts.items() if count > 1)
+
+    repeated_source = duplicates(source)
+    repeated_receiver = duplicates(receiver)
+    ambiguous = set(repeated_source) | set(repeated_receiver)
+    reference = {p['id']: p['offsetMs'] for p in source['pairs'] if p['id'] not in ambiguous}
+    pairs = [{'pulseId': p['id'], 'sourceOffsetMs': reference[p['id']],
+              'receiverOffsetMs': p['offsetMs'], 'additionalOffsetMs': p['offsetMs'] - reference[p['id']]}
+             for p in receiver['pairs'] if p['id'] in reference]
+    offsets = [p['additionalOffsetMs'] for p in pairs]
+    passed = bool(source['mediaPassed'] and receiver['mediaPassed'] and not ambiguous
+                  and len(pairs) >= max(8, seconds // 2 - 4)
+                  and max(map(abs, offsets)) <= maximum_skew_ms + 1e-6)
+    return {'name': name, 'source': source, 'receiver': receiver, 'pairs': pairs,
+            'ambiguousSourcePulseIds': repeated_source, 'ambiguousReceiverPulseIds': repeated_receiver,
+            'medianAdditionalOffsetMs': float(np.median(offsets)) if offsets else None, 'passed': passed}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('report', type=Path)
@@ -163,16 +188,8 @@ def main():
                 if digest(args.report/phase[kind]['path']) != phase[kind]['sha256']:
                     raise AssertionError('Recording changed after capture')
             source, receiver = [analyze(args.report/phase[k]['path'], args.ffmpeg) for k in ('source', 'receiver')]
-            source_pairs = {p['id']: p for p in source['pairs']}
-            pairs = [{'pulseId': p['id'], 'sourceOffsetMs': source_pairs[p['id']]['offsetMs'],
-                      'receiverOffsetMs': p['offsetMs'], 'additionalOffsetMs': p['offsetMs']-source_pairs[p['id']]['offsetMs']}
-                     for p in receiver['pairs'] if p['id'] in source_pairs]
-            offsets = [p['additionalOffsetMs'] for p in pairs]
-            passed = bool(source['mediaPassed'] and receiver['mediaPassed'] and len(pairs) >= max(8, workflow['seconds']//2-4)
-                          and max(map(abs, offsets), default=float('inf')) <= args.maximum_skew_ms+1e-6)
-            entry = {'name': phase['name'], 'source': source, 'receiver': receiver, 'pairs': pairs,
-                     'medianAdditionalOffsetMs': float(np.median(offsets)) if offsets else None, 'passed': passed}
-            result['phases'].append(entry)
+            result['phases'].append(compare_phase(phase['name'], source, receiver, workflow['seconds'],
+                                                  args.maximum_skew_ms))
         result['passed'] = bool(result['phases']) and all(p['passed'] for p in result['phases'])
         if len(result['phases']) == 2:
             medians = [p['medianAdditionalOffsetMs'] for p in result['phases']]
