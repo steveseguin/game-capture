@@ -1,4 +1,5 @@
 #include "versus/audio/audio_format_converter.h"
+#include <charconv>
 
 #include <algorithm>
 #include <cmath>
@@ -91,6 +92,34 @@ bool convertInterleavedAudioToFloat(const uint8_t *data,
             static_cast<double>(value) * kScale);
     }
     return true;
+}
+
+std::optional<InputMap> parseInputMap(std::string_view value) {
+    InputMap map{};
+    for (size_t i = 0; i < map.size(); ++i) {
+        const size_t end = value.find(',');
+        if ((i + 1 == map.size()) != (end == std::string_view::npos)) return std::nullopt;
+        const auto token = value.substr(0, end);
+        if (token.empty()) return std::nullopt;
+        const auto result = std::from_chars(token.data(), token.data() + token.size(), map[i]);
+        if (result.ec != std::errc{} || result.ptr != token.data() + token.size() || map[i] > 256)
+            return std::nullopt;
+        if (end != std::string_view::npos) value.remove_prefix(end + 1);
+    }
+    return map;
+}
+
+void routeInputChannels(StreamChunk &chunk, const InputMap &map) {
+    if (chunk.channels == 0) return;
+    const size_t frames = chunk.samples.size() / chunk.channels;
+    std::vector<float> routed(frames * map.size());
+    for (size_t ch = 0; ch < map.size(); ++ch) {
+        if (!map[ch] || map[ch] > chunk.channels) continue;
+        for (size_t i = 0; i < frames; ++i)
+            routed[i * map.size() + ch] = sanitizeFloat(chunk.samples[i * chunk.channels + map[ch] - 1]);
+    }
+    chunk.channels = uint32_t(map.size());
+    chunk.samples.swap(routed);
 }
 
 std::vector<float> normalizeAudioForOpus(const StreamChunk &chunk, AudioResamplerState *state,

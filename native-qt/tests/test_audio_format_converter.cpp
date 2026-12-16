@@ -27,6 +27,25 @@ class TestAudioFormatConverter : public QObject {
     void testStreamingResamplingIsIndependentOfChunkBoundaries();
     void testStreamingResamplingIsIndependentOfChunkBoundaries_data();
     void testSixChannelsPreserveIdentityAcrossChunks();
+    void testRouteInterfaceInputs() {
+        using namespace versus::audio;
+        const auto map = parseInputMap("8,7,0,2,2,1");
+        QVERIFY(map);
+        for (const auto *bad : {"", "1,2", "1,2,3,4,5,6,7", "1,,3,4,5,6", "-1,2,3,4,5,6",
+                                "1,2,3,4,5,257", "1,2,3,4,5,6x", "1,2,3,4,5,6,"}) {
+            QVERIFY(!parseInputMap(bad));
+        }
+        StreamChunk chunk{{.1f,.2f,.3f,.4f,.5f,.6f,.7f,.8f, .2f,.3f,.4f,.5f,.6f,.7f,.8f,.9f}, 48000, 8, 77};
+        routeInputChannels(chunk, *map);
+        QCOMPARE(chunk.channels, 6u);
+        QCOMPARE(chunk.captureTime100ns, 77);
+        QCOMPARE(normalizeAudioForOpus(chunk, nullptr, 6),
+                 std::vector<float>({.8f,.7f,0,.2f,.2f,.1f, .9f,.8f,0,.3f,.3f,.2f}));
+        StreamChunk stereo{{.25f, .5f}, 44100, 2};
+        routeInputChannels(stereo, *map);
+        QCOMPARE(stereo.samples, std::vector<float>({0,0,0,.5f,.5f,.25f}));
+        QCOMPARE(stereo.sampleRate, 44100u);
+    }
 };
 
 namespace {
@@ -262,7 +281,13 @@ void TestAudioFormatConverter::testOptInPhysicalInputLifecycleStress() {
     const auto devices = capture.GetInputDevices();
     QVERIFY2(!devices.empty(), "No active Windows microphone/input endpoints were found");
 
+    // Registered ASIO drivers may have no attached hardware. Only open
+    // a specific driver when the hardware gate names that device.
+    const auto selected = qEnvironmentVariable("GAME_CAPTURE_STRESS_AUDIO_DEVICE").toStdString();
+    int exercised = 0;
     for (const auto &device : devices) {
+        if (selected.empty() ? device.id.starts_with("asio:") : device.id != selected) continue;
+        ++exercised;
         for (int cycle = 0; cycle < cycles; ++cycle) {
             std::atomic<size_t> chunkCount{0};
             std::atomic<bool> invalidChunk{false};
@@ -270,7 +295,7 @@ void TestAudioFormatConverter::testOptInPhysicalInputLifecycleStress() {
                 if (chunk.sampleRate < 8000 ||
                     chunk.sampleRate > 384000 ||
                     chunk.channels == 0 ||
-                    chunk.channels > 32 ||
+                    chunk.channels > 256 ||
                     (chunk.samples.size() % chunk.channels) != 0 ||
                     !std::all_of(chunk.samples.begin(), chunk.samples.end(), [](float sample) {
                         return std::isfinite(sample);
@@ -291,7 +316,7 @@ void TestAudioFormatConverter::testOptInPhysicalInputLifecycleStress() {
             QVERIFY(result.sampleRate >= 8000);
             QVERIFY(result.sampleRate <= 384000);
             QVERIFY(result.channels >= 1);
-            QVERIFY(result.channels <= 32);
+            QVERIFY(result.channels <= 256);
             QVERIFY(startElapsed < std::chrono::seconds(3));
 
             QTest::qWait(300);
@@ -316,10 +341,12 @@ void TestAudioFormatConverter::testOptInPhysicalInputLifecycleStress() {
                        .arg(static_cast<qulonglong>(
                            chunkCount.load(std::memory_order_relaxed)));
 
+            if (device.id.starts_with("asio:")) QVERIFY(chunkCount.load() > 0);
             // A second stop must remain safe after rapid source changes.
             capture.StopCapture();
         }
     }
+    QVERIFY2(exercised > 0, "No matching active device");
 }
 
 void TestAudioFormatConverter::testInvalidFormatsRejected() {

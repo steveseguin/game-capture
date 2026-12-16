@@ -258,6 +258,7 @@ int main(int argc, char *argv[]) {
     std::array<uint8_t, 3> alphaBackgroundColor = {0, 255, 0};
     bool includeMicrophone = false;
     std::string microphoneDeviceId;
+    std::optional<versus::audio::InputMap> microphoneMap;
     std::string diagnosticsOutArg;
     bool localControlEnabled = false;
     bool localControlUi = false;
@@ -521,6 +522,12 @@ int main(int argc, char *argv[]) {
             remoteControlToken = arg.substr(15);
         } else if (arg == "--include-microphone" || arg == "--include-mic") {
             includeMicrophone = true;
+        } else if (arg.starts_with("--microphone-map=")) {
+            microphoneMap = versus::audio::parseInputMap(arg.substr(17));
+            if (!microphoneMap) {
+                std::fputs("Use --microphone-map=1,2,3,4,5,6 with six inputs from 1 to 256 or 0 for silence.\n", stderr);
+                return 2;
+            }
         } else if (arg.find("--microphone-device=") == 0) {
             microphoneDeviceId = arg.substr(20);
             includeMicrophone = true;
@@ -1069,7 +1076,12 @@ int main(int argc, char *argv[]) {
     }
     core.setVideoSourceMode(videoSourceMode);
     core.setIncludeMicrophone(includeMicrophone);
-    core.setMicrophoneDeviceId(microphoneDeviceId);
+    if (microphoneMap && (!headless || audioChannels != 6 || microphoneDeviceId == "none" ||
+        (!includeMicrophone && audioSourceMode != versus::app::AudioSourceMode::DefaultMicrophone))) {
+        spdlog::error("--microphone-map requires --headless, --audio-channels=6 and an enabled microphone/input");
+        return 2;
+    }
+    core.setMicrophoneDeviceId(microphoneDeviceId, microphoneMap);
 
     if (headless) {
         // Headless mode - auto-configure and start streaming

@@ -39,6 +39,11 @@ function launch(file, args, name) {
 }
 let browser, signal, server, app;
 const hosted = opts.hosted === 'true';
+const mappedDevice = opts['mapped-device'];
+const left = Number(opts['first-input'] || 1);
+assert(Number.isInteger(left) && left >= 1 && left < 256);
+const inputMap = [left + 1, left, 0, 0, left, left + 1].join(',');
+if (mappedDevice) assert(!hosted && !opts['synthetic-capture'], 'Routed interface checks are local only');
 const streamId = 'sixchannel' + crypto.randomBytes(8).toString('hex');
 const report = { publisher, sha256: crypto.createHash('sha256').update(fs.readFileSync(publisher)).digest('hex'), receivers: [] };
 report.syntheticCapture = opts['synthetic-capture'] === 'true';
@@ -67,7 +72,8 @@ async function api(route, body) {
     await until(() => { assert(source.exitCode === null, 'Source exited');
       return fs.readFileSync(path.join(output, 'source.log'), 'utf8').includes('SIX_CHANNEL_SOURCE_READY'); }, 'source');
     const appArgs = ['--headless', '--source=window', '--window=Game Capture Six Channel Source',
-      '--audio-source=selected-window', '--audio-channels=6', '--audio-bitrate-kbps=384', '--no-audio-red',
+      ...(mappedDevice ? ['--audio-source=none', '--microphone-device=' + mappedDevice, '--microphone-map=' + inputMap]
+        : ['--audio-source=selected-window']), '--audio-channels=6', '--audio-bitrate-kbps=384', '--no-audio-red',
       '--resolution=640x360', '--fps=30', '--video-encoder=software', `--stream=${streamId}`, '--password=false',
       ...(hosted ? [] : [`--server=ws://127.0.0.1:${signal.address().port}`]), '--ice-mode=host', `--duration-ms=${Math.max(120000, 60000 + reconnectCycles * 60000)}`,
       '--local-control', `--local-control-discovery=${path.join(output, 'control.json')}`];
@@ -202,7 +208,14 @@ async function api(route, body) {
       report.audio = (await api('/diagnostics')).audio;
       assert.equal(result.channels, six ? 6 : 2, 'Decoded channel count');
       assert(result.frames > 96000 && result.packetsReceived > 100, 'Sustained audio');
-      if (six && opts['stereo-endpoint'] === 'true') {
+      if (six && mappedDevice) {
+        // Route a stereo loopback device in reverse, mute two slots and duplicate both inputs.
+        for (const [slot, tone] of [[0, 1], [1, 0], [4, 0], [5, 1]]) {
+          const row = result.matrix[slot];
+          assert(row[tone] > .0005 && row[tone] > 3 * row[1 - tone], 'Incorrect input for slot ' + (slot + 1));
+        }
+        for (const row of result.matrix.slice(2, 4)) assert(row.every(v => v < .0001), 'Muted slot leaked');
+      } else if (six && opts['stereo-endpoint'] === 'true') {
         assert(result.matrix[0][0] > .005 && result.matrix[1][1] > .005, 'Real endpoint audio');
         for (const row of result.matrix.slice(2)) assert(row.every(v => v < .001), 'Unused channels must be silent');
       } else if (six) for (let ch = 0; ch < 6; ++ch) {
@@ -211,7 +224,7 @@ async function api(route, body) {
           assert(result.matrix[ch][other] < result.matrix[ch][ch] * .1, `Crosstalk ${other} -> ${ch}`);
       }
       else {
-        assert(result.matrix.every(row => row.some(v => v > .005)), 'Stereo fallback is audible');
+        assert(result.matrix.every(row => row.some(v => v > (mappedDevice ? .0003 : .005))), 'Stereo fallback is audible');
         if (report.syntheticCapture) for (let ch = 0; ch < 6; ++ch)
           assert(Math.max(...result.matrix.map(row => row[ch])) > .003, 'Stereo fallback lost source channel ' + ch);
       }

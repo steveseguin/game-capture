@@ -1079,6 +1079,7 @@ void MainWindow::loadPersistedSettings() {
         const int bitrate = settings.value("audio/bitrateKbps", versus::defaults::AudioBitrateKbps).toInt(&valid);
         audioBitrateSpin_->setValue(valid && bitrate >= 6 && bitrate <= 510 ? bitrate : versus::defaults::AudioBitrateKbps);
     }
+    inputRoutes_ = settings.value("audio/inputRoutes").toMap();
     restoreComboByData(audioChannelsSelect_, settings.value("audio/channels", 2));
     restoreComboByData(audioCodecSelect_, settings.value("audio/codec", "opus"));
     if (audioRedCheck_) audioRedCheck_->setChecked(settings.value("audio/red", true).toBool());
@@ -1253,6 +1254,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("audio/limiterEnabled", audioLimiterCheck_ ? audioLimiterCheck_->isChecked() : true);
     settings.setValue("audio/bitrateKbps", audioBitrateSpin_ ? audioBitrateSpin_->value() : versus::defaults::AudioBitrateKbps);
     settings.setValue("audio/channels", audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2);
+    settings.setValue("audio/inputRoutes", inputRoutes_);
     settings.setValue("audio/codec", audioCodecSelect_ ? audioCodecSelect_->currentData().toString() : "opus");
     settings.setValue("audio/red", audioRedCheck_ && audioRedCheck_->isChecked());
     settings.setValue("control/enabled", remoteControlCheck_ ? remoteControlCheck_->isChecked() : false);
@@ -2194,10 +2196,17 @@ void MainWindow::setupUI() {
     audioChannelsSelect_->addItem("6 channels (experimental)", 6);
     audioChannelsSelect_->setToolTip(
         "Stereo preserves left/right separation. Mono combines both channels. "
-        "Six-channel mode preserves the first six device channels; missing channels are silent. "
+        "Six-channel mode defaults to the first six device channels. Missing channels are silent. "
         "Compatible viewers receive six channels; other viewers receive a stereo mix. Changes apply on the next stream.");
     installComboWheelGuard(audioChannelsSelect_);
     audioEncodingForm->addRow("Channels", audioChannelsSelect_);
+#ifdef _WIN32
+    inputRoutingButton_ = new QPushButton("Route inputs and check levels...", this);
+    inputRoutingButton_->setObjectName("inputRoutingButton");
+    inputRoutingButton_->setToolTip("Select a microphone or ASIO interface above, then map its inputs to six channels.");
+    audioEncodingForm->addRow(inputRoutingButton_);
+    connect(inputRoutingButton_, &QPushButton::clicked, this, &MainWindow::editInputRouting);
+#endif
     audioRedCheck_ = new QCheckBox("Packet-loss protection (RED, experimental)", this);
     audioRedCheck_->setObjectName("audioRedCheck");
     audioRedCheck_->setToolTip("Repeats the previous Opus packet when it fits. Roughly doubles audio bandwidth. "
@@ -2220,6 +2229,7 @@ void MainWindow::setupUI() {
         if (!enabled && audioSourceSelect_->currentData().toString() == "default-microphone")
             audioSourceSelect_->setCurrentIndex(audioSourceSelect_->findData("none"));
         microphoneMuteButton_->setEnabled(enabled);
+        updateAudioEncodingControls();
         refreshSelectedWindowPreview();
         savePersistedSettings();
     });
@@ -3223,6 +3233,7 @@ void MainWindow::refreshMicrophoneDevices(const QString &preferredDeviceId) {
             audioSourceSelect_->setCurrentIndex(audioSourceSelect_->findData("none"));
         if (microphoneMuteButton_) microphoneMuteButton_->setEnabled(false);
     }
+    if (inputRoutingButton_) updateAudioEncodingControls();
 }
 
 QString MainWindow::effectiveCodecValue() const {
@@ -3856,6 +3867,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         const QString microphoneDeviceId = microphoneDeviceSelect_
             ? microphoneDeviceSelect_->currentData().toString()
             : QString();
+        const auto microphoneMap = audio::parseInputMap(inputRoutes_.value(microphoneDeviceId).toString().toStdString());
         const float primaryAudioGain =
             static_cast<float>(primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100) / 100.0f;
         const float microphoneAudioGain =
@@ -3979,6 +3991,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                                            audioSourceValue,
                                            includeMicrophone,
                                            microphoneDeviceId,
+                                           microphoneMap,
                                            primaryAudioGain,
                                            microphoneAudioGain,
                                            audioLimiterEnabled,
@@ -4028,7 +4041,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                     core->setVideoConfig(config);
                     core->setAudioSourceMode(audioSourceModeFromUiValue(audioSourceValue));
                     core->setIncludeMicrophone(includeMicrophone);
-                    core->setMicrophoneDeviceId(microphoneDeviceId.toStdString());
+                    core->setMicrophoneDeviceId(microphoneDeviceId.toStdString(), microphoneMap);
                     core->setAudioMixConfig(primaryAudioGain, microphoneAudioGain, audioLimiterEnabled);
 
                     if (!core->setAudioEncodingConfig(audioBitrateKbps, audioChannels, pcmAudio, audioRed)) {
@@ -4703,11 +4716,119 @@ void MainWindow::updateOutputControls() {
     if (!isLive_) resetOperatorHealthUi();
 }
 
+void MainWindow::editInputRouting() {
+    const QString id = microphoneDeviceSelect_->currentData().toString();
+    if (id == "none" || !audioChannelsSelect_->isEnabled()) return;
+    QDialog panel(this);
+    panel.setWindowTitle("Six-channel input routing");
+    auto *grid = new QGridLayout(&panel);
+    auto *name = new QLabel(microphoneDeviceSelect_->currentText(), &panel);
+    name->setTextFormat(Qt::PlainText);
+    name->setWordWrap(true);
+    grid->addWidget(name, 0, 0, 1, 3);
+    grid->addWidget(new QLabel("Output"), 1, 0);
+    grid->addWidget(new QLabel("Device input"), 1, 1);
+    grid->addWidget(new QLabel("Input level"), 1, 2);
+    grid->setColumnMinimumWidth(2, 160);
+    const auto map = audio::parseInputMap(inputRoutes_.value(id).toString().toStdString());
+    std::array<QSpinBox *, 6> inputs{};
+    std::array<QProgressBar *, 6> levels{};
+    for (int i = 0; i < 6; ++i) {
+        auto *input = inputs[i] = new QSpinBox(&panel);
+        input->setObjectName(QString("inputSlot%1").arg(i + 1));
+        input->setRange(0, 256);
+        input->setSpecialValueText("None");
+        input->setValue(map ? int((*map)[i]) : i + 1);
+        installSpinWheelGuard(input);
+        auto *meter = levels[i] = new QProgressBar(&panel);
+        meter->setTextVisible(false);
+        meter->setRange(0, 60);
+        meter->setValue(0);
+        grid->addWidget(new QLabel(QString::number(i + 1)), i + 2, 0);
+        grid->addWidget(input, i + 2, 1);
+        grid->addWidget(meter, i + 2, 2);
+    }
+    auto *status = new QLabel("Missing inputs and None are silent. Preview stays on this PC.", &panel);
+    status->setWordWrap(true);
+    grid->addWidget(status, 8, 0, 1, 3);
+    auto *preview = new QPushButton("Start preview", &panel);
+    preview->setObjectName("previewInputs");
+    preview->setCheckable(true);
+    grid->addWidget(preview, 9, 0, 1, 3);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Reset, &panel);
+    grid->addWidget(buttons, 10, 0, 1, 3);
+    connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &panel, [&] {
+        for (size_t i = 0; i < inputs.size(); ++i) inputs[i]->setValue(int(i + 1));
+    });
+    connect(buttons, &QDialogButtonBox::accepted, &panel, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &panel, &QDialog::reject);
+
+    std::array<std::atomic<float>, 256> peaks{};
+    audio::WindowAudioCaptureCore monitor;
+    QTimer refresh;
+    connect(&refresh, &QTimer::timeout, &panel, [&] {
+        std::array<float, 256> samples{};
+        for (size_t i = 0; i < peaks.size(); ++i) samples[i] = peaks[i].exchange(0);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const int ch = inputs[i]->value();
+            const float peak = ch ? samples[ch - 1] : 0;
+            levels[i]->setValue(int(60 + 20 * std::log10(std::clamp(peak, .001f, 1.f))));
+        }
+        if (!monitor.IsCapturing()) {
+            preview->setChecked(false);
+            status->setText("Input disconnected or changed. Restart preview.");
+        }
+    });
+    connect(preview, &QPushButton::toggled, &panel, [&](bool on) {
+        if (!on) {
+            refresh.stop();
+            monitor.StopCapture();
+            preview->setText("Start preview");
+            for (auto &peak : peaks) peak = 0;
+            for (auto *meter : levels) meter->setValue(0);
+            return;
+        }
+        auto observe = [&peaks](audio::StreamChunk &&chunk) {
+            if (!chunk.channels) return;
+            for (size_t ch = 0; ch < std::min<size_t>(chunk.channels, peaks.size()); ++ch) {
+                float peak = 0;
+                for (size_t i = ch; i < chunk.samples.size(); i += chunk.channels)
+                    peak = std::max(peak, std::abs(chunk.samples[i]));
+                if (peak > peaks[ch].load()) peaks[ch].store(peak);
+            }
+        };
+        const auto result = id.isEmpty()
+            ? monitor.StartDefaultEndpointStreamCapture(audio::DefaultAudioEndpoint::MultimediaInput, observe)
+            : monitor.StartInputDeviceStreamCapture(id.toStdString(), observe);
+        if (!result.success) {
+            preview->setChecked(false);
+            status->setText(QString::fromStdString(result.error));
+            return;
+        }
+        status->setText(QString("%1 inputs at %2 Hz. Unavailable inputs are silent.")
+            .arg(result.channels).arg(result.sampleRate));
+        preview->setText("Stop preview");
+        refresh.start(80);
+    });
+    const int result = panel.exec();
+    monitor.StopCapture();
+    if (result != QDialog::Accepted) return;
+    QStringList selected;
+    for (const auto *input : inputs) selected << QString::number(input->value());
+    inputRoutes_.insert(id, selected.join(','));
+    savePersistedSettings();
+}
+
 void MainWindow::updateAudioEncodingControls() {
     if (!audioCodecSelect_ || !audioRedCheck_) return;
     const auto protocol = outputSelect_ ? outputSelect_->currentData().toString() : QString("vdo");
     const bool vdo = protocol == "vdo", aac = protocol == "srt" || protocol == "udp" || protocol == "rist" || protocol == "rtmp" || protocol.startsWith("rtsp");
     const bool multichannel = audioChannelsSelect_->currentData().toInt() == 6;
+    if (inputRoutingButton_) {
+        setFormRowVisible(audioEncodingForm_, inputRoutingButton_, multichannel && protocol != "chunkcast");
+        inputRoutingButton_->setEnabled(audioChannelsSelect_->isEnabled() &&
+            microphoneDeviceSelect_->currentData().toString() != "none");
+    }
     // Six-channel mode is Opus only: grey out PCM like RED, and fall back to Opus
     // if PCM was selected. The index change re-enters this slot with the new state.
     if (auto *codecModel = qobject_cast<QStandardItemModel *>(audioCodecSelect_->model())) {

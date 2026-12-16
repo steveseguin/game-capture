@@ -213,7 +213,7 @@ class VersusApp {
     void setIncludeMicrophone(bool enabled);
     void setMicrophoneMuted(bool muted);
     void muteBroadcast(bool muted);
-    void setMicrophoneDeviceId(const std::string &deviceId);
+    void setMicrophoneDeviceId(const std::string &deviceId, std::optional<audio::InputMap> map = std::nullopt);
     void setAudioMixConfig(float primaryGain, float additionalGain, bool limiterEnabled);
     // Configure the next capture session. Remote overrides never replace this baseline.
     bool setAudioEncodingConfig(int bitrateKbps, int channels, bool pcm = false, bool red = false);
@@ -317,6 +317,7 @@ class VersusApp {
         AudioSourceMode audioSourceMode = AudioSourceMode::SelectedWindow;
         bool includeMicrophone = false;
         std::string microphoneDeviceId;
+        std::optional<audio::InputMap> microphoneMap;
         std::string activeMicrophoneSourceName;
     };
     struct PendingRemoteCandidate {
@@ -944,6 +945,7 @@ class VersusApp {
     AudioSourceMode audioSourceMode_ = AudioSourceMode::SelectedWindow;
     bool includeMicrophone_ = false;
     std::string microphoneDeviceId_;
+    std::optional<audio::InputMap> microphoneMap_;
     std::string activeMicrophoneSourceName_ = "default-microphone";
     std::deque<float> additionalAudioBuffer_;
     uint32_t additionalAudioSampleRate_ = 0;

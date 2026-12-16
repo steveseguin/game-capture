@@ -223,7 +223,14 @@ set(VERSUS_PLATFORM_SOURCES
     src/audio/window_audio_capture_core.cpp
 )
 if(WIN32)
-    list(APPEND VERSUS_PLATFORM_SOURCES src/output/chunkcast.cpp src/output/chunkcast_wire.cpp)
+    # Only the two C ABI headers are used. Do not build the driver examples.
+    FetchContent_Declare(cwasio
+        URL https://codeload.github.com/s13n/cwASIO/zip/a7f1080f3b38df6cd750ffc042f883a24d17ad5d
+        URL_HASH SHA256=c74794376bd6c8a385b37a15c19e3bf4cf85a5045257adb1538ac3f2885c6373
+        SOURCE_SUBDIR headers-only)
+    FetchContent_MakeAvailable(cwasio)
+    set_source_files_properties(src/audio/asio_input.cpp PROPERTIES INCLUDE_DIRECTORIES "${cwasio_SOURCE_DIR}/src")
+    list(APPEND VERSUS_PLATFORM_SOURCES src/audio/asio_input.cpp src/output/chunkcast.cpp src/output/chunkcast_wire.cpp)
 endif()
 if(APPLE)
     include(cmake/x264-macos.cmake)
@@ -298,6 +305,10 @@ if(WIN32)
 endif()
 
 add_executable(game-capture WIN32 src/main.cpp ${VERSUS_COMMON_SOURCES} ${VERSUS_HEADERS} ${VERSUS_RESOURCES} ${APP_ICON_RC})
+if(WIN32)
+    qt_add_resources(game-capture cwasio_notice PREFIX "/licenses/cwASIO"
+        BASE "${cwasio_SOURCE_DIR}" FILES "${cwasio_SOURCE_DIR}/LICENSE")
+endif()
 
 set_target_properties(game-capture PROPERTIES AUTOMOC ON)
 

@@ -10,6 +10,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include "asio_input.h"
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
 #include <audiopolicy.h>
@@ -510,7 +511,9 @@ std::vector<AudioSessionInfo> WindowAudioCaptureCore::GetAudioSessions() {
 }
 
 std::vector<AudioDeviceInfo> WindowAudioCaptureCore::GetInputDevices() {
-    return EnumerateInputDevices();
+    auto devices = EnumerateInputDevices();
+    appendAsioInputs(devices);
+    return devices;
 }
 
 CaptureResult WindowAudioCaptureCore::StartCapture(uint32_t processId) {
@@ -561,6 +564,9 @@ CaptureResult WindowAudioCaptureCore::StartDefaultEndpointStreamCapture(DefaultA
 
 CaptureResult WindowAudioCaptureCore::StartInputDeviceStreamCapture(const std::string &deviceId, StreamCallback callback) {
     StopCapture();
+    if (deviceId.starts_with("asio:")) {
+        return startAsioInput(deviceId, std::move(callback), capturing_, captureThread_);
+    }
 
     {
         std::lock_guard<std::mutex> lock(callbackMutex_);

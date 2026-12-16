@@ -1,0 +1,214 @@
+#include "asio_input.h"
+#include "versus/audio/audio_format_converter.h"
+
+#include <Windows.h>
+#include <objbase.h>
+#include <cwASIO.h>
+#include <QSettings>
+#include <QUuid>
+#include <spdlog/spdlog.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <chrono>
+#include <future>
+#include <mutex>
+
+namespace versus::audio {
+
+void appendAsioInputs(std::vector<AudioDeviceInfo> &devices) {
+    // Discovery must not open the device or load arbitrary driver DLLs.
+    QSettings registry("HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO", QSettings::NativeFormat);
+    for (const auto &key : registry.childGroups()) {
+        const QUuid clsid(registry.value(key + "/CLSID").toString());
+        if (clsid.isNull()) continue;
+        AudioDeviceInfo device;
+        device.id = "asio:" + clsid.toString().toStdString();
+        device.name = "ASIO - " + registry.value(key + "/Description", key).toString().toStdString();
+        devices.push_back(std::move(device));
+    }
+}
+
+namespace {
+// ASIO provides no callback context. Only one driver can own these callbacks.
+// The real-time thread never waits for the UI, allocates or calls the encoder.
+struct Input {
+    static inline SRWLOCK lock = SRWLOCK_INIT;
+    static inline Input *active = nullptr;
+    static constexpr unsigned capacity = 8;
+    std::array<std::vector<float>, capacity> blocks;
+    std::array<int64_t, capacity> firstSampleTime{};
+    std::vector<cwASIOBufferInfo> buffers;
+    std::vector<AudioSampleFormat> formats;
+    std::vector<float> plane;
+    std::atomic<unsigned> read{0}, written{0};
+    std::atomic<bool> invalidated{false};
+    long frames = 0;
+    double rate = 0;
+    HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    cwASIODriver *driver = nullptr;
+    bool ownsBuffers = false, started = false;
+
+    ~Input() {
+        if (started) driver->lpVtbl->stop(driver);
+        AcquireSRWLockExclusive(&lock);
+        if (active == this) active = nullptr;
+        ReleaseSRWLockExclusive(&lock);
+        if (ownsBuffers) driver->lpVtbl->disposeBuffers(driver);
+        if (driver) driver->lpVtbl->release(driver);
+        if (ready) CloseHandle(ready);
+    }
+
+    void copyBlock(long index) {
+        const unsigned next = written.load(std::memory_order_relaxed);
+        if (next - read.load(std::memory_order_acquire) >= capacity) return;
+        // Use the callback clock, so queueing behind the encoder does not
+        // shift the A/V anchor. The driver's buffer contains past samples.
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        firstSampleTime[next % capacity] = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() / 100
+            - int64_t(frames * 10000000.0 / rate);
+        auto &samples = blocks[next % capacity];
+        for (size_t ch = 0; ch < buffers.size(); ++ch) {
+            const auto *src = static_cast<const uint8_t *>(buffers[ch].buffers[index]);
+            if (!convertInterleavedAudioToFloat(src, frames, formats[ch], plane)) return;
+            for (long i = 0; i < frames; ++i) samples[i * buffers.size() + ch] = plane[i];
+        }
+        written.store(next + 1, std::memory_order_release);
+        SetEvent(ready);
+    }
+
+    static void onBuffer(long index, cwASIOBool) {
+        if (index < 0 || index > 1 || !TryAcquireSRWLockExclusive(&lock)) return;
+        if (active) active->copyBlock(index);
+        ReleaseSRWLockExclusive(&lock);
+    }
+    static void rateChanged(double rate) {
+        AcquireSRWLockShared(&lock);
+        if (active && rate != active->rate) active->invalidated = true;
+        ReleaseSRWLockShared(&lock);
+    }
+    static long message(long selector, long value, void *, double *) {
+        if (selector == kAsioSelectorSupported)
+            return value == kAsioEngineVersion || value == kAsioResetRequest || value == kAsioBufferSizeChange;
+        if (selector == kAsioEngineVersion) return 2;
+        if (selector == kAsioResetRequest || selector == kAsioBufferSizeChange) {
+            rateChanged(0);
+            return 1;
+        }
+        return 0;
+    }
+    static inline const cwASIOCallbacks callbacks{onBuffer, rateChanged, message, nullptr};
+
+    std::string open(const CLSID &id) {
+        if (!ready || FAILED(CoCreateInstance(id, nullptr, CLSCTX_INPROC_SERVER, id,
+                                              reinterpret_cast<void **>(&driver))) || !driver)
+            return "ASIO driver unavailable";
+        const auto *api = driver->lpVtbl;
+        if (!api->init(driver, GetDesktopWindow())) return "ASIO initialization failed";
+        long channels = 0, outputs = 0, minimum = 0, maximum = 0, granularity = 0;
+        if (api->getChannels(driver, &channels, &outputs) != ASE_OK || channels < 1 || channels > 256 ||
+            api->getBufferSize(driver, &minimum, &maximum, &frames, &granularity) != ASE_OK ||
+            frames <= 0 || frames > 32768 || frames * channels > 1048576 ||
+            api->getSampleRate(driver, &rate) != ASE_OK || !std::isfinite(rate) || rate < 8000 || rate > 384000)
+            return "Unsupported ASIO input configuration";
+
+        for (long i = 0; i < channels; ++i) {
+            cwASIOChannelInfo info{};
+            info.channel = i;
+            info.isInput = ASIOTrue;
+            if (api->getChannelInfo(driver, &info) != ASE_OK) return "Cannot read ASIO channel format";
+            using E = AudioSampleEncoding;
+            switch (info.type) {
+                case ASIOSTFloat32LSB: formats.push_back({E::Float, 32, 32}); break;
+                case ASIOSTInt16LSB: formats.push_back({E::PcmSigned, 16, 16}); break;
+                case ASIOSTInt24LSB: formats.push_back({E::PcmSigned, 24, 24}); break;
+                case ASIOSTInt32LSB: formats.push_back({E::PcmSigned, 32, 32}); break;
+                default: return "Unsupported ASIO sample type. Use little-endian PCM16/24/32 or float32.";
+            }
+            buffers.push_back({ASIOTrue, i, {}});
+        }
+        for (auto &block : blocks) block.resize(frames * channels);
+        plane.resize(frames);
+        if (api->createBuffers(driver, buffers.data(), channels, frames, &callbacks) != ASE_OK)
+            return "ASIO input buffers unavailable";
+        ownsBuffers = true;
+        AcquireSRWLockExclusive(&lock);
+        active = this;
+        ReleaseSRWLockExclusive(&lock);
+        if (api->start(driver) != ASE_OK) return "ASIO driver could not start";
+        started = true;
+        return {};
+    }
+
+    void deliver(std::atomic<bool> &capturing, const WindowAudioCaptureCore::StreamCallback &callback) {
+        while (capturing && !invalidated) {
+            MsgWaitForMultipleObjects(1, &ready, FALSE, 20, QS_ALLINPUT);
+            MSG msg;
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            unsigned next = read.load(std::memory_order_relaxed);
+            while (capturing && !invalidated && next != written.load(std::memory_order_acquire)) {
+                StreamChunk chunk{blocks[next % capacity], uint32_t(std::lround(rate)), uint32_t(buffers.size()),
+                                  firstSampleTime[next % capacity]};
+                read.store(++next, std::memory_order_release);
+                callback(std::move(chunk));
+            }
+        }
+        if (invalidated) spdlog::warn("[Audio] ASIO format changed. Restart capture to reopen the input.");
+    }
+};
+} // namespace
+
+CaptureResult startAsioInput(const std::string &id, WindowAudioCaptureCore::StreamCallback callback,
+                             std::atomic<bool> &capturing, std::thread &worker) {
+    std::vector<AudioDeviceInfo> inputs;
+    appendAsioInputs(inputs);
+    if (!callback || std::none_of(inputs.begin(), inputs.end(), [&](const auto &d) { return d.id == id; }))
+        return {.error = "Selected ASIO device unavailable"};
+    const CLSID clsid = QUuid(QString::fromStdString(id.substr(5)));
+    std::promise<CaptureResult> started;
+    auto result = started.get_future();
+    capturing = true;
+    worker = std::thread([clsid, &capturing, callback = std::move(callback), started = std::move(started)]() mutable {
+        // Serialize the entire driver lifetime. Some drivers call the host
+        // during createBuffers or disposeBuffers, even outside start/stop.
+        static std::mutex driverLifetime;
+        std::unique_lock session(driverLifetime, std::try_to_lock);
+        if (!session.owns_lock()) {
+            capturing = false;
+            started.set_value({.error = "An ASIO input is already open"});
+            return;
+        }
+        const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        if (FAILED(hr)) {
+            capturing = false;
+            started.set_value({.error = "Cannot initialize ASIO apartment"});
+            return;
+        }
+        bool reported = false;
+        try {
+            Input input;
+            const auto error = input.open(clsid);
+            if (!error.empty()) {
+                capturing = false;
+                started.set_value({.error = error});
+            } else {
+                started.set_value({true, false, uint32_t(std::lround(input.rate)), uint32_t(input.buffers.size()), {}});
+                reported = true;
+                input.deliver(capturing, callback);
+            }
+        } catch (const std::exception &e) {
+            if (!reported) started.set_value({.error = e.what()});
+            else spdlog::error("[Audio] ASIO capture stopped: {}", e.what());
+        }
+        capturing = false;
+        CoUninitialize();
+    });
+    auto opened = result.get();
+    if (!opened.success) worker.join();
+    return opened;
+}
+} // namespace versus::audio

@@ -1373,9 +1373,10 @@ void VersusApp::setMicrophoneMuted(bool muted) {
     }
 }
 
-void VersusApp::setMicrophoneDeviceId(const std::string &deviceId) {
+void VersusApp::setMicrophoneDeviceId(const std::string &deviceId, std::optional<audio::InputMap> map) {
     std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
     microphoneDeviceId_ = deviceId == "none" ? std::string() : deviceId;
+    microphoneMap_ = deviceId == "none" ? std::nullopt : map;
     if (deviceId == "none") {
         includeMicrophone_ = false;
         if (audioSourceMode_ == AudioSourceMode::DefaultMicrophone) audioSourceMode_ = AudioSourceMode::None;
@@ -3023,7 +3024,9 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                                      const char *role) {
         // Gate the microphone before either primary or additional routing, so
         // live mute also covers fallback-to-primary without muting game audio.
-        const auto gatedCallback = [this, callback](audio::StreamChunk &&chunk) {
+        const auto map = audioOutputChannels_.load() == 6 ? lifecycleState.microphoneMap : std::nullopt;
+        const auto gatedCallback = [this, callback, map](audio::StreamChunk &&chunk) {
+            if (map) audio::routeInputChannels(chunk, *map);
             if (microphoneMuted_.load(std::memory_order_relaxed))
                 std::fill(chunk.samples.begin(), chunk.samples.end(), 0.0f);
             callback(std::move(chunk));
@@ -3058,6 +3061,10 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                          micResult.sampleRate,
                          micResult.channels,
                          micResult.usingProcessLoopback);
+            if (map && *std::max_element(map->begin(), map->end()) > micResult.channels) {
+                emitRuntimeEvent("Some routed inputs are unavailable. Their output channels will be silent.", false);
+                spdlog::warn("[Audio] Requested inputs beyond device channel count {} are silent", micResult.channels);
+            }
             warnIfConverted(activeSource, micResult);
             return true;
         }
@@ -9111,6 +9118,7 @@ VersusApp::LifecycleStateSnapshot VersusApp::lifecycleStateSnapshot() const {
     snapshot.audioSourceMode = audioSourceMode_;
     snapshot.includeMicrophone = includeMicrophone_;
     snapshot.microphoneDeviceId = microphoneDeviceId_;
+    snapshot.microphoneMap = microphoneMap_;
     snapshot.activeMicrophoneSourceName = activeMicrophoneSourceName_;
     return snapshot;
 }

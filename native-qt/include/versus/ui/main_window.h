@@ -183,6 +183,7 @@ class MainWindow : public QMainWindow {
     QCheckBox *audioRedCheck_ = nullptr;
     QLabel *audioEncodingNote_ = nullptr;
     void updateAudioEncodingControls();
+    void editInputRouting();
     output::Config outputConfigFromUi() const;
     void switchOutputProtocol();
     void updateOutputControls();
@@ -219,6 +220,8 @@ class MainWindow : public QMainWindow {
     QByteArray lastSavedOutputProfiles_;
 #endif
     QComboBox *audioChannelsSelect_ = nullptr;
+    QPushButton *inputRoutingButton_ = nullptr;
+    QVariantMap inputRoutes_;
     QCheckBox *includeMicrophoneCheck_ = nullptr;
     QComboBox *microphoneDeviceSelect_ = nullptr;
     QPushButton *microphoneMuteButton_ = nullptr;

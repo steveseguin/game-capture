@@ -39,11 +39,24 @@ Camera mode starts with **No microphone**. Select an input in the main microphon
 - **Opus bitrate:** 6–510 kbps across both channels, excluding network overhead. Very low bitrates severely reduce fidelity and stereo separation. An authorized director can temporarily override the bitrate; releasing that override restores your selection.
 - **PCM (experimental):** uncompressed signed 16-bit audio, 48 kHz mono (768 kbps) or 32 kHz stereo (1,024 kbps), excluding overhead. Stereo is filtered and resampled from the 48 kHz mix to match VDO.Ninja's PCM viewer negotiation. Bitrate is fixed by the format. Use the generated viewer link in Chrome; receivers that select Opus receive an Opus fallback. Select Opus for Firefox: the PCM viewer link is not supported there. A remote bitrate override affects that fallback only.
 - **RED (experimental, Opus only):** sends the preceding audio packet alongside the current packet when the receiver selects RED. This roughly doubles audio bandwidth and can recover isolated packet loss. It does not repair clipping, capture glitches, or long outages. Receivers that decline RED get plain Opus. PCM+RED is not enabled because the current VDO.Ninja PCM viewer path does not negotiate it.
-- **Channels:** mono or stereo. The unreleased six-channel candidate also offers **6 channels (experimental)**; see [six-channel status and validation](six-channel-audio-2026-10-20.md). If Windows rejects six-channel app audio capture, Game Capture retries stereo and reports the fallback. The stream keeps its six-channel layout, with this source occupying the front left/right channels and its other channels silent.
+- **Channels:** mono, stereo or **6 channels (experimental)**. See [six-channel status and validation](six-channel-audio-2026-10-20.md). If Windows rejects six-channel app audio capture, Game Capture retries stereo and reports the fallback. The stream keeps its six-channel layout, with this source occupying the front left/right channels and its other channels silent.
 
 For headless publishing, use `--audio-bitrate-kbps=128 --audio-channels=mono` (or `stereo`, or the experimental `6`), or `--audio-codec=pcm`. Six-channel mode requires Opus. VDO.Ninja Opus enables RED by default; `--no-audio-red` disables it and `--audio-red` explicitly enables it. Combining PCM, six channels, or an external output with explicit `--audio-red` is rejected. External outputs do not enable RED automatically. GUI publishing uses saved settings.
 
 Use the app's generated share link to preserve the selected channel mode in browser playback. Its `stereo` parameter configures the receiver; `ab=510` allows the receiver to accept the supported bitrate range, while the publisher sends at your selected bitrate. Older links may play stereo streams as mono.
+
+### Route a Windows audio interface to six channels
+
+In the Windows candidate, select one **Microphone / Input** device. Shared Windows inputs use the channel count shown in Windows Sound settings. **ASIO** entries open the installed driver directly at its current rate and preferred buffer size. Listing the devices leaves them closed. To send only the interface, choose **Selected microphone/input** under **Audio Source**.
+
+1. Open **Show advanced settings → Audio encoding** and select **6 channels (experimental)**.
+2. Open **Route inputs and check levels**. Each row sends one device input to one output. Select zero (**None**) for silence. You can use the same input on more than one row.
+3. Click **Start preview** to see the detected input count, sample rate and six local peak meters. Check one input at a time before going live. Missing inputs are silent. Preview meters show the interface before stream gain and mute.
+4. Click **OK** to save this device's routing. Switching to stereo leaves the six-channel map saved. Game or system audio mixes separately.
+
+For headless use, find the device ID with `--list-sources=audio-inputs`. Add `--audio-source=none --microphone-device="<device ID>" --audio-channels=6 --microphone-map=7,8,1,2,3,4` to your publishing command. This puts inputs 7 and 8 on the first two channels and inputs 1 through 4 on the remaining channels. The six comma-separated numbers each accept 0 through 256. Omitting the map keeps the original channel order.
+
+ASIO input is experimental. It uses the [cwASIO](https://github.com/s13n/cwASIO/tree/a7f1080f3b38df6cd750ffc042f883a24d17ad5d) interface headers and supports little-endian 16-, 24- and 32-bit integer or 32-bit float inputs. A registered driver may be listed while its hardware is unplugged. Stop and restart capture after a driver reset or sample rate change. An unavailable selected device stays off.
 
 ## Additional output destinations
 
