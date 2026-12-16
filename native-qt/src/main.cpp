@@ -1073,6 +1073,9 @@ int main(int argc, char *argv[]) {
 
     if (headless) {
         // Headless mode - auto-configure and start streaming
+        if (freshFrames && outputConfig.protocol == versus::output::Protocol::Chunkcast && outputConfig.audioOnly) {
+            spdlog::warn("--fresh-frames applies only to video and is ignored with --chunkcast-audio-only");
+        }
         if (outputConfig.protocol == versus::output::Protocol::Chunkcast) {
             spdlog::info("[Headless] Starting Chunkcast source={} audioOnly={} audioSource={} includeMicrophone={}",
                          videoSourceArg, outputConfig.audioOnly, audioSourceArg, includeMicrophone);
