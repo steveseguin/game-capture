@@ -32,7 +32,7 @@ public:
     ~Broadcast();
     QString publishUrl(const QString &relay) const;
     QString watchUrl(const QString &relay, const QString &watch) const;
-    QByteArray startSegment(const QByteArray &init, bool audioOnly, bool hasAudio);
+    QByteArray startSegment(const QByteArray &init, bool audioOnly, bool hasAudio, qsizetype relayResumeBytes);
     SignedChunk sign(const QByteArray &data, bool keyframe);
     qint64 segment() const { return segment_; }
     const QString &mime() const { return mime_; }

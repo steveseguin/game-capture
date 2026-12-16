@@ -32,7 +32,7 @@ constexpr int maxPeers = 5;
 constexpr size_t maxBuffered = 4 * 1024 * 1024;
 constexpr qsizetype maxUnsentBytes = 16 * 1024 * 1024;
 constexpr auto repairWindow = 2500ms;
-constexpr qsizetype maxRepairBytes = 32 * 1024 * 1024;
+constexpr qsizetype relayReplayBytesPerSecond = 28 * 1024 * 1024;
 
 void send(rtc::Channel &channel, const QByteArray &bytes) {
     // false means the transport queued the message, not a send error.
@@ -201,6 +201,13 @@ struct Chunkcast::Impl {
     qsizetype cacheBytes = 0;
     std::deque<SignedChunk> repairTail;
     qsizetype repairTailBytes = 0;
+    struct RelayResume {
+        QJsonObject marker;
+        quint32 next;
+        Clock::time_point due;
+    };
+    std::map<QString, RelayResume> resumes;
+    bool relayLiveDuringResume = false;
     Audio audio;
     Clock::time_point lastKeyframe{}, heartbeat{}, connected{}, lastFeedback{};
     bool relayActive = false, live = false;
@@ -224,6 +231,16 @@ struct Chunkcast::Impl {
         if (cache.empty() || sequence < cache.front().sequence || sequence > cache.back().sequence) return nullptr;
         return &cache[sequence - cache.front().sequence];
     }
+    auto historyWindow() const { return extendedRecovery ? 4500ms : repairWindow; }
+    qsizetype historyLimit() const { return (extendedRecovery ? 56 : 32) * 1024 * 1024; }
+    const SignedChunk *retained(quint32 sequence, Clock::time_point now, std::chrono::milliseconds window) const {
+        if (const auto pair = cached(sequence)) return pair;
+        if (repairTail.empty() || sequence < repairTail.front().sequence) return nullptr;
+        const auto index = sequence - repairTail.front().sequence;
+        if (index >= repairTail.size() || repairTail[index].sequence != sequence ||
+            now - repairTail[index].signedAt >= window) return nullptr;
+        return &repairTail[index];
+    }
     bool canResume(quint32 next) const {
         // A signed resume names the next missing chunk. One past the cache
         // means the viewer is current and needs no historical media.
@@ -244,13 +261,56 @@ struct Chunkcast::Impl {
         ++state.relayFrames;
     }
 
+    // Keep one cursor per recovering viewer. Between signed pairs, release
+    // the relay target so live media can still reach the other subscribers.
+    void pumpResumes() {
+        const auto now = Clock::now();
+        for (auto it = resumes.begin(); it != resumes.end();) {
+            const auto current = it++;
+            auto &job = current->second;
+            if (job.due > now) continue;
+            auto pair = retained(job.next, now, historyWindow());
+            if (!pair) {
+                job.next = startup();
+                pair = cached(job.next);
+                keyframe();
+            }
+            const auto queued = socket->bufferedAmount();
+            if (pair && queued && queued + size_t(pair->size()) > size_t(maxFragment)) continue;
+            job.marker["action"] = "start";
+            signalRelay(job.marker);
+            if (pair) {
+                relayFrame(pair->signature);
+                relayFrame(pair->media);
+                ++job.next;
+            }
+            const bool more = pair && job.next <= cache.back().sequence;
+            job.marker["action"] = more ? "pause" : "end";
+            signalRelay(job.marker);
+            if (more) {
+                constexpr auto second = std::chrono::duration_cast<Clock::duration>(1s);
+                job.due = Clock::now() + second * pair->size() / relayReplayBytesPerSecond;
+            } else {
+                resumes.erase(current);
+            }
+        }
+    }
+
     void replayRelay(const QJsonObject &message) {
         const auto target = message["replayTargetPeerId"].toString();
         const bool replay = !relayActive || !target.isEmpty();
+        const bool firstSubscriber = !relayActive && message["activeRelaySeeders"].toInt() == 1;
         relayActive = message["demand"].toBool();
+        if (!relayActive) resumes.clear();
         if (!relayActive || !replay || !base) return;
+        relayLiveDuringResume = !firstSubscriber;
         QJsonObject mark{{"type", "relay-ingest-replay"}, {"targetPeerId", target},
                          {"replayId", QUuid::createUuid().toString(QUuid::WithoutBraces)}, {"action", "start"}};
+        const bool leased = !target.isEmpty() && message["replayLease"].toInteger() > 0;
+        if (leased) {
+            mark["replayLease"] = message["replayLease"];
+            resumes.erase(target);
+        }
         if (!target.isEmpty()) signalRelay(mark);
         relayFrame(header);
         relayFrame(base->signature);
@@ -258,7 +318,18 @@ struct Chunkcast::Impl {
         auto first = startup();
         const auto from = message["replayFromSequence"].toInteger(-1);
         if (message["replayBaseOnly"].toBool() && message["replaySegmentId"].toInteger() == identity->segment()
-            && from > 0 && from <= UINT32_MAX && canResume(quint32(from))) first = quint32(from);
+            && from > 0 && from <= UINT32_MAX) {
+            const auto next = quint32(from);
+            const auto now = Clock::now();
+            if (leased && retained(next, now, historyWindow())) {
+                mark["action"] = "pause";
+                signalRelay(mark);
+                resumes.emplace(target, RelayResume{mark, next, now});
+                return;
+            }
+            // Older relays only understand a single uninterrupted replay.
+            if (canResume(next)) first = next;
+        }
         for (const auto &pair : cache) {
             if (pair.sequence < first) continue;
             relayFrame(pair.signature);
@@ -341,6 +412,7 @@ struct Chunkcast::Impl {
             std::erase_if(peers, [&](const auto &entry) { return !assigned.contains(entry.first); });
         } else if (type == "peer-left") {
             const auto id = msg["peerId"].toString();
+            resumes.erase(id);
             assigned.erase(id);
             peers.erase(id);
         } else if (type == "relay-ingest") {
@@ -372,14 +444,7 @@ struct Chunkcast::Impl {
         std::array<const SignedChunk *, 16> pairs{};
         size_t queued = peer.channel->bufferedAmount() + 22; // Include the result frame.
         for (quint32 n = 0; n <= last - first; ++n) {
-            const auto sequence = first + n;
-            auto pair = cached(sequence);
-            if (!pair && !repairTail.empty() && sequence >= repairTail.front().sequence) {
-                const auto index = sequence - repairTail.front().sequence;
-                if (index < repairTail.size() && repairTail[index].sequence == sequence &&
-                    peer.lastRepair - repairTail[index].signedAt < repairWindow)
-                    pair = &repairTail[index];
-            }
+            const auto pair = retained(first + n, peer.lastRepair, repairWindow);
             if (!pair) {
                 spdlog::debug("[Chunkcast] Repair range unavailable in history");
                 return reply(false);
@@ -502,7 +567,7 @@ struct Chunkcast::Impl {
     void publish(const QByteArray &payload, bool key) {
         if (!base) {
             if (!key || init.isEmpty()) { keyframe(); return; }
-            header = identity->startSegment(init, audioOnly, hasAudio);
+            header = identity->startSegment(init, audioOnly, hasAudio, historyLimit());
             base = identity->sign(init, false);
             if (relayActive) {
                 relayFrame(header);
@@ -511,7 +576,7 @@ struct Chunkcast::Impl {
             }
         }
         auto pair = identity->sign(payload, key);
-        if (relayActive) {
+        if (relayActive && (resumes.empty() || relayLiveDuringResume)) {
             relayFrame(pair.signature);
             relayFrame(pair.media);
         }
@@ -522,17 +587,16 @@ struct Chunkcast::Impl {
                 for (auto &[id, peer] : peers) peer->retainUnsent(cache.front());
             }
             cacheBytes -= cache.front().size();
-            // Only explicit repairs use this shared prefix. Keep the existing
-            // startup, unsent and relay replay limits independent.
-            if (cache.size() <= 160 && cache.back().signedAt - cache.front().signedAt < repairWindow) {
+            // Exact repairs and relay resumes share history outside the startup cache.
+            if (cache.size() <= 160 && cache.back().signedAt - cache.front().signedAt < historyWindow()) {
                 repairTailBytes += cache.front().size();
                 repairTail.push_back(std::move(cache.front()));
             }
             cache.pop_front();
         }
         while (!repairTail.empty() && (repairTail.size() + cache.size() > 160 ||
-               repairTailBytes + cacheBytes > maxRepairBytes ||
-               cache.back().signedAt - repairTail.front().signedAt >= repairWindow)) {
+               repairTailBytes + cacheBytes > historyLimit() ||
+               cache.back().signedAt - repairTail.front().signedAt >= historyWindow())) {
             repairTailBytes -= repairTail.front().size();
             repairTail.pop_front();
         }
@@ -584,6 +648,8 @@ struct Chunkcast::Impl {
         assigned.clear();
         peerId.clear();
         epoch = 0;
+        resumes.clear();
+        relayLiveDuringResume = false;
         relayActive = live = false;
         header.clear();
         base.reset();
@@ -631,6 +697,7 @@ struct Chunkcast::Impl {
                                 heartbeat = Clock::now();
                             }
                             pumpPeers();
+                            pumpResumes();
                         }
                         pumpMedia();
                         // A short-lived welcome must not reset the retry budget.

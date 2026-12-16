@@ -98,7 +98,7 @@ QString Broadcast::watchUrl(const QString &relay, const QString &watch) const {
         escape(key_->publicKey) + "&alg=" + algorithm + "&sid=" + stream_;
 }
 
-QByteArray Broadcast::startSegment(const QByteArray &init, bool audioOnly, bool hasAudio) {
+QByteArray Broadcast::startSegment(const QByteArray &init, bool audioOnly, bool hasAudio, qsizetype relayResumeBytes) {
     if (audioOnly) {
         mime_ = "audio/webm;codecs=opus";
     } else {
@@ -115,7 +115,8 @@ QByteArray Broadcast::startSegment(const QByteArray &init, bool audioOnly, bool 
                           {"streamId", stream_}, {"segmentId", segment_}};
     // The version 1 header retains the original name even for ISO BMFF.
     return jsonFrame(Header, {{"type", "chunkcast-webm"}, {"version", 1}, {"room", room_}, {"streamId", stream_},
-        {"mimeType", mime_}, {"timestamp", segment_}, {"hasVideo", !audioOnly}, {"hasAudio", hasAudio}, {"signature", signature}});
+        {"mimeType", mime_}, {"timestamp", segment_}, {"hasVideo", !audioOnly}, {"hasAudio", hasAudio},
+        {"relayResumeBytes", relayResumeBytes}, {"signature", signature}});
 }
 
 SignedChunk Broadcast::sign(const QByteArray &data, bool keyframe) {
