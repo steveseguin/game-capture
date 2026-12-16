@@ -562,10 +562,11 @@ CaptureResult WindowAudioCaptureCore::StartDefaultEndpointStreamCapture(DefaultA
     return result;
 }
 
-CaptureResult WindowAudioCaptureCore::StartInputDeviceStreamCapture(const std::string &deviceId, StreamCallback callback) {
+CaptureResult WindowAudioCaptureCore::StartInputDeviceStreamCapture(const std::string &deviceId, StreamCallback callback,
+                                                                      InputStatusCallback status) {
     StopCapture();
     if (deviceId.starts_with("asio:")) {
-        return startAsioInput(deviceId, std::move(callback), capturing_, captureThread_);
+        return startAsioInput(deviceId, std::move(callback), capturing_, captureThread_, std::move(status));
     }
 
     {
@@ -1346,7 +1347,7 @@ CaptureResult WindowAudioCaptureCore::StartDefaultEndpointStreamCapture(DefaultA
     return {false, false, 0, 0, "Audio capture is only supported on Windows"};
 }
 
-CaptureResult WindowAudioCaptureCore::StartInputDeviceStreamCapture(const std::string &, StreamCallback) {
+CaptureResult WindowAudioCaptureCore::StartInputDeviceStreamCapture(const std::string &, StreamCallback, InputStatusCallback) {
     return {false, false, 0, 0, "Audio capture is only supported on Windows"};
 }
 

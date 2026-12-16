@@ -15,7 +15,7 @@ def named(window, suffix):
                 (c.element_info.automation_id or '').endswith('.' + suffix))
 
 
-def run(exe, root, device, expect_signal):
+def run(exe, root, device, expect_signal, expect_silence):
     ini = root / 'VDO.Ninja' / 'Game Capture.ini'
     ini.parent.mkdir(parents=True)
     ini.write_text('[ui]\nadvancedVisible=true\nminimizeToTrayOnClose=false\n'
@@ -49,6 +49,22 @@ def run(exe, root, device, expect_signal):
                 status = next((s for s in labels if ' inputs at ' in s), None)
                 assert status and preview.window_text() == 'Stop preview', labels
                 print(status)
+                if device['id'].startswith('asio:'):
+                    def names():
+                        return [named(panel, 'driverInput%d' % i).window_text() for i in range(1, 7)]
+                    titles = names()
+                    assert titles[0] == titles[5] and titles[1] == titles[4] and titles[2:4] == ['None', 'None'], titles
+                    assert all(t and t not in ('None', 'Start preview', 'Unavailable') for t in titles[:2])
+                    controls[0].SetValue(256)
+                    assert names()[0] == 'Unavailable'
+                    controls[0].SetValue(route[0])
+                    assert names() == titles
+                    print('Driver channels', ascii(titles))
+                if expect_silence:
+                    time.sleep(2)
+                    message = named(panel, 'inputPreviewStatus').window_text()
+                    assert 'No signal' in message, message
+                    print('Silent input warning', ascii(message))
                 if expect_signal:
                     meters = panel.descendants(control_type='ProgressBar')
                     assert len(meters) == 6
@@ -86,10 +102,12 @@ if __name__ == '__main__':
     parser.add_argument('--device', required=True, help='Exact name from --list-sources=audio-inputs')
     parser.add_argument('--expect-signal', action='store_true',
                         help='Require active inputs 1 and 2 and verify all six preview meters')
+    parser.add_argument('--expect-silence', action='store_true',
+                        help='Check the quiet-input warning with a silent ASIO device')
     args = parser.parse_args()
     exe = args.publisher.resolve()
     assert (exe.parent / 'platforms/qwindows.dll').is_file()
     listing = json.loads(subprocess.check_output([exe, '--list-sources=audio-inputs'], timeout=10))
     matches = [d for d in listing['sources'] if d['name'] == args.device]
     assert len(matches) == 1, 'Expected one matching device'
-    run(exe, args.reports.resolve() / uuid.uuid4().hex, matches[0], args.expect_signal)
+    run(exe, args.reports.resolve() / uuid.uuid4().hex, matches[0], args.expect_signal, args.expect_silence)

@@ -332,7 +332,7 @@ CaptureResult WindowAudioCaptureCore::StartDefaultEndpointStreamCapture(DefaultA
     if (!result.success) mac_->stop();
     return result;
 }
-CaptureResult WindowAudioCaptureCore::StartInputDeviceStreamCapture(const std::string &id, StreamCallback callback) {
+CaptureResult WindowAudioCaptureCore::StartInputDeviceStreamCapture(const std::string &id, StreamCallback callback, InputStatusCallback) {
     StopCapture();
     return mac_->input.start(id, std::move(callback));
 }

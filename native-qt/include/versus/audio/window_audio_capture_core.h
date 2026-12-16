@@ -45,7 +45,13 @@ struct CaptureResult {
     uint32_t sampleRate = 48000;
     uint32_t channels = 2;
     std::string error;
+    std::vector<std::string> inputNames;
 };
+
+enum class InputState { Reopening, Reopened, Stalled, Resumed, Failed };
+// Sent on the capture worker, outside the driver's real-time callback.
+// Reopened carries the new format and hardware input labels.
+using InputStatusCallback = std::function<void(InputState, const CaptureResult &)>;
 
 struct StreamChunk {
     std::vector<float> samples;
@@ -78,7 +84,8 @@ class WindowAudioCaptureCore {
     CaptureResult StartStreamCapture(uint32_t processId, StreamCallback callback, uint32_t channels = 2);
     CaptureResult StartDefaultEndpointCapture(DefaultAudioEndpoint endpoint);
     CaptureResult StartDefaultEndpointStreamCapture(DefaultAudioEndpoint endpoint, StreamCallback callback);
-    CaptureResult StartInputDeviceStreamCapture(const std::string &deviceId, StreamCallback callback);
+    CaptureResult StartInputDeviceStreamCapture(const std::string &deviceId, StreamCallback callback,
+                                                InputStatusCallback status = {});
     void StopCapture();
 
     std::vector<float> DrainAudioBuffer();

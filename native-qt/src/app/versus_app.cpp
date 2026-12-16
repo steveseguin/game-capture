@@ -3034,7 +3034,35 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         const std::string requestedLabel = resolveMicrophoneLabel();
         audio::CaptureResult micResult;
         if (!microphoneDeviceId.empty()) {
-            micResult = microphoneAudioCapture_.StartInputDeviceStreamCapture(microphoneDeviceId, gatedCallback);
+            auto onStatus = [this, map, setActiveMicrophoneSource](audio::InputState state,
+                                                                  const audio::CaptureResult &format) {
+                std::string message;
+                switch (state) {
+                    case audio::InputState::Reopening:
+                        message = "ASIO reset. Reopening the selected input.";
+                        break;
+                    case audio::InputState::Reopened:
+                        message = "ASIO reopened at " + std::to_string(format.sampleRate) + " Hz with " +
+                                  std::to_string(format.channels) + " inputs.";
+                        if (map && *std::max_element(map->begin(), map->end()) > format.channels)
+                            message += " Unavailable inputs are silent.";
+                        break;
+                    case audio::InputState::Stalled:
+                        message = "ASIO stopped sending audio. Check the interface and its clock.";
+                        break;
+                    case audio::InputState::Resumed:
+                        message = "ASIO audio resumed.";
+                        break;
+                    case audio::InputState::Failed:
+                        setActiveMicrophoneSource("none");
+                        message = "ASIO input could not reopen. Microphone audio is off. Reconnect and restart capture.";
+                        break;
+                }
+                spdlog::info("[Audio] {}", message);
+                emitRuntimeEvent(message, false);
+            };
+            micResult = microphoneAudioCapture_.StartInputDeviceStreamCapture(
+                microphoneDeviceId, gatedCallback, std::move(onStatus));
             if (!micResult.success) {
                 spdlog::warn("[Audio] {} microphone capture device='{}' failed: {}; selected input remains off",
                              role,

@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <chrono>
+#include <cstring>
 #include <future>
 #include <mutex>
 
@@ -47,6 +48,7 @@ struct Input {
     std::vector<cwASIOBufferInfo> buffers;
     std::vector<AudioSampleFormat> formats;
     std::vector<float> plane;
+    std::vector<std::string> names;
     std::atomic<unsigned> read{0}, written{0};
     std::atomic<bool> invalidated{false};
     uint64_t received = 0, dropped = 0;
@@ -96,7 +98,10 @@ struct Input {
     }
     static void rateChanged(double rate) {
         AcquireSRWLockShared(&lock);
-        if (active && rate != active->rate) active->invalidated = true;
+        if (active && rate != active->rate) {
+            active->invalidated = true;
+            SetEvent(active->ready);
+        }
         ReleaseSRWLockShared(&lock);
     }
     static long message(long selector, long value, void *, double *) {
@@ -137,6 +142,8 @@ struct Input {
                 case ASIOSTInt32LSB: formats.push_back({E::PcmSigned, 32, 32}); break;
                 default: return "Unsupported ASIO sample type. Use little-endian PCM16/24/32 or float32.";
             }
+            const auto length = strnlen(info.name, sizeof(info.name));
+            names.push_back(QString::fromLocal8Bit(info.name, length).simplified().toStdString());
             buffers.push_back({ASIOTrue, i, {}});
         }
         for (auto &block : blocks) block.resize(frames * channels);
@@ -153,7 +160,16 @@ struct Input {
         return {};
     }
 
-    void deliver(std::atomic<bool> &capturing, const WindowAudioCaptureCore::StreamCallback &callback) {
+    CaptureResult format() const {
+        return {true, false, uint32_t(std::lround(rate)), uint32_t(buffers.size()), {}, names};
+    }
+
+    void deliver(std::atomic<bool> &capturing, const WindowAudioCaptureCore::StreamCallback &callback,
+                 const InputStatusCallback &status) {
+        using Clock = std::chrono::steady_clock;
+        auto lastBlock = Clock::now();
+        const auto timeout = std::chrono::milliseconds(std::max(2000L, long(3000.0 * frames / rate)));
+        bool stalled = false;
         while (capturing && !invalidated) {
             MsgWaitForMultipleObjects(1, &ready, FALSE, 20, QS_ALLINPUT);
             MSG msg;
@@ -162,6 +178,14 @@ struct Input {
                 DispatchMessageW(&msg);
             }
             unsigned next = read.load(std::memory_order_relaxed);
+            if (next != written.load(std::memory_order_acquire)) {
+                lastBlock = Clock::now();
+                if (stalled && status) status(InputState::Resumed, {});
+                stalled = false;
+            } else if (!stalled && Clock::now() - lastBlock > timeout && capturing && !invalidated) {
+                stalled = true;
+                if (status) status(InputState::Stalled, {});
+            }
             while (capturing && !invalidated && next != written.load(std::memory_order_acquire)) {
                 StreamChunk chunk{blocks[next % capacity], uint32_t(std::lround(rate)), uint32_t(buffers.size()),
                                   firstSampleTime[next % capacity]};
@@ -169,13 +193,13 @@ struct Input {
                 callback(std::move(chunk));
             }
         }
-        if (invalidated) spdlog::warn("[Audio] ASIO format changed. Restart capture to reopen the input.");
+        if (invalidated) spdlog::warn("[Audio] ASIO driver requested reset or changed format");
     }
 };
 } // namespace
 
 CaptureResult startAsioInput(const std::string &id, WindowAudioCaptureCore::StreamCallback callback,
-                             std::atomic<bool> &capturing, std::thread &worker) {
+                             std::atomic<bool> &capturing, std::thread &worker, InputStatusCallback status) {
     std::vector<AudioDeviceInfo> inputs;
     appendAsioInputs(inputs);
     if (!callback || std::none_of(inputs.begin(), inputs.end(), [&](const auto &d) { return d.id == id; }))
@@ -184,7 +208,8 @@ CaptureResult startAsioInput(const std::string &id, WindowAudioCaptureCore::Stre
     std::promise<CaptureResult> started;
     auto result = started.get_future();
     capturing = true;
-    worker = std::thread([clsid, &capturing, callback = std::move(callback), started = std::move(started)]() mutable {
+    worker = std::thread([clsid, &capturing, callback = std::move(callback), status = std::move(status),
+                          started = std::move(started)]() mutable {
         // Serialize the entire driver lifetime. Some drivers call the host
         // during createBuffers or disposeBuffers, even outside start/stop.
         static std::mutex driverLifetime;
@@ -202,15 +227,46 @@ CaptureResult startAsioInput(const std::string &id, WindowAudioCaptureCore::Stre
         }
         bool reported = false;
         try {
-            Input input;
-            const auto error = input.open(clsid);
-            if (!error.empty()) {
-                capturing = false;
-                started.set_value({.error = error});
-            } else {
-                started.set_value({true, false, uint32_t(std::lround(input.rate)), uint32_t(input.buffers.size()), {}});
-                reported = true;
-                input.deliver(capturing, callback);
+            // Recreate the same driver only after its old buffers, COM instance
+            // and callbacks have been released on this apartment. A reset loop
+            // must not spin forever or hold up a user-initiated stop.
+            unsigned retries = 0;
+            while (capturing || !reported) {
+                if (reported) {
+                    if (retries == 0 && status) status(InputState::Reopening, {});
+                    if (retries >= 6) {
+                        if (status) status(InputState::Failed, {});
+                        break;
+                    }
+                    // The old driver is already gone. Only back off if the
+                    // immediate attempt failed or the device keeps resetting.
+                    const unsigned ticks = retries ? (5u << (retries - 1)) : 0;
+                    for (unsigned i = 0; capturing && i < ticks; ++i)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    if (!capturing) break;
+                    ++retries;
+                }
+                Input input;
+                const auto error = input.open(clsid);
+                if (!error.empty()) {
+                    if (!reported) {
+                        capturing = false;
+                        started.set_value({.error = error});
+                        break;
+                    }
+                    spdlog::warn("[Audio] ASIO reopen attempt {} failed: {}", retries, error);
+                    continue;
+                }
+                if (!reported) {
+                    started.set_value(input.format());
+                    reported = true;
+                } else if (capturing && status) {
+                    status(InputState::Reopened, input.format());
+                }
+                const auto opened = std::chrono::steady_clock::now();
+                input.deliver(capturing, callback, status);
+                if (!input.invalidated) break;
+                if (std::chrono::steady_clock::now() - opened > std::chrono::seconds(5)) retries = 0;
             }
         } catch (const std::exception &e) {
             if (!reported) started.set_value({.error = e.what()});

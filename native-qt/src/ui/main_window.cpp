@@ -27,6 +27,8 @@
 #include <QDir>
 #include <QCursor>
 #include <QElapsedTimer>
+#include <mutex>
+#include <optional>
 #include <QEvent>
 #include <QEventLoop>
 #include <QFile>
@@ -4733,6 +4735,18 @@ void MainWindow::editInputRouting() {
     const auto map = audio::parseInputMap(inputRoutes_.value(id).toString().toStdString());
     std::array<QSpinBox *, 6> inputs{};
     std::array<QProgressBar *, 6> levels{};
+    std::array<QLabel *, 6> labels{};
+    const bool asio = id.startsWith("asio:");
+    if (asio) grid->addWidget(new QLabel("Driver channel"), 1, 3);
+    std::vector<std::string> inputNames;
+    auto showName = [&](size_t i) {
+        if (!asio) return;
+        const auto ch = size_t(inputs[i]->value());
+        const QString text = ch && ch <= inputNames.size()
+            ? QString::fromStdString(inputNames[ch - 1])
+            : !ch ? tr("None") : inputNames.empty() ? tr("Start preview") : tr("Unavailable");
+        labels[i]->setText(text.isEmpty() ? tr("Input %1").arg(ch) : text);
+    };
     for (int i = 0; i < 6; ++i) {
         auto *input = inputs[i] = new QSpinBox(&panel);
         input->setObjectName(QString("inputSlot%1").arg(i + 1));
@@ -4747,10 +4761,20 @@ void MainWindow::editInputRouting() {
         grid->addWidget(new QLabel(QString::number(i + 1)), i + 2, 0);
         grid->addWidget(input, i + 2, 1);
         grid->addWidget(meter, i + 2, 2);
+        if (asio) {
+            labels[i] = new QLabel(&panel);
+            labels[i]->setObjectName(QString("driverInput%1").arg(i + 1));
+            labels[i]->setTextFormat(Qt::PlainText);
+            grid->addWidget(labels[i], i + 2, 3);
+            connect(input, &QSpinBox::valueChanged, &panel, [&, i] { showName(i); });
+            showName(i);
+        }
     }
     auto *status = new QLabel("Missing inputs and None are silent. Preview stays on this PC.", &panel);
     status->setWordWrap(true);
-    grid->addWidget(status, 8, 0, 1, 3);
+    status->setObjectName("inputPreviewStatus");
+    status->setTextFormat(Qt::PlainText);
+    grid->addWidget(status, 8, 0, 1, asio ? 4 : 3);
     auto *preview = new QPushButton("Start preview", &panel);
     preview->setObjectName("previewInputs");
     preview->setCheckable(true);
@@ -4764,15 +4788,59 @@ void MainWindow::editInputRouting() {
     connect(buttons, &QDialogButtonBox::rejected, &panel, &QDialog::reject);
 
     std::array<std::atomic<float>, 256> peaks{};
+    QString format;
+    QElapsedTimer lastSignal;
+    bool waiting = false;
+    auto applyFormat = [&](const audio::CaptureResult &result) {
+        inputNames = result.inputNames;
+        for (size_t i = 0; i < inputs.size(); ++i) showName(i);
+        format = QString("%1 inputs at %2 Hz. Unavailable inputs are silent.")
+            .arg(result.channels).arg(result.sampleRate);
+        waiting = false;
+        lastSignal.start();
+        status->setText(format);
+    };
+    std::mutex statusMutex;
+    std::optional<std::pair<audio::InputState, audio::CaptureResult>> pending;
+    auto report = [&](audio::InputState state, const audio::CaptureResult &result) {
+        std::lock_guard lock(statusMutex);
+        pending.emplace(state, result);
+    };
     audio::WindowAudioCaptureCore monitor;
     QTimer refresh;
     connect(&refresh, &QTimer::timeout, &panel, [&] {
+        {
+            std::lock_guard lock(statusMutex);
+            if (pending) {
+                const auto &[state, result] = *pending;
+                if (state == audio::InputState::Reopened) applyFormat(result);
+                else if (state == audio::InputState::Resumed) {
+                    waiting = false;
+                    lastSignal.restart();
+                } else {
+                    waiting = true;
+                    status->setText(state == audio::InputState::Reopening
+                        ? tr("ASIO reset. Reopening the selected input…")
+                        : tr("ASIO stopped sending audio. Check the interface and its clock."));
+                }
+                pending.reset();
+            }
+        }
+        bool selected = false;
         std::array<float, 256> samples{};
         for (size_t i = 0; i < peaks.size(); ++i) samples[i] = peaks[i].exchange(0);
         for (size_t i = 0; i < inputs.size(); ++i) {
             const int ch = inputs[i]->value();
             const float peak = ch ? samples[ch - 1] : 0;
+            selected |= ch != 0;
+            if (peak >= .001f) lastSignal.restart();
             levels[i]->setValue(int(60 + 20 * std::log10(std::clamp(peak, .001f, 1.f))));
+        }
+        if (asio && !waiting) {
+            status->setText(!selected ? tr("All output slots are set to None.")
+                : lastSignal.elapsed() >= 3000
+                    ? tr("No signal above −60 dB on the selected inputs. Check driver routing, cables and gain.")
+                    : format);
         }
         if (!monitor.IsCapturing()) {
             preview->setChecked(false);
@@ -4783,6 +4851,8 @@ void MainWindow::editInputRouting() {
         if (!on) {
             refresh.stop();
             monitor.StopCapture();
+            pending.reset(); // Worker has joined.
+            status->setText(tr("Preview stopped. Start it again to check the inputs."));
             preview->setText("Start preview");
             for (auto &peak : peaks) peak = 0;
             for (auto *meter : levels) meter->setValue(0);
@@ -4799,14 +4869,13 @@ void MainWindow::editInputRouting() {
         };
         const auto result = id.isEmpty()
             ? monitor.StartDefaultEndpointStreamCapture(audio::DefaultAudioEndpoint::MultimediaInput, observe)
-            : monitor.StartInputDeviceStreamCapture(id.toStdString(), observe);
+            : monitor.StartInputDeviceStreamCapture(id.toStdString(), observe, report);
         if (!result.success) {
             preview->setChecked(false);
             status->setText(QString::fromStdString(result.error));
             return;
         }
-        status->setText(QString("%1 inputs at %2 Hz. Unavailable inputs are silent.")
-            .arg(result.channels).arg(result.sampleRate));
+        applyFormat(result);
         preview->setText("Stop preview");
         refresh.start(80);
     });
