@@ -1,0 +1,147 @@
+// Packaged Windows publisher -> local WebRTC -> Chrome. No external signaling.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { setTimeout: wait } = require('node:timers/promises');
+const { chromium } = require('playwright');
+const { WebSocketServer } = require('ws');
+
+const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
+assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds]');
+const publisher = path.resolve(exe);
+assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
+const output = path.resolve(reports, randomUUID());
+fs.mkdirSync(output, { recursive: true });
+console.log(output);
+const title = 'CaptureLoopback' + randomUUID().slice(0, 8);
+
+async function run(browser, index) {
+  const encoder = index % 2 ? 'nvenc' : 'auto';
+  const directory = path.join(output, String(index));
+  fs.mkdirSync(directory);
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await new Promise(resolve => server.once('listening', resolve));
+  const events = [];
+  let socket;
+  server.on('connection', ws => {
+    socket = ws;
+    ws.on('message', data => events.push(JSON.parse(data.toString())));
+  });
+  const page = await browser.newPage();
+  const streamID = 'local' + index;
+  const uuid = 'localreceiver';
+  const log = fs.openSync(path.join(directory, 'publisher.log'), 'w');
+  const trace = path.join(directory, 'frames.csv');
+  const app = spawn(publisher, ['--headless', '--window=' + title, '--source=window', '--audio-source=none',
+    '--resolution=1920x1080', '--fps=60', '--bitrate-kbps=12000', '--video-encoder=' + encoder,
+    '--video-codec=h264', '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
+    '--password=false', '--ice-mode=host', '--duration-ms=' + (+seconds * 1000 + 5500)],
+    { cwd: path.dirname(publisher), windowsHide: true, stdio: ['ignore', log, log],
+      env: { ...process.env, LOCALAPPDATA: directory, VERSUS_FRAME_TRACE: trace, GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING: '1' } });
+  fs.closeSync(log);
+  const closed = new Promise(resolve => app.once('close', resolve));
+  const timeout = setTimeout(() => app.kill(), +seconds * 1000 + 25000);
+  async function until(fn) {
+    for (let i = 0; i < 200; ++i) {
+      assert.equal(app.exitCode, null, 'Publisher exited');
+      if (await fn()) return;
+      await wait(50);
+    }
+    throw Error('Receiver setup timed out');
+  }
+  try {
+    await until(() => events.some(e => e.request === 'seed'));
+    socket.send(JSON.stringify({ request: 'offerSDP', UUID: uuid, streamID }));
+    await until(() => events.some(e => e.description?.type === 'offer'));
+    const offer = events.find(e => e.description?.type === 'offer');
+    const answer = await page.evaluate(async description => {
+      const pc = window.pc = new RTCPeerConnection({ iceServers: [] });
+      window.candidates = [];
+      pc.onicecandidate = e => { if (e.candidate) candidates.push(e.candidate.toJSON()); };
+      pc.ontrack = e => {
+        if (e.track.kind !== 'video') return;
+        const video = document.createElement('video');
+        video.autoplay = video.muted = true;
+        video.srcObject = new MediaStream([e.track]);
+        document.body.appendChild(video);
+      };
+      window.readStats = async () => [...(await pc.getStats()).values()]
+        .find(s => s.kind === 'video' && s.type === 'inbound-rtp');
+      await pc.setRemoteDescription(description);
+      await pc.setLocalDescription(await pc.createAnswer());
+      return pc.localDescription.toJSON();
+    }, offer.description);
+    const send = msg => socket.send(JSON.stringify({ UUID: uuid, session: offer.session, streamID, ...msg }));
+    send({ description: answer });
+    let consumed = 0, sent = 0;
+    await until(async () => {
+      while (consumed < events.length) {
+        const e = events[consumed++];
+        if (e.candidate) await page.evaluate(c => pc.addIceCandidate(c), e.candidate);
+      }
+      const local = await page.evaluate(() => candidates);
+      while (sent < local.length) send({ candidate: local[sent++] });
+      return page.evaluate(async () => (await readStats())?.framesDecoded > 30);
+    });
+    const before = await page.evaluate(() => readStats());
+    await wait(+seconds * 1000);
+    const after = await page.evaluate(() => readStats());
+    const fps = (after.framesDecoded - before.framesDecoded) * 1000 / (after.timestamp - before.timestamp);
+    assert.equal(await closed, 0, 'Publisher failed during streaming or shutdown');
+    const logs = fs.readFileSync(path.join(directory, 'publisher.log'), 'utf8');
+    const active = logs.match(/Video encoder selected .*active='([^']+)'/)?.[1];
+    const rows = fs.readFileSync(trace, 'utf8').trim().split(/\r?\n/).map(line => line.split(','));
+    const submits = rows.filter(row => row[0] === 'submit');
+    const packets = new Set(rows.filter(row => row[0] === 'packet').map(row => row[3]));
+    const missing = submits.slice(0, -3).filter(row => !packets.has(row[3])).length;
+    const stats = { index, encoder, active, fps, width: after.frameWidth, height: after.frameHeight,
+      packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing };
+    console.log(stats);
+    fs.writeFileSync(path.join(directory, 'stats.json'), JSON.stringify(stats, null, 2));
+    assert.equal(stats.width, 1920);
+    assert.equal(stats.height, 1080);
+    assert(active === 'NVIDIA H.264 Encoder MFT' && logs.includes("Async MFT mode enabled for 'NVIDIA H.264 Encoder MFT'"),
+      'NVIDIA MFT unavailable or fell back to another encoder');
+    assert(submits.length > 60 && fps >= 58 && missing < submits.length * .01, 'Check frame cadence');
+  } finally {
+    clearTimeout(timeout);
+    if (app.exitCode === null) app.kill();
+    await closed;
+    for (const client of server.clients) client.terminate();
+    server.close();
+    await page.close();
+  }
+}
+
+(async () => {
+  const source = await chromium.launch({ channel: 'chrome', headless: false,
+    args: ['--window-size=960,600', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows'] });
+  let browser;
+  try {
+    const page = await source.newPage({ viewport: { width: 960, height: 540 } });
+    await page.setContent('<title>' + title + '</title><canvas width="960" height="540"></canvas>');
+    await page.evaluate(() => {
+      const ctx = document.querySelector('canvas').getContext('2d');
+      function draw(t) {
+        ctx.fillStyle = '#142846'; ctx.fillRect(0, 0, 960, 540);
+        ctx.fillStyle = '#def'; ctx.fillRect(t % 960, 0, 100, 540);
+        ctx.font = '64px sans-serif'; ctx.fillText(Math.floor(t), 100, 250);
+        requestAnimationFrame(draw);
+      }
+      requestAnimationFrame(draw);
+    });
+    browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
+    for (let i = 0; i < +count; ++i) {
+      try { await run(browser, i); }
+      catch (e) { console.error(i, e); process.exitCode = 1; }
+    }
+  } finally {
+    await browser?.close();
+    await source.close();
+  }
+})().catch(e => { console.error(e); process.exitCode = 1; });

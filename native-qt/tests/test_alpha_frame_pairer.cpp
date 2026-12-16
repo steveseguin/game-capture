@@ -2,6 +2,7 @@
 
 #include "versus/app/alpha_frame_pairer.h"
 #include "versus/video/h264_color_metadata.h"
+#include "versus/video/async_mft.h"
 
 #include <algorithm>
 #include <atomic>
@@ -82,6 +83,38 @@ class TestAlphaFramePairer : public QObject {
     void testProtectedVp9OptionsRejectTimingCardinalityAndRateAliases();
     void testProtectedVp9OptionsRejectNormalizedTopologyAndFileAliases();
     void testMediaFoundationWarmupLifecycleFailsClosedAndClearsIdentity();
+    void testAsyncInputWaitServicesOutput() {
+        using versus::video::detail::submitAsyncInput;
+        int need = 0, have = 0, waits = 0, pulls = 0, submissions = 0;
+        // HaveOutput arrives during the wait. NeedInput only follows the pull.
+        QVERIFY(submitAsyncInput(need, have,
+            [&] { if (waits && !pulls) have = 1; if (pulls) need = 1; },
+            [&] { --have; ++pulls; return true; },
+            [&] { ++submissions; return true; },
+            [&] { return ++waits == 1; }));
+        QCOMPARE(pulls, 1);
+        QCOMPARE(submissions, 1);
+        QCOMPARE(need, 0);
+        // A stale request can be retried only after a fresh input event.
+        need = 2;
+        waits = submissions = 0;
+        QVERIFY(submitAsyncInput(need, have,
+            [&] { if (waits == 2) need = 1; }, [] { return false; },
+            [&] { return ++submissions == 2; },
+            [&] { return ++waits <= 2; }));
+        QCOMPARE(waits, 2);
+        QCOMPARE(submissions, 2);
+        // Never consume two packets into one output slot on timeout.
+        have = 2;
+        waits = submissions = pulls = 0;
+        QVERIFY(!submitAsyncInput(need, have, [] {},
+            [&] { --have; ++pulls; return true; },
+            [&] { ++submissions; return true; },
+            [&] { return ++waits < 3; }));
+        QCOMPARE(have, 1);
+        QCOMPARE(pulls, 1);
+        QCOMPARE(submissions, 0);
+    }
     void testH264AccessUnitKeyframeTruthAndAlphaStartup();
     void testSoftwareH264ColorMetadataMatchesFfmpeg();
     void testSoftwareH264ColorMetadataRejectsInvalidHeaders();
