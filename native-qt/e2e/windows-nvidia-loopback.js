@@ -99,14 +99,23 @@ async function run(browser, index) {
     const packets = new Set(rows.filter(row => row[0] === 'packet').map(row => row[3]));
     const missing = submits.slice(0, -3).filter(row => !packets.has(row[3])).length;
     const stats = { index, encoder, active, fps, width: after.frameWidth, height: after.frameHeight,
-      packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing };
+      packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing,
+      inputFormat: logs.match(/Input type set: (\w+)/)?.[1],
+      drains: (logs.match(/NVIDIA MFT drained/g) || []).length,
+      incompleteDrains: (logs.match(/NVIDIA MFT drain incomplete/g) || []).length,
+      backpressure: logs.includes('[MFEncoder] Async input backpressure') };
     console.log(stats);
     fs.writeFileSync(path.join(directory, 'stats.json'), JSON.stringify(stats, null, 2));
     assert.equal(stats.width, 1920);
     assert.equal(stats.height, 1080);
     assert(active === 'NVIDIA H.264 Encoder MFT' && logs.includes("Async MFT mode enabled for 'NVIDIA H.264 Encoder MFT'"),
       'NVIDIA MFT unavailable or fell back to another encoder');
-    assert(submits.length > 60 && fps >= 58 && missing < submits.length * .01, 'Check frame cadence');
+    assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
+    assert.equal(stats.incompleteDrains, 0, 'NVIDIA drain timed out');
+    assert.equal(stats.drains, 2, 'Expected complete drains at warm-up and shutdown');
+    assert.equal(stats.backpressure, false, 'Encoder refused input');
+    assert.equal(missing, 0, 'Unmatched video submission before teardown');
+    assert(submits.length > 60 && fps >= 58, 'Check frame cadence');
   } finally {
     clearTimeout(timeout);
     if (app.exitCode === null) app.kill();

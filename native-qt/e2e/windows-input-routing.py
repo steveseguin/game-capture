@@ -15,7 +15,7 @@ def named(window, suffix):
                 (c.element_info.automation_id or '').endswith('.' + suffix))
 
 
-def run(exe, root, device):
+def run(exe, root, device, expect_signal):
     ini = root / 'VDO.Ninja' / 'Game Capture.ini'
     ini.parent.mkdir(parents=True)
     ini.write_text('[ui]\nadvancedVisible=true\nminimizeToTrayOnClose=false\n'
@@ -49,7 +49,24 @@ def run(exe, root, device):
                 status = next((s for s in labels if ' inputs at ' in s), None)
                 assert status and preview.window_text() == 'Stop preview', labels
                 print(status)
+                if expect_signal:
+                    meters = panel.descendants(control_type='ProgressBar')
+                    assert len(meters) == 6
+                    def levels():
+                        return [m.iface_range_value.CurrentValue for m in meters]
+                    readings = levels()
+                    assert [v > 0 for v in readings] == [bool(i) for i in route], readings
+                    controls[0].SetValue(0)
+                    time.sleep(.4)
+                    assert levels()[0] == 0
+                    controls[0].SetValue(route[0])
+                    time.sleep(.4)
+                    assert levels()[0] > 0
+                    print('Live meters followed routing', readings)
                 preview.invoke()
+                if expect_signal:
+                    time.sleep(.3)
+                    assert levels() == [0] * 6
             assert [x.CurrentValue for x in controls] == route
             panel.child_window(title='OK', control_type='Button').invoke()
             time.sleep(.4)
@@ -67,10 +84,12 @@ if __name__ == '__main__':
     parser.add_argument('--publisher', required=True, type=Path)
     parser.add_argument('--reports', required=True, type=Path)
     parser.add_argument('--device', required=True, help='Exact name from --list-sources=audio-inputs')
+    parser.add_argument('--expect-signal', action='store_true',
+                        help='Require active inputs 1 and 2 and verify all six preview meters')
     args = parser.parse_args()
     exe = args.publisher.resolve()
     assert (exe.parent / 'platforms/qwindows.dll').is_file()
     listing = json.loads(subprocess.check_output([exe, '--list-sources=audio-inputs'], timeout=10))
     matches = [d for d in listing['sources'] if d['name'] == args.device]
     assert len(matches) == 1, 'Expected one matching device'
-    run(exe, args.reports.resolve() / uuid.uuid4().hex, matches[0])
+    run(exe, args.reports.resolve() / uuid.uuid4().hex, matches[0], args.expect_signal)

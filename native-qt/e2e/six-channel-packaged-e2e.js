@@ -37,19 +37,31 @@ function launch(file, args, name) {
   child.closed = new Promise(resolve => child.on('close', resolve));
   children.push(child); return child;
 }
-let browser, signal, server, app;
+let browser, signal, server, app, source;
 const hosted = opts.hosted === 'true';
 const mappedDevice = opts['mapped-device'];
 const left = Number(opts['first-input'] || 1);
 assert(Number.isInteger(left) && left >= 1 && left < 256);
-const inputMap = [left + 1, left, 0, 0, left, left + 1].join(',');
+const asio = opts['asio-source'];
+const seconds = Number(opts['capture-seconds'] || 20);
+if (asio) {
+  assert(mappedDevice?.startsWith('asio:') && ['jack', 'output'].includes(asio));
+  assert(Number.isInteger(seconds) && seconds >= 10 && seconds <= 300);
+  assert(asio !== 'output' || /^\d+$/.test(opts['output-device']), 'Specify a playback device index');
+}
+const inputMap = asio ? (opts['input-map'] || '1,2,3,4,5,6') : [left + 1, left, 0, 0, left, left + 1].join(',');
+if (asio) {
+  assert(/^[0-8](,[0-8]){5}$/.test(inputMap), 'The reference supplies inputs 1 to 8');
+  assert(asio === 'jack' || !/[3-8]/.test(inputMap), 'The output reference uses two channels');
+}
 if (mappedDevice) assert(!hosted && !opts['synthetic-capture'], 'Routed interface checks are local only');
 const streamId = 'sixchannel' + crypto.randomBytes(8).toString('hex');
 const report = { publisher, sha256: crypto.createHash('sha256').update(fs.readFileSync(publisher)).digest('hex'), receivers: [] };
 report.syntheticCapture = opts['synthetic-capture'] === 'true';
 report.hostedVdoNinja = hosted;
-report.toneProfile = toneProfile;
-report.frequencies = frequencies;
+report.toneProfile = asio || toneProfile;
+report.frequencies = asio === 'jack' ? [...frequencies, 1700, 1900] :
+  asio === 'output' ? frequencies.slice(0, 2) : frequencies;
 report.reconnects = [];
 async function api(route, body) {
   const info = JSON.parse(fs.readFileSync(path.join(output, 'control.json')));
@@ -67,15 +79,18 @@ async function api(route, body) {
     let socket;
     const events = [];
     signal.on('connection', ws => { socket = ws; ws.on('message', data => events.push(JSON.parse(data.toString()))); });
-    const source = launch(opts.python || 'python',
-      [path.join(__dirname, 'six-channel-source.py')], 'source');
+    if (asio) assert(!fs.existsSync(path.join(output, 'stop-reference')), 'Use a new report directory');
+    source = launch(opts.python || 'python',
+      asio ? [path.join(__dirname, 'asio-source.py'), asio,
+        ...(asio === 'output' ? ['--device', opts['output-device']] : [])]
+        : [path.join(__dirname, 'six-channel-source.py')], 'source');
     await until(() => { assert(source.exitCode === null, 'Source exited');
       return fs.readFileSync(path.join(output, 'source.log'), 'utf8').includes('SIX_CHANNEL_SOURCE_READY'); }, 'source');
-    const appArgs = ['--headless', '--source=window', '--window=Game Capture Six Channel Source',
+    const appArgs = ['--headless', '--source=window', asio ? '--window=Game Capture ASIO Reference' : '--window=Game Capture Six Channel Source',
       ...(mappedDevice ? ['--audio-source=none', '--microphone-device=' + mappedDevice, '--microphone-map=' + inputMap]
         : ['--audio-source=selected-window']), '--audio-channels=6', '--audio-bitrate-kbps=384', '--no-audio-red',
-      '--resolution=640x360', '--fps=30', '--video-encoder=software', `--stream=${streamId}`, '--password=false',
-      ...(hosted ? [] : [`--server=ws://127.0.0.1:${signal.address().port}`]), '--ice-mode=host', `--duration-ms=${Math.max(120000, 60000 + reconnectCycles * 60000)}`,
+      '--resolution=640x360', asio ? '--fps=60' : '--fps=30', '--video-encoder=software', `--stream=${streamId}`, '--password=false',
+      ...(hosted ? [] : [`--server=ws://127.0.0.1:${signal.address().port}`]), '--ice-mode=host', `--duration-ms=${Math.max(120000, 60000 + reconnectCycles * 60000, asio ? 90000 + seconds * 1000 : 0)}`,
       '--local-control', `--local-control-discovery=${path.join(output, 'control.json')}`];
     app = report.syntheticCapture
       ? launch(path.resolve(__dirname, '../.cache/desktop-ui-python/Scripts/python.exe'),
@@ -229,7 +244,17 @@ async function api(route, body) {
           assert(Math.max(...result.matrix.map(row => row[ch])) > .003, 'Stereo fallback lost source channel ' + ch);
       }
     }
-    for (const peer of peers) await measureReceiver(peer, 'initial');
+    if (asio) {
+      const capture = require('./asio-receiver');
+      await Promise.all(peers.map(({ page, six }) =>
+        capture(page, seconds, six ? 6 : 2, path.join(output, six ? 'six' : 'stereo'))));
+      const analysis = spawnSync(opts.python || 'python',
+        [path.join(__dirname, 'asio-analyze.py'), output, inputMap, String(seconds)],
+        { windowsHide: true, stdio: 'inherit' });
+      assert.equal(analysis.status, 0, 'Decoded ASIO signal checks failed');
+      const quality = JSON.parse(fs.readFileSync(path.join(output, 'quality.json'), 'utf8'));
+      report.receivers = [{ six: true, ...quality.six }, { six: false, ...quality.stereo }];
+    } else for (const peer of peers) await measureReceiver(peer, 'initial');
     for (let cycle = 0; cycle < reconnectCycles; ++cycle) {
       const departingIndex = cycle % 2, staying = peers[1 - departingIndex], departing = peers[departingIndex];
       const action = cycle % 3 === 2 ? 'reload' : 'close-and-rejoin';
@@ -285,7 +310,26 @@ async function api(route, body) {
   } catch (error) { report.error = String(error.stack || error); process.exitCode = 1; }
   finally {
     if (app?.exitCode === null) await api('/commands', { command: 'quit' }).catch(() => {});
-    if (app) await Promise.race([app.closed, wait(15000)]);
+    if (app) {
+      let timer;
+      await Promise.race([app.closed, new Promise(r => { timer = setTimeout(r, 15000); })]);
+      clearTimeout(timer);
+    }
+    if (asio && source?.exitCode === null) {
+      fs.writeFileSync(path.join(output, 'stop-reference'), '');
+      await Promise.race([source.closed, wait(1500)]);
+    }
+    if (asio && report.ok) {
+      const log = fs.readFileSync(path.join(output, 'publisher.log'), 'utf8');
+      report.inputMap = inputMap;
+      report.asio = log.match(/ASIO input: ([^\r\n]+)/)?.[1];
+      report.callbacks = Number(log.match(/ASIO stopped: (\d+) callbacks, 0 dropped blocks/)?.[1]);
+      if (!report.asio || !report.callbacks || source?.exitCode !== 0) {
+        report.ok = false;
+        report.error = 'Check ASIO callbacks, dropped blocks and source shutdown';
+        process.exitCode = 1;
+      }
+    }
     report.cleanExit = app?.exitCode === 0;
     if (report.ok && !report.cleanExit) { report.ok = false; report.error = 'Publisher did not exit cleanly'; process.exitCode = 1; }
     if (browser) await browser.close();
