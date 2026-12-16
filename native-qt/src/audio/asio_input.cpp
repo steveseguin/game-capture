@@ -19,14 +19,19 @@ namespace versus::audio {
 
 void appendAsioInputs(std::vector<AudioDeviceInfo> &devices) {
     // Discovery must not open the device or load arbitrary driver DLLs.
-    QSettings registry("HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO", QSettings::NativeFormat);
-    for (const auto &key : registry.childGroups()) {
-        const QUuid clsid(registry.value(key + "/CLSID").toString());
-        if (clsid.isNull()) continue;
-        AudioDeviceInfo device;
-        device.id = "asio:" + clsid.toString().toStdString();
-        device.name = "ASIO - " + registry.value(key + "/Description", key).toString().toStdString();
-        devices.push_back(std::move(device));
+    // Some virtual interfaces are installed for the current user only.
+    for (const auto *root : {"HKEY_LOCAL_MACHINE\\SOFTWARE\\ASIO", "HKEY_CURRENT_USER\\SOFTWARE\\ASIO"}) {
+        QSettings registry(root, QSettings::NativeFormat);
+        for (const auto &key : registry.childGroups()) {
+            const QUuid clsid(registry.value(key + "/CLSID").toString());
+            if (clsid.isNull()) continue;
+            AudioDeviceInfo device;
+            device.id = "asio:" + clsid.toString().toStdString();
+            if (std::any_of(devices.begin(), devices.end(), [&](const auto &d) { return d.id == device.id; }))
+                continue;
+            device.name = "ASIO - " + registry.value(key + "/Description", key).toString().toStdString();
+            devices.push_back(std::move(device));
+        }
     }
 }
 
@@ -44,6 +49,7 @@ struct Input {
     std::vector<float> plane;
     std::atomic<unsigned> read{0}, written{0};
     std::atomic<bool> invalidated{false};
+    uint64_t received = 0, dropped = 0;
     long frames = 0;
     double rate = 0;
     HANDLE ready = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -55,6 +61,7 @@ struct Input {
         AcquireSRWLockExclusive(&lock);
         if (active == this) active = nullptr;
         ReleaseSRWLockExclusive(&lock);
+        if (started) spdlog::info("[Audio] ASIO stopped: {} callbacks, {} dropped blocks", received, dropped);
         if (ownsBuffers) driver->lpVtbl->disposeBuffers(driver);
         if (driver) driver->lpVtbl->release(driver);
         if (ready) CloseHandle(ready);
@@ -62,7 +69,11 @@ struct Input {
 
     void copyBlock(long index) {
         const unsigned next = written.load(std::memory_order_relaxed);
-        if (next - read.load(std::memory_order_acquire) >= capacity) return;
+        ++received;
+        if (next - read.load(std::memory_order_acquire) >= capacity) {
+            ++dropped;
+            return;
+        }
         // Use the callback clock, so queueing behind the encoder does not
         // shift the A/V anchor. The driver's buffer contains past samples.
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
@@ -138,6 +149,7 @@ struct Input {
         ReleaseSRWLockExclusive(&lock);
         if (api->start(driver) != ASE_OK) return "ASIO driver could not start";
         started = true;
+        spdlog::info("[Audio] ASIO input: {} channels at {} Hz, {} frames per buffer", channels, rate, frames);
         return {};
     }
 

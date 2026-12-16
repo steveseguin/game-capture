@@ -56,7 +56,7 @@ In the Windows candidate, select one **Microphone / Input** device. Shared Windo
 
 For headless use, find the device ID with `--list-sources=audio-inputs`. Add `--audio-source=none --microphone-device="<device ID>" --audio-channels=6 --microphone-map=7,8,1,2,3,4` to your publishing command. This puts inputs 7 and 8 on the first two channels and inputs 1 through 4 on the remaining channels. The six comma-separated numbers each accept 0 through 256. Omitting the map keeps the original channel order.
 
-ASIO input is experimental. It uses the [cwASIO](https://github.com/s13n/cwASIO/tree/a7f1080f3b38df6cd750ffc042f883a24d17ad5d) interface headers and supports little-endian 16-, 24- and 32-bit integer or 32-bit float inputs. A registered driver may be listed while its hardware is unplugged. Stop and restart capture after a driver reset or sample rate change. An unavailable selected device stays off.
+ASIO input is experimental. It uses the [cwASIO](https://github.com/s13n/cwASIO/tree/a7f1080f3b38df6cd750ffc042f883a24d17ad5d) interface headers and supports little-endian 16-, 24- and 32-bit integer or 32-bit float inputs. Drivers registered for the computer or the current Windows user appear once per driver ID. A registered driver may be listed while its hardware is unplugged. If the meters stay dark, check the selected inputs in the driver's control panel. For example, ASIO4ALL can be listening to an unused Line In while Windows audio plays through Digital Output. Stop and restart capture after a driver reset or sample rate change. An unavailable selected device stays off.
 
 ## Additional output destinations
 
