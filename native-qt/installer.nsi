@@ -3,7 +3,8 @@
 
 !include "MUI2.nsh"
 !ifdef UNINSTALL_SIGNER
-!uninstfinalize 'powershell.exe -NoProfile -NonInteractive -File "${UNINSTALL_SIGNER}" -NsisUninstaller -Path "%1"' = 0
+; Use native PowerShell 7 even when makensis itself is a 32-bit process.
+!uninstfinalize 'pwsh.exe -NoProfile -NonInteractive -File "${UNINSTALL_SIGNER}" -NsisUninstaller -Path "%1"' = 0
 !endif
 
 ; General

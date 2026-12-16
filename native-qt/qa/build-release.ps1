@@ -500,7 +500,7 @@ if ($windeployqt) {
     $exeDir = Split-Path -Parent $exePath
     Get-ChildItem -Path $exeDir -Filter "*.dll" -File -ErrorAction SilentlyContinue |
         ForEach-Object { Copy-Item -Path $_.FullName -Destination $stageDir -Force }
-    foreach ($subDir in @("platforms", "styles", "imageformats", "tls")) {
+    foreach ($subDir in @("platforms", "styles", "imageformats", "tls", "generic", "networkinformation")) {
         $src = Join-Path $exeDir $subDir
         if (Test-Path $src) {
             Copy-Item -Path $src -Destination (Join-Path $stageDir $subDir) -Recurse -Force
