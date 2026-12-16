@@ -32,6 +32,8 @@ The OBS path is a 5.1 surround layout. Slot 4 is treated as LFE and is omitted f
 
 ## Windows input routing candidate, 2026-12-16
 
+[Packaged ASIO validation](windows-input-validation-2026-12-16.md) now covers an eight-input JackRouter driver, Realtek digital playback through FlexASIO, two concurrent Chrome receivers, measured channel timing, click detection, direct stereo UDP playback and live preview meters. These results supersede the simulated capture check below for Windows ASIO. Physical six-input acceptance remains open.
+
 The packaged Windows GUI opened the local preview for ASIO4ALL v2 (two inputs at 44.1 kHz) and Realtek Stereo Mix (two inputs at 48 kHz). For each device, `native-qt/e2e/windows-input-routing.py` saved `2,1,0,0,1,2`, closed the app, reopened it and confirmed all six selections. Neither endpoint supplied the expected reference tones during the receiver workflow.
 
 A separate QA build substituted an eight-input tone generator for the ASIO driver. With `--microphone-map=8,7,0,0,7,8`, Chrome decoded 500 Hz, 300 Hz, silence, silence, 300 Hz and 500 Hz on the six respective slots. A concurrent stereo Opus receiver decoded both channels with audio. To repeat with a physical interface, feed 300 Hz to input 7 and 500 Hz to input 8, then run `native-qt/e2e/six-channel-packaged-e2e.js` with `--publisher=<exe> --output=<report> --mapped-device=<device-ID> --native-multiopus=true --first-input=7`. The harness uses loopback signaling. Six independent physical signals still need the separate hardware checks above.
