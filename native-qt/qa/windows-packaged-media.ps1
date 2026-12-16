@@ -1,4 +1,5 @@
 # Build and extract the normal Windows package, then exercise the actual app.
+param([string]$SignedArchive)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
@@ -14,6 +15,10 @@ try {
     if ($projectVersions.Count -ne 1) { throw 'Expected one native application project version' }
     $packageVersion = $projectVersions[0].Groups[1].Value
     $result.requestedVersion = $packageVersion
+    if ($SignedArchive) {
+        $archive = (Resolve-Path -LiteralPath $SignedArchive).Path
+        if ((Split-Path -Leaf $archive) -cne "game-capture-$packageVersion-win64.zip") { throw 'Unexpected archive version' }
+    } else {
     # Known Windows source/backend gates are retained separately from workflows.
     & (Join-Path $PSScriptRoot 'windows-build-gate.ps1')
     $result.steps += @{ name = 'build-and-backend-gates'; kind = 'gate'; passed = $true }
@@ -30,11 +35,18 @@ try {
     if (-not $?) { throw 'Windows packaging failed' }
     Set-Location $repo
     $archive = Join-Path $repo "native-qt/dist/game-capture-$packageVersion-win64.zip"
+    }
     $extracted = Join-Path $env:RUNNER_TEMP ('game-capture-packaged-' + [guid]::NewGuid().ToString())
     Expand-Archive -LiteralPath $archive -DestinationPath $extracted
     $exe = Join-Path $extracted 'game-capture.exe'
     $manifest = Join-Path $extracted 'release-artifact-manifest.json'
     if (-not (Test-Path $exe) -or -not (Test-Path $manifest)) { throw 'Package extraction incomplete' }
+    if ($SignedArchive) {
+        $sig = Get-AuthenticodeSignature -LiteralPath $exe
+        if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Steve Seguin') {
+            throw 'Untrusted application in ZIP'
+        }
+    }
     $manifestSha = (Get-FileHash $manifest -Algorithm SHA256).Hash.ToLowerInvariant()
     $result.archiveSha256 = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
     $result.executableSha256 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -49,6 +61,7 @@ try {
     finally { Pop-Location }
     $node = (Get-Command node.exe).Source
     $python = Join-Path $env:RUNNER_TEMP 'game-capture-build-python/Scripts/python.exe'
+    if ($SignedArchive) { $python = (& py -3.12 -c 'import sys;print(sys.executable)') }
     # Prevent the compiled application's dependency search from borrowing Qt
     # or DLLs from the build tree. Only the extracted package supplies them.
     $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot;$env:SystemRoot\System32\Wbem"

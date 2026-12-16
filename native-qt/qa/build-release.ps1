@@ -13,6 +13,7 @@
     [string]$ExpectedSourceSnapshotAlgorithm,
     [string]$FfmpegBundleRoot = "",
     [switch]$AllowMissingFfmpeg = $false,
+    [string]$SigningScript = "",
     [switch]$SkipVirusTotal = $false,
     [switch]$RequireReleaseArtifacts = $false,
     # Keep the established production DLL set unless explicitly qualifying a
@@ -666,9 +667,12 @@ Plugins=.
     $qtConfiguration.Replace("`r`n", "`n") + "`n",
     $utf8WithoutBom)
 
-Write-Step "Code Signing (Best Effort - Staged Binary)"
+Write-Step "Code Signing (Staged Binary)"
 $signScript = Join-Path $PSScriptRoot "sign-artifacts.ps1"
-if (Test-Path $signScript) {
+if ($SigningScript) {
+    & powershell.exe -NoProfile -NonInteractive -File $SigningScript $stagedExecutablePath
+    if ($LASTEXITCODE) { throw 'Required application signing failed.' }
+} elseif (Test-Path $signScript) {
     try {
         & $signScript -FilePaths @($stagedExecutablePath)
         if ($LASTEXITCODE -ne 0) {
@@ -784,7 +788,9 @@ if ((Test-Path $sevenZipExe) -and (Test-Path $sevenZipSfx) -and (Test-Path $port
 Write-Step "Optional NSIS Installer"
 if ($makensis) {
     $buildBinDir = $stageDir
-    & $makensis.Source /V2 "/DVERSION=$Version" "/DBUILD_BIN_DIR=$buildBinDir" "/DOUTFILE=$installerVersionedPath" installer.nsi
+    $signOptions = @()
+    if ($SigningScript) { $signOptions += "/DUNINSTALL_SIGNER=$SigningScript" }
+    & $makensis.Source /V2 @signOptions "/DVERSION=$Version" "/DBUILD_BIN_DIR=$buildBinDir" "/DOUTFILE=$installerVersionedPath" installer.nsi
     if ($LASTEXITCODE -ne 0) {
         throw "NSIS installer build failed."
     }
@@ -792,9 +798,14 @@ if ($makensis) {
     Write-Host "makensis not found; skipped installer build."
 }
 
-Write-Step "Code Signing (Best Effort - Release EXEs)"
+Write-Step "Code Signing (Release EXEs)"
 $releaseExePaths = @($portableVersionedPath, $installerVersionedPath)
-if (Test-Path $signScript) {
+if ($SigningScript) {
+    foreach ($file in $releaseExePaths) {
+        & powershell.exe -NoProfile -NonInteractive -File $SigningScript $file
+        if ($LASTEXITCODE) { throw "Required signing failed for $file." }
+    }
+} elseif (Test-Path $signScript) {
     try {
         & $signScript -FilePaths $releaseExePaths
         if ($LASTEXITCODE -ne 0) {

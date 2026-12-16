@@ -2,6 +2,9 @@
 ; NSIS 3.x
 
 !include "MUI2.nsh"
+!ifdef UNINSTALL_SIGNER
+!uninstfinalize 'powershell.exe -NoProfile -NonInteractive -File "${UNINSTALL_SIGNER}" -NsisUninstaller -Path "%1"' = 0
+!endif
 
 ; General
 Name "Game Capture"
