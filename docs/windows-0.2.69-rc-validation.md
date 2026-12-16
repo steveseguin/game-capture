@@ -1,0 +1,53 @@
+# Windows 0.2.69 RC 1 validation
+
+The [Windows prerelease](https://github.com/steveseguin/game-capture/releases/tag/v0.2.69-rc.1) is for hardware rehearsals. Its [source](https://github.com/steveseguin/game-capture/commit/535ddf64b47e06955e94da1b432dc9f805b33cd9) is fixed at `535ddf6`. The app's internal version is 0.2.69. Windows 0.2.68 remains the stable release.
+
+- [Signing workflow](https://github.com/steveseguin/game-capture/actions/runs/49901908762) and [download verification](https://github.com/steveseguin/game-capture/actions/runs/49904630971) succeeded. The app from the win64 ZIP, portable executable and installer had valid timestamped Steve Seguin signatures. The four versioned downloads matched the release plan. Every public download was fetched again and its SHA-256 compared with the staged bytes. RC checksum entries cover only the four versioned files.
+- The Windows workflows below used **game-capture.exe extracted from the signed ZIP**, SHA-256 `4fb184df9b9e042f9f2a089c8dbefee0db2871274e99e250fb5add9ceff7469e`, except for the two-hour run explicitly identified below. The installer and portable wrapper were signature-checked. The installed stable copy was left in place.
+- See the [hardware checklist](windows-0.2.69-rc-checklist.md) and [earlier development builds and baseline](windows-input-validation-2026-12-16.md). The GPU and physical ASIO hardware named in the reports were unavailable here.
+
+## ASIO input and receiver output
+
+An independent process generated eight distinct tones with a smooth, periodic level change synchronized to a white reference window flash. JackRouter received eight JACK2 signals. A separate two-input path used Windows playback through Realtek Digital Output and FlexASIO capturing that endpoint's WASAPI loopback. Chrome decoded six-channel multiopus and stereo Opus simultaneously via local WebRTC. All rates below were 48 kHz.
+
+| Driver and source | Map | Duration | Packets per receiver | Maximum skew between slots | Median video minus audio, six / stereo |
+|---|---|---:|---:|---:|---:|
+| JackRouter, 512 frames | 8,7,3,4,1,2 | 35 s | 3,500 | 0.083 ms | 38.2 / 48.4 ms |
+| FlexASIO, 480 frames | 2,1,off,off,1,2 | 25 s | 2,500 | 0.042 ms | 20.3 / 20.2 ms |
+
+Both short runs passed the decoded PCM checks for routing, stereo mix, gain, gaps, clipping and high-frequency impulses. Both had zero packet loss, concealment, source underruns and dropped ASIO blocks. Listening to short decoded excerpts confirmed the expected tone changes and muted slots. No unexpected clicks were audible in those excerpts. The automated checks covered the full runs. The receiver times include the window compositor, encoding and browser delivery. Physical speaker and display latency remain unmeasured.
+
+The desktop app showed all eight inputs. Preview on 2,1,off,off,1,2 showed In2, In1, None, None, In1, In2. The four active meters moved while the other two stayed at zero. With the source disconnected, the app displayed the −60 dB warning. The saved route was restored after restart.
+
+**Intentional driver resets.** During a separate 28-second digital loopback session the FlexASIO buffer changed from 480 to 960 frames and back. The driver requested both resets. The app released it and opened the same device again in 20–21 ms each time, retaining the route. Both receivers reported 2,795 packets, zero packet loss and 4,320 concealed samples (90 ms total). **This fails the zero-concealment requirement.** Driver shutdown interrupts delivery and the receiver fills in missing audio. The app now tries the first reopen immediately and backs off on subsequent attempts. Change buffers before going live.
+
+### Continuous reception
+
+The primary peers stayed connected while a third receiver joined and left every 30 minutes, alternating six channels and stereo. Each run used the JackRouter map 8,7,3,4,1,2 with a 512-frame buffer. The analyzer inspected every decoded 10 ms audio block and checked for expected tones once a second. Drift is the last quarter's median video minus audio offset less the first quarter's median.
+
+**Two hours under load, December 16.** The locally packaged, unsigned Release build with the same application changes (`5b3af6a5711e91ea79b4748090a1e3169cf82f97aedc4593de797696d946e91e`) completed four additional receiver joins. ASIO reported 675,540 callbacks, zero dropped blocks and zero source underruns. Each receiver got 720,131 packets, with zero loss, concealed samples, detected gaps, clips or impulses. All 43,212 six-channel tone checks passed.
+
+**The two-hour run failed the 150 ms A/V limit.** Both receivers matched 3,599 of 3,601 audio marks. Median offsets were 39.1 / 58.2 ms, quarter-to-quarter changes +0.4 / −13.1 ms and worst absolute offsets 208.7 / 215.6 ms. Both missed flashes during repeated starts of other GPU sessions. This coincidence alone cannot locate the delay. Subsequent measurements include the reference window's flash request time, phase in the audio cycle and gaps in received video.
+
+**Signed build, 56 complete minutes, December 16.** The session was stopped at the user's request. Only complete snapshots before shutdown are counted. Both receivers received 336,002 packets each and matched all 1,680 flash and tone pairs. Each had zero packet loss, concealed samples, gaps, clips and detected impulses. All 20,160 direct tone and 26,880 stereo mix tone checks passed. Median offsets were 39.5 / 39.1 ms, quarter-to-quarter changes +0.5 / +0.6 ms and worst absolute offsets 117.2 / 115.8 ms. The source reported zero underruns and ASIO reported zero dropped blocks. No other encoder workloads were launched during this interval. This is a partial observation only.
+
+## NVIDIA H.264 (#20 and #21)
+
+The Windows host had a TITAN RTX with driver 610.47. Each session used the NVIDIA H.264 Encoder MFT, covering both Auto and NVIDIA NVENC. A separate process drew a moving WebGL scene with a 1920 × 1080 framebuffer on the same GPU. The target was 1080p60 at 12,000 kbps. The source rendered at about 56–57 fps, so the received frame count includes repeats. The five-minute sessions used separate Chrome receivers.
+
+| MFT input | Sessions | Submissions | Decoded fps | Publisher CPU, host share | Highest session p95 submit to packet | Mean absolute RGB error |
+|---|---:|---:|---:|---:|---:|---:|
+| Default ARGB32 | 2 × 300 s | 36,120 | 59.44–59.45 | 1.335% | 24.48 ms | 9.65 |
+| NV12 | 2 × 300 s | 36,125 | 59.45–59.48 | 1.376% | 24.53 ms | 1.04 |
+| Default ARGB32 | 20 × 6 s | 11,675 | 59.23–59.71 | 1.307% | 24.54 ms | 9.63 |
+| NV12 | 20 × 6 s | 11,653 | 59.13–59.73 | 1.355% | 24.60 ms | 1.04 |
+
+All 44 sessions finished cleanly. The encoder completed 88 drains. The traces showed no unmatched submissions before teardown, no input backpressure and no receiver packet loss. The app also completed 10 desktop **Test Stream** starts and stops in each encoder mode, using its local decoder. Those 20 starts completed 40 drains. The 44 live sessions used headless mode with local signaling.
+
+NV12 improved reproduction of the reference patches on this machine at a small CPU cost. The color statistic compares the center pixels of eight flat patches across six decoded frames on a 0–255 scale. It cannot establish overall visual quality or behavior on another GPU. Submission latency excludes capture, network and browser decoding. The default remains unchanged. The checklist describes the per-session NV12 comparison.
+
+The earlier frame-loss pattern on 0.2.68 was consistent with waiting for input without collecting ready output. The revised wait services both. Longer transform stalls occurred in a few earlier ARGB32 runs and remain unexplained. The original Go Live crash never reproduced locally, including on the old version. The change to wait for drain completion addresses a possible teardown race. The RTX 2080 Ti crash and RTX 4070 Laptop throughput both need independent confirmation.
+
+## Chunkcast (#17)
+
+The signed package ran audio-only and video sessions, each with and without `--fresh-frames`. Only the audio-only case with the flag warned. The receiver decoded 6.63–6.79 seconds of audio in each run and video in both video cases. The CLI previously ignored an explicitly requested video-only option without reporting it.

@@ -4,6 +4,7 @@ import ctypes
 import gc
 import os
 from pathlib import Path
+import time
 import tkinter as tk
 import numpy as np
 
@@ -67,13 +68,17 @@ def update():
         window.destroy()
         return
     # Keep the capture moving, including between markers.
-    label.configure(text='ASIO reference  /  %d Hz  /  %04d ms' % (rate, offset * 1000 // rate))
-    flash = offset < rate * .2
+    position = offset
+    label.configure(text='ASIO reference  /  %d Hz  /  %04d ms' % (rate, position * 1000 // rate))
+    flash = position < rate * .2
     if flash != last:
         label.configure(bg='white' if flash else '#101010')
         last = flash
         if flash:
-            print('source xruns', xruns, flush=True)
+            # Distinguish a late reference repaint from a missing received
+            # frame. This timestamps the request, not physical presentation.
+            print('source xruns', xruns, 'flash request ms', time.time_ns() // 1000000,
+                  'phase ms', round(position * 1000 / rate, 2), flush=True)
     if args.backend == 'jack' and not connected:
         inputs = client.get_ports(r'^[Gg]ame-[Cc]apture[^:]*:in[1-8]$', is_input=True)
         if len(inputs) == len(ports):
