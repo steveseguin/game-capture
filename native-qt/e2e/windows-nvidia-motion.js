@@ -1,0 +1,123 @@
+// Render the benchmark independently of the publisher and its clock.
+exports.render = () => {
+  document.body.style.margin = 0;
+  const canvas = document.querySelector('canvas');
+  canvas.width = 1920;
+  canvas.height = 1080;
+  canvas.style.width = '100vw';
+  canvas.style.height = '100vh';
+  document.body.style.overflow = 'hidden';
+  const gl = canvas.getContext('webgl2', { powerPreference: 'high-performance', antialias: false });
+  if (!gl) throw Error('WebGL2 unavailable');
+  const debug = gl.getExtension('WEBGL_debug_renderer_info');
+  const renderer = debug ? gl.getParameter(debug.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+  if (/swiftshader|llvmpipe/i.test(renderer)) throw Error('No GPU renderer');
+  const program = gl.createProgram();
+  function attach(type, code) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, '#version 300 es\n' + code);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw Error(gl.getShaderInfoLog(shader));
+    gl.attachShader(program, shader);
+  }
+  attach(gl.VERTEX_SHADER, `
+    void main() {
+      vec2 p = vec2(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1.);
+      gl_Position = vec4(p, 0., 1.);
+    }`);
+  attach(gl.FRAGMENT_SHADER, `
+    precision highp float;
+    uniform float time;
+    out vec4 color;
+    float hash(vec2 v) {
+      vec3 p = fract(vec3(v.xyx) * vec3(.1031,.103,.0973));
+      p += dot(p,p.yzx + 33.33);
+      return fract((p.x+p.y)*p.z);
+    }
+    float noise(vec2 p) {
+      vec2 i=floor(p), f=fract(p);
+      f=f*f*(3.-2.*f);
+      return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),
+                 mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);
+    }
+    float terrain(vec2 p) {
+      float v=0., w=.5;
+      for(int i=0;i<6;i++){
+        v+=noise(p)*w;
+        p=mat2(1.6,-1.2,1.2,1.6)*p;
+        w*=.51;
+      }
+      return v;
+    }
+    float turn(float z) { return 8.*sin(z*.028)+5.*sin(z*.043); }
+    void main() {
+      vec2 uv=gl_FragCoord.xy/vec2(1920.,1080.);
+      vec2 p=(uv-.5)*vec2(1.78,1.);
+      float z=time*28., pan=(turn(z+24.)-turn(z))/24.;
+      float x=p.x+pan;
+      vec3 fog=vec3(.84,.88,.91);
+      vec3 c=mix(fog,vec3(.14,.47,.79),max(p.y*2.,0.));
+      float mountains=.44*terrain(vec2(3.*x,z*.002))-.08;
+      if(p.y<mountains) {
+        float rock=terrain(vec2(x*22.,p.y*50.)+z*.004);
+        c=mix(vec3(.2,.31,.35),fog,rock*.7+.2);
+        if(p.y+rock*.1>.26) c+=vec3(.22);
+      }
+      if(p.y<-.005){
+        float d=-1.65/p.y;
+        float t=d+z, lateral=d*x+turn(z)-turn(t);
+        vec2 at=vec2(lateral,t);
+        float detail=terrain(at*2.);
+        c=mix(vec3(.10,.22,.07),vec3(.69,.68,.26),detail);
+        if(abs(lateral)<5.){
+          c=vec3(.13+.27*detail);
+          if(abs(lateral)>4.6) c=mix(vec3(.87,.18,.10),vec3(.94),step(.5,fract(t*.26)));
+          if(abs(abs(lateral)-1.6)<.075 && fract(t*.1)<.52) c=vec3(.97);
+        }
+        c*=.75+.25*smoothstep(.26,.54,noise(at*.11));
+        c=mix(c,fog,1.-exp(-d*.009));
+      }
+      // The center of each swatch is the reference for decoded RGB error.
+      if(uv.y>.37 && uv.y<.64 && uv.x>.25 && uv.x<.75) {
+        int i=int((uv.x-.25)*16.);
+        vec3 swatch=vec3(i&1,(i>>1)&1,(i>>2)&1);
+        c=.1+.8*swatch;
+      }
+      color=vec4(c,1.);
+    }`);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
+  gl.useProgram(program);
+  const time = gl.getUniformLocation(program, 'time');
+  window.presentations = 0;
+  function draw(t) {
+    gl.uniform1f(time, (t / 1000) % 120);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    window.presentations++;
+    requestAnimationFrame(draw);
+  }
+  requestAnimationFrame(draw);
+  return renderer;
+};
+
+exports.quality = async () => {
+  const video = document.querySelector('video');
+  const view = document.createElement('canvas');
+  view.width = 1920;
+  view.height = 1080;
+  const ctx = view.getContext('2d', { willReadFrequently: true });
+  let total = 0, worst = 0;
+  for (let frame = 0; frame < 6; ++frame) {
+    await new Promise(r => setTimeout(r, 120));
+    ctx.drawImage(video, 0, 0);
+    for (let i = 0; i < 8; ++i) {
+      const data = ctx.getImageData(540 + i * 120, 544, 1, 1).data;
+      for (let ch = 0; ch < 3; ++ch) {
+        const delta = Math.abs(data[ch] - (i & (1 << ch) ? 229.5 : 25.5));
+        total += delta;
+        worst = Math.max(worst, delta);
+      }
+    }
+  }
+  return { swatchMeanError: total / 144, swatchMaxError: worst };
+};

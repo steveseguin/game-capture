@@ -19,7 +19,11 @@ fs.mkdirSync(output, { recursive: true });
 console.log(output);
 const title = 'CaptureLoopback' + randomUUID().slice(0, 8);
 
-async function run(browser, index) {
+const motion = process.argv.includes('--motion');
+const scene = require('./windows-nvidia-motion');
+const quantile = (a, f) => a.slice().sort((a,b) => a-b)[Math.floor((a.length - 1) * f)];
+
+async function run(browser, index, source, renderer) {
   const encoder = index % 2 ? 'nvenc' : 'auto';
   const directory = path.join(output, String(index));
   fs.mkdirSync(directory);
@@ -44,6 +48,17 @@ async function run(browser, index) {
       env: { ...process.env, LOCALAPPDATA: directory, VERSUS_FRAME_TRACE: trace, GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING: '1' } });
   fs.closeSync(log);
   const closed = new Promise(resolve => app.once('close', resolve));
+  const usage = [];
+  let monitor;
+  if (motion) {
+    monitor = spawn('python', ['-u', '-c', [
+      'import psutil, sys', 'proc = psutil.Process(int(sys.argv[1]))', 'try:',
+      ' while proc.is_running(): print(proc.cpu_percent(1)/psutil.cpu_count())',
+      'except psutil.NoSuchProcess: pass'
+    ].join('\n'), String(app.pid)], { windowsHide: true });
+    require('node:readline').createInterface({ input: monitor.stdout })
+      .on('line', line => usage.push(Number(line)));
+  }
   const timeout = setTimeout(() => app.kill(), +seconds * 1000 + 25000);
   async function until(fn) {
     for (let i = 0; i < 200; ++i) {
@@ -87,9 +102,12 @@ async function run(browser, index) {
       while (sent < local.length) send({ candidate: local[sent++] });
       return page.evaluate(async () => (await readStats())?.framesDecoded > 30);
     });
+    const quality = motion ? await page.evaluate(scene.quality) : {};
+    const start = await source.evaluate(() => window.presentations);
     const before = await page.evaluate(() => readStats());
     await wait(+seconds * 1000);
     const after = await page.evaluate(() => readStats());
+    const end = await source.evaluate(() => window.presentations);
     const fps = (after.framesDecoded - before.framesDecoded) * 1000 / (after.timestamp - before.timestamp);
     assert.equal(await closed, 0, 'Publisher failed during streaming or shutdown');
     const logs = fs.readFileSync(path.join(directory, 'publisher.log'), 'utf8');
@@ -98,7 +116,13 @@ async function run(browser, index) {
     const submits = rows.filter(row => row[0] === 'submit');
     const packets = new Set(rows.filter(row => row[0] === 'packet').map(row => row[3]));
     const missing = submits.slice(0, -3).filter(row => !packets.has(row[3])).length;
-    const stats = { index, encoder, active, fps, width: after.frameWidth, height: after.frameHeight,
+    const starts = new Map(submits.map(row => [row[3], Number(row[1])]));
+    const delays = rows.filter(r => r[0] === 'packet' && starts.has(r[3]))
+      .map(r => (Number(r[1]) - starts.get(r[3])) / 10000);
+    const stats = { index, encoder, active, fps,
+      submitToPacketP50: quantile(delays, .5), submitToPacketP95: quantile(delays, .95),
+      ...(motion ? { renderer, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp),
+        cpuMean: usage.reduce((s,v) => s+v,0) / usage.length, ...quality } : {}), width: after.frameWidth, height: after.frameHeight,
       packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing,
       inputFormat: logs.match(/Input type set: (\w+)/)?.[1],
       drains: (logs.match(/NVIDIA MFT drained/g) || []).length,
@@ -106,6 +130,11 @@ async function run(browser, index) {
       backpressure: logs.includes('[MFEncoder] Async input backpressure') };
     console.log(stats);
     fs.writeFileSync(path.join(directory, 'stats.json'), JSON.stringify(stats, null, 2));
+    if (motion) {
+      assert(usage.length && Number.isFinite(stats.cpuMean), 'Missing publisher CPU samples');
+      assert(stats.swatchMaxError < 36, 'Check decoded color patches');
+      assert(stats.sourceFps >= 50, 'Source too slow');
+    }
     assert.equal(stats.width, 1920);
     assert.equal(stats.height, 1080);
     assert(active === 'NVIDIA H.264 Encoder MFT' && logs.includes("Async MFT mode enabled for 'NVIDIA H.264 Encoder MFT'"),
@@ -118,6 +147,7 @@ async function run(browser, index) {
     assert(submits.length > 60 && fps >= 58, 'Check frame cadence');
   } finally {
     clearTimeout(timeout);
+    monitor?.kill();
     if (app.exitCode === null) app.kill();
     await closed;
     for (const client of server.clients) client.terminate();
@@ -127,14 +157,15 @@ async function run(browser, index) {
 }
 
 (async () => {
-  const source = await chromium.launch({ channel: 'chrome', headless: false,
+  const source = await chromium.launch({ channel: motion ? 'chromium' : 'chrome', headless: false,
     args: ['--window-size=960,600', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
       '--disable-backgrounding-occluded-windows'] });
   let browser;
   try {
-    const page = await source.newPage({ viewport: { width: 960, height: 540 } });
+    const page = await source.newPage({ viewport: motion ? { width: 1280, height: 720 } : { width: 960, height: 540 } });
     await page.setContent('<title>' + title + '</title><canvas width="960" height="540"></canvas>');
-    await page.evaluate(() => {
+    const renderer = motion ? await page.evaluate(scene.render) : null;
+    if (!motion) await page.evaluate(() => {
       const ctx = document.querySelector('canvas').getContext('2d');
       function draw(t) {
         ctx.fillStyle = '#142846'; ctx.fillRect(0, 0, 960, 540);
@@ -146,7 +177,7 @@ async function run(browser, index) {
     });
     browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
     for (let i = 0; i < +count; ++i) {
-      try { await run(browser, i); }
+      try { await run(browser, i, page, renderer); }
       catch (e) { console.error(i, e); process.exitCode = 1; }
     }
   } finally {

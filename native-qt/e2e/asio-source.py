@@ -85,10 +85,13 @@ def update():
 
 gc.disable()
 ctypes.windll.winmm.timeBeginPeriod(1)
+# Only request wakefulness while measuring the local reference window.
+ctypes.windll.kernel32.SetThreadExecutionState(0x80000003)
 try:
     with client:
         update()
         print('SIX_CHANNEL_SOURCE_READY', flush=True)
         window.mainloop()
 finally:
+    ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
     ctypes.windll.winmm.timeEndPeriod(1)

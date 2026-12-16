@@ -43,15 +43,19 @@ const mappedDevice = opts['mapped-device'];
 const left = Number(opts['first-input'] || 1);
 assert(Number.isInteger(left) && left >= 1 && left < 256);
 const asio = opts['asio-source'];
+const endurance = opts['endurance'] === 'true';
 const seconds = Number(opts['capture-seconds'] || 20);
+if (endurance) assert(asio === 'jack' && seconds >= 30, 'Endurance requires JACK and at least 30s');
 if (asio) {
   assert(mappedDevice?.startsWith('asio:') && ['jack', 'output'].includes(asio));
-  assert(Number.isInteger(seconds) && seconds >= 10 && seconds <= 300);
+  assert(Number.isInteger(seconds) && seconds >= 10 && seconds <= (endurance ? 43200 : 300));
   assert(asio !== 'output' || /^\d+$/.test(opts['output-device']), 'Specify a playback device index');
 }
 const inputMap = asio ? (opts['input-map'] || '1,2,3,4,5,6') : [left + 1, left, 0, 0, left, left + 1].join(',');
 if (asio) {
   assert(/^[0-8](,[0-8]){5}$/.test(inputMap), 'The reference supplies inputs 1 to 8');
+  if (endurance) assert(!inputMap.includes('0') && new Set(inputMap.split(',')).size === 6,
+    'Endurance requires six distinct active inputs');
   assert(asio === 'jack' || !/[3-8]/.test(inputMap), 'The output reference uses two channels');
 }
 if (mappedDevice) assert(!hosted && !opts['synthetic-capture'], 'Routed interface checks are local only');
@@ -127,11 +131,7 @@ async function api(route, body) {
       fs.writeFileSync(path.join(output, label + '-answer.sdp'), sdp.answer);
       return { page, six };
     }
-    for (const six of [true, false]) {
-      const uuid = six ? 'sixchannelreceiver' : 'stereoreceiver';
-      if (hosted) {
-        peers.push(await connectHosted(six, uuid)); continue;
-      }
+    async function connectLocal(six, uuid) {
       socket.send(JSON.stringify({ request: 'offerSDP', UUID: uuid, streamID: streamId }));
       await until(() => events.some(e => e.UUID === uuid && e.description?.type === 'offer'), 'offer ' + uuid);
       const offer = events.find(e => e.UUID === uuid && e.description?.type === 'offer');
@@ -170,9 +170,13 @@ async function api(route, body) {
         while (sent < candidates.length) socket.send(JSON.stringify({ UUID: uuid, session: offer.session, candidate: candidates[sent++] }));
         return page.evaluate(() => pc.connectionState === 'connected');
       }, 'connected ' + uuid);
-      peers.push({ page, six });
       fs.writeFileSync(path.join(output, uuid + '-offer.sdp'), offer.description.sdp);
       fs.writeFileSync(path.join(output, uuid + '-answer.sdp'), answer.sdp);
+      return { page, six };
+    }
+    for (const six of [true, false]) {
+      const uuid = six ? 'sixchannelreceiver' : 'stereoreceiver';
+      peers.push(await (hosted ? connectHosted : connectLocal)(six, uuid));
     }
     await wait(2000);
     async function measureReceiver({ page, six }, phase) {
@@ -244,7 +248,41 @@ async function api(route, body) {
           assert(Math.max(...result.matrix.map(row => row[ch])) > .003, 'Stereo fallback lost source channel ' + ch);
       }
     }
-    if (asio) {
+    if (endurance) {
+      const rejoin = async () => {
+        const uuid = 'probe' + report.reconnects.length;
+        const { page, six } = await connectLocal(report.reconnects.length % 2 === 0, uuid);
+        try {
+          const result = await page.evaluate(async () => {
+            const track = pc.getReceivers().find(r => r.track.kind === 'audio').track;
+            const reader = new MediaStreamTrackProcessor({ track }).readable.getReader();
+            const frames = await Promise.race([(async () => {
+              let frames = 0, channels = 0, peak = 0;
+              while (frames < 48000) {
+                const { value, done } = await reader.read();
+                if (done) throw Error('Probe ended');
+                const plane = new Float32Array(value.numberOfFrames);
+                value.copyTo(plane, { format: 'f32-planar', planeIndex: 0 });
+                for (const sample of plane) peak = Math.max(peak, Math.abs(sample));
+                frames += value.numberOfFrames;
+                channels = value.numberOfChannels;
+                value.close();
+              }
+              return { frames, channels, peak };
+            })(), new Promise((_, reject) => setTimeout(() => reject(Error('Probe timeout')), 8000))]);
+            await reader.cancel();
+            return frames;
+          });
+          assert(result.channels === (six ? 6 : 2) && result.peak > .01);
+          report.reconnects.push({ uuid, ...result });
+        } finally {
+          socket.send(JSON.stringify({ UUID: uuid, bye: true, streamID: streamId }));
+          await page.close();
+        }
+      };
+      report.receivers = await require('./asio-endurance')(peers, { output, seconds, rejoin,
+        tones: inputMap.split(',').map(id => report.frequencies[Number(id) - 1]) });
+    } else if (asio) {
       const capture = require('./asio-receiver');
       await Promise.all(peers.map(({ page, six }) =>
         capture(page, seconds, six ? 6 : 2, path.join(output, six ? 'six' : 'stereo'))));
