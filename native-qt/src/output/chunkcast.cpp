@@ -11,6 +11,7 @@
 #include <QSslConfiguration>
 #include <QUuid>
 #include <spdlog/spdlog.h>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -30,6 +31,8 @@ constexpr qsizetype maxFragment = 8 * 1024 * 1024;
 constexpr int maxPeers = 5;
 constexpr size_t maxBuffered = 4 * 1024 * 1024;
 constexpr qsizetype maxUnsentBytes = 16 * 1024 * 1024;
+constexpr auto repairWindow = 2500ms;
+constexpr qsizetype maxRepairBytes = 32 * 1024 * 1024;
 
 void send(rtc::Channel &channel, const QByteArray &bytes) {
     // false means the transport queued the message, not a send error.
@@ -196,6 +199,8 @@ struct Chunkcast::Impl {
     std::optional<SignedChunk> base;
     std::deque<SignedChunk> cache;
     qsizetype cacheBytes = 0;
+    std::deque<SignedChunk> repairTail;
+    qsizetype repairTailBytes = 0;
     Audio audio;
     Clock::time_point lastKeyframe{}, heartbeat{}, connected{}, lastFeedback{};
     bool relayActive = false, live = false;
@@ -364,15 +369,30 @@ struct Chunkcast::Impl {
 
         // The publisher thread owns the cache. Admit the entire replay before
         // sending a signature so a miss can immediately go to another peer.
+        std::array<const SignedChunk *, 16> pairs{};
         size_t queued = peer.channel->bufferedAmount() + 22; // Include the result frame.
         for (quint32 n = 0; n <= last - first; ++n) {
-            const auto pair = cached(first + n);
-            if (!pair) return reply(false);
+            const auto sequence = first + n;
+            auto pair = cached(sequence);
+            if (!pair && !repairTail.empty() && sequence >= repairTail.front().sequence) {
+                const auto index = sequence - repairTail.front().sequence;
+                if (index < repairTail.size() && repairTail[index].sequence == sequence &&
+                    peer.lastRepair - repairTail[index].signedAt < repairWindow)
+                    pair = &repairTail[index];
+            }
+            if (!pair) {
+                spdlog::debug("[Chunkcast] Repair range unavailable in history");
+                return reply(false);
+            }
+            pairs[n] = pair;
             queued += pair->wireSize();
-            if (queued > maxBuffered) return reply(false);
+        }
+        if (queued > maxBuffered) {
+            spdlog::debug("[Chunkcast] Repair exceeds send queue budget");
+            return reply(false);
         }
         for (quint32 n = 0; n <= last - first; ++n)
-            peer.write(*cached(first + n));
+            peer.write(*pairs[n]);
         reply(true);
     }
 
@@ -502,7 +522,19 @@ struct Chunkcast::Impl {
                 for (auto &[id, peer] : peers) peer->retainUnsent(cache.front());
             }
             cacheBytes -= cache.front().size();
+            // Only explicit repairs use this shared prefix. Keep the existing
+            // startup, unsent and relay replay limits independent.
+            if (cache.size() <= 160 && cache.back().signedAt - cache.front().signedAt < repairWindow) {
+                repairTailBytes += cache.front().size();
+                repairTail.push_back(std::move(cache.front()));
+            }
             cache.pop_front();
+        }
+        while (!repairTail.empty() && (repairTail.size() + cache.size() > 160 ||
+               repairTailBytes + cacheBytes > maxRepairBytes ||
+               cache.back().signedAt - repairTail.front().signedAt >= repairWindow)) {
+            repairTailBytes -= repairTail.front().size();
+            repairTail.pop_front();
         }
         std::lock_guard lock(mutex);
         if (!live) {
@@ -557,6 +589,8 @@ struct Chunkcast::Impl {
         base.reset();
         cache.clear();
         cacheBytes = 0;
+        repairTail.clear();
+        repairTailBytes = 0;
         if (socket) {
             try { socket->close(); } catch (...) {}
             socket.reset();
