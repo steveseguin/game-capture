@@ -730,9 +730,9 @@ if(VERSUS_BUILD_TESTS)
     target_link_libraries(test_webrtc_client PRIVATE versus-lib Qt6::Test)
     add_test(NAME WebRtcClientTest COMMAND test_webrtc_client)
     versus_set_qt_test_environment(WebRtcClientTest)
-    # Concurrency regressions must fail the gate instead of hanging ctest/CI
-    # indefinitely if a future is blocked by a real transport deadlock.
-    set_tests_properties(WebRtcClientTest PROPERTIES TIMEOUT 30)
+    # The H.264 and VP9 remote-close cases each allow 45 seconds for ICE teardown.
+    # Leave time for both cases and keep a finite bound for transport deadlocks.
+    set_tests_properties(WebRtcClientTest PROPERTIES TIMEOUT 150)
 
     # Test: ICE config helpers
     add_executable(test_ice_config tests/test_ice_config.cpp)
