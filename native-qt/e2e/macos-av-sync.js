@@ -130,12 +130,19 @@ const api=async(route,body)=>{
   finally {
     for(const recording of recordings)try{await recording.stop();}catch(error){result.recordingError=String(error);result.passed=false;process.exitCode=1;}
     if(child&&child.exitCode===null)child.kill('SIGTERM');
-    // Close the receiver page and its WebRTC tracks before shutting down Chrome.
-    for(const browser of browsers.reverse()) {
+    // Preserve completed measurements even if a Chrome helper keeps a launcher
+    // pipe open after the browser exits. Report a stalled teardown separately.
+    save();
+    const deadline=setTimeout(()=>{
+      result.cleanupError='Browser or fixture server shutdown timed out';
+      result.passed=false;save();console.error(result.cleanupError);process.exit(1);
+    },15000);
+    await Promise.all(browsers.map(async browser=>{
       for(const context of browser.contexts())await context.close().catch(()=>{});
       await browser.close().catch(()=>{});
-    }
-    if(server)await new Promise(resolve=>server.close(resolve));save();
+    }));
+    if(server)await new Promise(resolve=>server.close(resolve));
+    clearTimeout(deadline);
     console.log(JSON.stringify({report,passed:result.passed}));
   }
 })();
