@@ -284,7 +284,8 @@ def main():
     def quit_app():
         nonlocal app
         child = app; ui('quit-menu'); child.wait(timeout=15)
-        assert child.returncode == 0 and not discovery.exists(), 'Quit/discovery cleanup failed'
+        assert child.returncode == 0, f'Publisher quit with status {child.returncode}'
+        assert not discovery.exists(), 'Discovery file remained after clean shutdown'
         debug = Path(os.environ['XDG_STATE_HOME'])/'GameCapture/logs/game-capture-debug.log'
         if debug.exists(): shutil.copy2(debug, report/f'publisher-{child.pid}-debug.log')
         app = None
@@ -655,7 +656,13 @@ def main():
                 result['selectedAppOutputMovePassed'] = True
                 result['desktopControlsPassed'] = True
             quit_app()
-            launch('relaunched',restore=True); quit_app()
+            # On Qt 6.4 a restored form with hidden rows could crash during
+            # shutdown. Reopen that exact layout before counting a pass.
+            result['cleanRestoredExits'] = 0
+            for i in range(3 if args.desktop_features else 1):
+                launch('relaunched' if not i else f'relaunched-{i+1}',restore=True)
+                quit_app()
+                result['cleanRestoredExits'] += 1
             if observer:
                 browser_command('close')
                 observer.stdin.close()

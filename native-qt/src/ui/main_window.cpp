@@ -155,10 +155,25 @@ static void setFormRowVisible(QFormLayout *form, QWidget *field, bool visible) {
         auto *widget = item ? item->widget() : nullptr;
         if (widget && (widget == field || widget->isAncestorOf(field))) {
 #if QT_VERSION >= QT_VERSION_CHECK(6, 4, 0)
+#if QT_VERSION < QT_VERSION_CHECK(6, 5, 0)
+            // Qt 6.4 retains stale vertical indices when skipping hidden
+            // rows. Rewrap their layout items before heightForWidth uses
+            // those indices with a shorter row array. Keep widgets and buddies.
+            if (!visible && form->isRowVisible(row)) {
+                // A spanning item is also returned for FieldRole in Qt 6.4.
+                const auto fieldRole = form->itemAt(row, QFormLayout::SpanningRole)
+                    ? QFormLayout::SpanningRole : QFormLayout::FieldRole;
+                for (auto role : {QFormLayout::LabelRole, fieldRole}) {
+                    auto *cell = form->itemAt(row, role);
+                    if (!cell || !cell->widget()) continue;
+                    const int index = form->indexOf(cell->widget());
+                    if (index >= 0) form->setItem(row, role, form->takeAt(index));
+                }
+            }
+#endif
             form->setRowVisible(row, visible);
 #else
-            // Qt 6.2 (Ubuntu 22.04) predates row visibility. Our form rows
-            // use widget fields, including containers for compound controls.
+            // Qt 6.2 lacks setRowVisible. Compound fields use container widgets.
             widget->setVisible(visible);
             if (auto *label = form->labelForField(widget)) label->setVisible(visible);
             form->invalidate();
@@ -1222,7 +1237,7 @@ void MainWindow::loadPersistedSettings() {
     lastSavedOutputProfiles_ = storedProfiles.value;
 #ifdef __linux__
     outputProfileStatus_->setText(storedProfiles.error);
-    outputProfileStatus_->setVisible(!storedProfiles.ok());
+    setFormRowVisible(advancedForm_, outputProfileStatus_, !storedProfiles.ok());
 #endif
     if (!storedProfiles.ok()) {
         spdlog::warn("[UI] {}", storedProfiles.error.toStdString());
@@ -1379,7 +1394,7 @@ void MainWindow::savePersistedSettings() {
                     // session may still publish; restart after repairing storage.
                     outputProfilesReadable_ = false;
                     outputProfileStatus_->setText(saved.error);
-                    outputProfileStatus_->show();
+                    setFormRowVisible(advancedForm_, outputProfileStatus_, true);
 #endif
                     spdlog::warn("[UI] {}", saved.error.toStdString());
                     updateStatus(saved.error, "error");
@@ -1415,7 +1430,7 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
     if (!deleted.ok()) {
 #ifdef __linux__
         outputProfileStatus_->setText(deleted.error);
-        outputProfileStatus_->show();
+        setFormRowVisible(advancedForm_, outputProfileStatus_, true);
 #endif
         spdlog::warn("[UI] {}", deleted.error.toStdString());
         return false;
@@ -2334,7 +2349,7 @@ void MainWindow::setupUI() {
     advancedForm->addRow("Audio app", audioApplicationPanel);
     connect(audioApplicationRefresh_, &QPushButton::clicked, this, &MainWindow::refreshAudioApplications);
     connect(audioSourceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, audioApplicationPanel]() {
-        audioApplicationPanel->setVisible(audioSourceSelect_->currentData().toString() == "selected-window");
+        setFormRowVisible(advancedForm_, audioApplicationPanel, audioSourceSelect_->currentData().toString() == "selected-window");
     });
     refreshAudioApplications();
     auto *communicationsPanel = new QWidget(this);
@@ -2351,13 +2366,11 @@ void MainWindow::setupUI() {
     communicationsLabel->setBuddy(communicationsOutputSelect_);
     advancedForm->addRow(communicationsLabel, communicationsPanel);
     connect(communicationsOutputRefresh_, &QPushButton::clicked, this, [this] { refreshCommunicationsOutputs(); });
-    connect(audioSourceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, communicationsPanel, communicationsLabel] {
+    connect(audioSourceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, communicationsPanel] {
         const bool visible = audioSourceSelect_->currentData().toString() == "communications-output";
-        communicationsPanel->setVisible(visible);
-        communicationsLabel->setVisible(visible);
+        setFormRowVisible(advancedForm_, communicationsPanel, visible);
     });
-    communicationsPanel->setVisible(audioSourceSelect_->currentData().toString() == "communications-output");
-    communicationsLabel->setVisible(communicationsPanel->isVisible());
+    setFormRowVisible(advancedForm_, communicationsPanel, audioSourceSelect_->currentData().toString() == "communications-output");
     refreshCommunicationsOutputs();
 #endif
 
@@ -2372,7 +2385,9 @@ void MainWindow::setupUI() {
     audioEncodingForm->setContentsMargins(12, 0, 0, 0);
     advancedForm->addRow(audioEncodingPanel_);
     audioEncodingPanel_->hide();
-    connect(audioEncodingToggle_, &QCheckBox::toggled, audioEncodingPanel_, &QWidget::setVisible);
+    connect(audioEncodingToggle_, &QCheckBox::toggled, this, [this](bool show) {
+        setFormRowVisible(advancedForm_, audioEncodingPanel_, show);
+    });
     audioCodecSelect_ = new QComboBox(this);
     audioCodecSelect_->setObjectName("audioCodecSelect");
     audioCodecSelect_->addItem("Opus (48 kHz)", "opus");
@@ -5090,7 +5105,7 @@ void MainWindow::updateOutputControls() {
         setFormRowVisible(advancedForm_, field, !chunkcast);
     setFormRowVisible(advancedForm_, spoutPremultipliedCheck_,
         !chunkcast && sourceModeSelect_->currentData().toString() == "spout");
-    audioEncodingPanel_->setVisible(!chunkcast && audioEncodingToggle_->isChecked());
+    setFormRowVisible(advancedForm_, audioEncodingPanel_, !chunkcast && audioEncodingToggle_->isChecked());
     if (encoderStatusLabel_) encoderStatusLabel_->setVisible(video);
 #endif
     outputSummaryLabel_->setVisible(!vdo && !chunkcast);
