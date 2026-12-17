@@ -36,7 +36,7 @@ jobs:
       - name: Exercise the extracted archive with a separate receiver
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y ffmpeg python3-numpy pulseaudio pulseaudio-utils
+          sudo apt-get install --no-install-recommends -y libopengl0 libegl1 libglx0 libdrm2 ffmpeg python3-numpy pulseaudio pulseaudio-utils
           sed '/^#/d; /^$/d' native-qt/qa/linux-installed-desktop-packages.txt | xargs sudo apt-get install -y --no-install-recommends
           bundle=$(find native-qt/dist -maxdepth 1 -type d -name '*-portable')
           manifest=$(sha256sum "$bundle/release-artifact-manifest.json" | cut -d ' ' -f 1)

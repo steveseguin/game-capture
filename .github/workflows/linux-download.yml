@@ -1,0 +1,89 @@
+name: Linux download verification
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        options: [ubuntu-24.04-arm, ubuntu-24.04]
+      version:
+        description: Stable version without the leading v
+        required: true
+        default: '0.2.69'
+      format:
+        type: choice
+        options: [portable, deb]
+      sha256:
+        description: Expected package SHA-256
+        required: true
+      build_run:
+        description: For pre-upload verification only, use an Actions run ID instead of the public download
+        required: false
+permissions:
+  contents: read
+  actions: read
+jobs:
+  receive:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch and verify package
+        env:
+          VERSION: ${{ inputs.version }}
+          FORMAT: ${{ inputs.format }}
+          EXPECTED: ${{ inputs.sha256 }}
+          BUILD: ${{ inputs.build_run }}
+          RUNNER: ${{ inputs.runner }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          package="game-capture-linux-$(dpkg --print-architecture)-$VERSION"
+          if [[ "$FORMAT" == portable ]]; then package="$package-portable.tar.gz"; else package="$package.deb"; fi
+          if [[ "$BUILD" ]]; then
+            [[ "$BUILD" =~ ^[0-9]+$ ]]
+            gh run download "$BUILD" -n "linux-$FORMAT-$RUNNER" -D fetched
+            cp "fetched/dist/$package" .
+          else
+            base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+            curl -fsSL --retry 3 "$base/$package" -o "$package"
+            curl -fsSL --retry 3 "$base/SHA256SUMS-linux-$VERSION.txt" -o checksums
+            grep -Fx "$EXPECTED  $package" checksums
+          fi
+          echo "$EXPECTED  $package" | sha256sum -c -
+          mkdir payload
+          if [[ "$FORMAT" == portable ]]; then
+            tar -xzf "$package" -C payload --strip-components=1
+            ldd payload/usr/bin/game-capture | grep 'not found' || true
+          else
+            dpkg-deb -x "$package" payload
+            cp payload/usr/share/doc/game-capture/release-artifact-manifest.json payload/
+          fi
+      - name: Exercise the downloaded application and decode its stream
+        env:
+          FORMAT: ${{ inputs.format }}
+          BUILD: ${{ inputs.build_run }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libopengl0 libegl1 libglx0 libdrm2 ffmpeg python3-numpy pulseaudio pulseaudio-utils
+          sed '/^#/d; /^$/d' native-qt/qa/linux-installed-desktop-packages.txt | xargs sudo apt-get install -y --no-install-recommends
+          if [[ "$FORMAT" == deb ]]; then
+            sudo apt-get install -y ./game-capture-linux-*.deb
+            cmp /usr/bin/game-capture payload/usr/bin/game-capture
+          fi
+          manifest=$(sha256sum payload/release-artifact-manifest.json | cut -d ' ' -f 1)
+          args=()
+          if [[ "$BUILD" ]]; then args+=(--desktop-features); fi
+          xvfb-run -a -s '-screen 0 1600x1000x24' python3 native-qt/e2e/linux-private-desktop.py \
+            --reports=reports/desktop --window-manager -- \
+            python3 native-qt/e2e/linux-arm64-bringup.py --publisher=payload/usr/bin/game-capture \
+            --manifest-sha256="$manifest" --reports=reports/media "${args[@]}"
+      - name: Show startup errors
+        if: failure()
+        run: grep -E 'error while loading shared libraries|could not connect to display|platform plugin|cannot open shared object' reports/media/*/initial-app.log || true
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: verification-${{ inputs.runner }}-${{ inputs.format }}
+          path: reports/**/results.json
