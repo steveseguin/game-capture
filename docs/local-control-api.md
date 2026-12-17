@@ -4,6 +4,8 @@ Game Capture can expose an opt-in loopback HTTP JSON API for same-user automatio
 
 The server is disabled by default. When enabled, it binds only to `127.0.0.1`, writes a discovery file, and requires a bearer token for every endpoint except `/health`.
 
+On current `main`, the server saves discovery files, exported diagnostics and issue reports with owner-only access. Windows requires a destination that supports persistent access control lists, such as a local NTFS directory. On Unix the file mode is `0600`. Replacing a file applies the same restrictions. Files from earlier versions keep their existing permissions until replaced.
+
 Each connection handles one HTTP/1.0 or HTTP/1.1 request and closes afterward.
 Connections have a 10-second absolute deadline, including incomplete requests and
 slow readers; at most 32 are active. Requests are limited to 1 MiB including

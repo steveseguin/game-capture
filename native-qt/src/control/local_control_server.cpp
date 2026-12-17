@@ -14,6 +14,7 @@
 #include <QLockFile>
 #include <QRandomGenerator>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
@@ -23,6 +24,12 @@
 
 #include <algorithm>
 #include <utility>
+
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <cstring>
+#include <vector>
+#endif
 
 #include <spdlog/spdlog.h>
 
@@ -89,9 +96,73 @@ bool ensureParentDir(const QString &path) {
 }
 
 bool saveDocument(const QString &path, const QByteArray &bytes) {
+#ifdef Q_OS_WIN
+    // Qt's Windows permissions only control the read-only attribute. Give the
+    // staging file a protected, single-user DACL at creation, even in a shared
+    // report directory. Renaming it also replaces any old destination ACL.
+    struct {
+        TOKEN_USER user;
+        BYTE sid[SECURITY_MAX_SID_SIZE];
+    } identity{};
+    DWORD size = 0;
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenUser, &identity, sizeof(identity), &size)) {
+        return false;
+    }
+    const PSID user = identity.user.User.Sid;
+    alignas(ACL) BYTE storage[sizeof(ACL) + sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE]{};
+    auto *acl = reinterpret_cast<ACL *>(storage);
+    SECURITY_DESCRIPTOR descriptor{};
+    if (!InitializeAcl(acl, sizeof(storage), ACL_REVISION) ||
+        !AddAccessAllowedAce(acl, ACL_REVISION, FILE_ALL_ACCESS, user) ||
+        !InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorOwner(&descriptor, user, FALSE) ||
+        !SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE) ||
+        !SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED)) {
+        return false;
+    }
+
+    const QFileInfo destination(path);
+    const auto temporary = QDir::toNativeSeparators(destination.absoluteDir().filePath(
+        ".gc-" + QUuid::createUuid().toString(QUuid::WithoutBraces) + ".tmp")).toStdWString();
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), &descriptor, FALSE};
+    const HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE,
+                                    0, &attributes, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    bool published = false;
+    const auto cleanup = qScopeGuard([&] {
+        if (!published) {
+            FILE_DISPOSITION_INFO discard{TRUE};
+            SetFileInformationByHandle(file, FileDispositionInfo, &discard, sizeof(discard));
+        }
+        CloseHandle(file);
+    });
+    DWORD flags = 0;
+    DWORD written = 0;
+    if (!GetVolumeInformationByHandleW(file, nullptr, 0, nullptr, nullptr, &flags, nullptr, 0) ||
+        !(flags & FILE_PERSISTENT_ACLS) || bytes.size() > MAXDWORD ||
+        !WriteFile(file, bytes.constData(), static_cast<DWORD>(bytes.size()), &written, nullptr) ||
+        written != bytes.size() || !FlushFileBuffers(file)) {
+        return false;
+    }
+
+    // Keep the exclusive handle until the complete document has its final name.
+    const auto name = QDir::toNativeSeparators(destination.absoluteFilePath()).toStdWString();
+    const auto nameBytes = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+    std::vector<BYTE> buffer(sizeof(FILE_RENAME_INFO) + nameBytes);
+    auto *rename = reinterpret_cast<FILE_RENAME_INFO *>(buffer.data());
+    rename->ReplaceIfExists = TRUE;
+    rename->FileNameLength = nameBytes;
+    std::memcpy(rename->FileName, name.data(), nameBytes);
+    published = SetFileInformationByHandle(file, FileRenameInfo, rename, static_cast<DWORD>(buffer.size()));
+    return published;
+#else
     QSaveFile file(path);
     return file.open(QIODevice::WriteOnly) &&
+           file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner) &&
            file.write(bytes) == bytes.size() && file.commit();
+#endif
 }
 
 QJsonDocument jsonDocumentFromBytes(const QByteArray &bytes) {
@@ -746,17 +817,7 @@ QByteArray LocalControlServer::issueReportJson(const QByteArray &requestBody) {
         report["diagnostics"] = diagnosticsDoc.isObject() ? diagnosticsDoc.object() : QJsonObject{};
     }
 
-    QFile file(reportPath);
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        QJsonObject error{{"ok", false}, {"error", "Could not write issue report"}, {"path", reportPath}};
-        return QJsonDocument(error).toJson(QJsonDocument::Compact);
-    }
-    const QByteArray reportBytes = QJsonDocument(report).toJson(QJsonDocument::Indented);
-    if (file.write(reportBytes) != reportBytes.size() ||
-        file.write("\n") != 1 ||
-        !file.flush()) {
-        file.close();
-        QFile::remove(reportPath);
+    if (!saveDocument(reportPath, QJsonDocument(report).toJson(QJsonDocument::Indented) + '\n')) {
         QJsonObject error{{"ok", false}, {"error", "Could not write issue report"}, {"path", reportPath}};
         return QJsonDocument(error).toJson(QJsonDocument::Compact);
     }

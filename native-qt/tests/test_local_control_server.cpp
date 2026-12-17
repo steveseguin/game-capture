@@ -6,15 +6,53 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTcpSocket>
 #include <QThread>
 
 #include <algorithm>
 
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#include <aclapi.h>
+#else
+#include <sys/stat.h>
+#endif
+
 #include "versus/control/local_control_server.h"
 
 namespace {
+
+void verifyPrivateDocument(const QString &path) {
+#ifdef Q_OS_WIN
+    auto native = QDir::toNativeSeparators(path).toStdWString();
+    PSECURITY_DESCRIPTOR descriptor = nullptr;
+    PSID owner = nullptr;
+    PACL acl = nullptr;
+    QCOMPARE(GetNamedSecurityInfoW(native.data(), SE_FILE_OBJECT,
+                                   OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                   &owner, nullptr, &acl, nullptr, &descriptor), DWORD(ERROR_SUCCESS));
+    const auto cleanup = qScopeGuard([&] { LocalFree(descriptor); });
+    SECURITY_DESCRIPTOR_CONTROL control{};
+    DWORD revision = 0;
+    QVERIFY(GetSecurityDescriptorControl(descriptor, &control, &revision));
+    QVERIFY(control & SE_DACL_PROTECTED);
+    QVERIFY(owner && acl && acl->AceCount == 1);
+    void *entry = nullptr;
+    QVERIFY(GetAce(acl, 0, &entry));
+    auto *allow = static_cast<ACCESS_ALLOWED_ACE *>(entry);
+    QVERIFY(allow->Header.AceType == ACCESS_ALLOWED_ACE_TYPE);
+    QVERIFY(!(allow->Header.AceFlags & INHERITED_ACE));
+    QVERIFY(EqualSid(owner, &allow->SidStart));
+    QVERIFY((allow->Mask & FILE_GENERIC_READ) == FILE_GENERIC_READ);
+    QVERIFY((allow->Mask & FILE_GENERIC_WRITE) == FILE_GENERIC_WRITE);
+#else
+    struct stat info{};
+    QCOMPARE(::stat(QFile::encodeName(path).constData(), &info), 0);
+    QCOMPARE(int(info.st_mode & 0777), 0600);
+#endif
+}
 
 QByteArray httpRequest(quint16 port, const QByteArray &request) {
     QTcpSocket socket;
@@ -78,6 +116,7 @@ class TestLocalControlServer : public QObject {
   private slots:
     void testHealthAndDiscovery();
     void testAuthAndDiagnostics();
+    void testPrivateDiagnosticsReplacement();
     void testRoomQualityDiagnosticsPassThrough();
     void testSourcesAndIssueReport();
     void testRecentLogTailReadsFromEnd();
@@ -103,6 +142,7 @@ void TestLocalControlServer::testHealthAndDiscovery() {
     QCOMPARE(health.value("schema").toString(), QString("game-capture-local-control-v1"));
     QCOMPARE(health.value("port").toInt(), static_cast<int>(server.port()));
 
+    verifyPrivateDocument(config.discoveryPath);
     QFile discovery(config.discoveryPath);
     QVERIFY(discovery.open(QIODevice::ReadOnly));
     const QJsonObject discovered = QJsonDocument::fromJson(discovery.readAll()).object();
@@ -130,6 +170,43 @@ void TestLocalControlServer::testAuthAndDiagnostics() {
     const QByteArray accepted = httpRequest(server.port(), authGet("/diagnostics"));
     QCOMPARE(statusCode(accepted), 200);
     QCOMPARE(responseObject(accepted).value("answer").toInt(), 42);
+}
+
+void TestLocalControlServer::testPrivateDiagnosticsReplacement() {
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString path = dir.filePath("previous diagnostics.json");
+    QFile old(path);
+    QVERIFY(old.open(QIODevice::WriteOnly));
+    QCOMPARE(old.write("previous"), qint64(8));
+    old.close();
+#ifndef Q_OS_WIN
+    QVERIFY(old.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ReadOther));
+#endif
+
+    versus::control::LocalControlServer server;
+    server.setDiagnosticsProvider([] { return QByteArray(R"({"updated":true})"); });
+    versus::control::LocalControlServerConfig config;
+    config.token = "test-token";
+    config.discoveryPath = dir.filePath("control.json");
+    QVERIFY(server.start(config));
+    auto exportTo = [&](const QString &target) {
+        const QJsonObject request{{"command", "export_diagnostics"}, {"path", target}};
+        return httpRequest(server.port(), authPost("/commands", QJsonDocument(request).toJson()));
+    };
+    QCOMPARE(statusCode(exportTo(path)), 200);
+    verifyPrivateDocument(path);
+    QVERIFY(old.open(QIODevice::ReadOnly));
+    QCOMPARE(old.readAll(), QByteArray("{\"updated\":true}\n"));
+    old.close();
+
+    // A failed replacement must not leave the staging document behind.
+    const QString blocked = dir.filePath("existing-directory");
+    QVERIFY(QDir().mkdir(blocked));
+    const auto entries = QDir(dir.path()).entryList(QDir::Files | QDir::Hidden);
+    QCOMPARE(statusCode(exportTo(blocked)), 500);
+    QVERIFY(QFileInfo(blocked).isDir());
+    QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden), entries);
 }
 
 void TestLocalControlServer::testRoomQualityDiagnosticsPassThrough() {
@@ -227,6 +304,7 @@ void TestLocalControlServer::testSourcesAndIssueReport() {
     QCOMPARE(statusCode(reportResponse), 201);
     const QString reportPath = responseObject(reportResponse).value("path").toString();
     QVERIFY(QFile::exists(reportPath));
+    verifyPrivateDocument(reportPath);
 
     QFile report(reportPath);
     QVERIFY(report.open(QIODevice::ReadOnly));
