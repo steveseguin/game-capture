@@ -5,12 +5,21 @@ on:
     branches: [main]
     paths:
       - 'native-qt/**'
+      # Only the fixtures used below need a new two-architecture media run.
+      - '!native-qt/**/*.md'
+      - '!native-qt/e2e/**'
+      - 'native-qt/e2e/linux-arm64-bringup.py'
+      - 'native-qt/e2e/linux-private-desktop.py'
+      - 'native-qt/e2e/linux-installed-desktop.py'
+      - 'native-qt/e2e/linux-ui-control.py'
+      - 'native-qt/e2e/linux-output-profiles.py'
+      - 'native-qt/e2e/linux-secret-service-fixture.py'
       - '.github/workflows/linux-packaged-media.yml'
 permissions:
   contents: read
 concurrency:
-  group: linux-packaged-media-${{ github.ref }}
-  cancel-in-progress: false
+  group: linux-packaged-media-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 jobs:
   packaged-media:
     strategy:

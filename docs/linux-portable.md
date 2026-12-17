@@ -87,6 +87,16 @@ workflows, including foreign-architecture and wrong-package-format rejection.
 Use observer packages from `native-qt/qa/linux-installed-desktop-packages.txt`,
 plus FFmpeg, PulseAudio utilities/server and Python NumPy.
 
+The [Linux download verification workflow](../.github/workflows/linux-download.yml)
+reads the latest release with GitHub Actions' read-only token. The packaged
+application still uses the public endpoint without a token. If the app shows
+“Update check unavailable” and a separate request confirms GitHub throttling,
+the run posts a warning and records `status: rate-limited` and `passed: false`
+in the updater report. The two live lookup cases remain unverified. The workflow
+still requires media playback, package integrity, cache handling and recovery
+after a failed refresh. Rerun after the quota resets for full verification.
+Running `linux-update-network.py` directly keeps the strict live check by default.
+
 Qt 6.2 uses a small widget/label visibility fallback for the form-row API added
 in Qt 6.4. The GUI workflow expands Audio encoding and verifies that switching
 from VDO.Ninja to UDP hides the Opus row and reveals the AAC row. Older PipeWire

@@ -21,6 +21,9 @@ on:
 permissions:
   contents: read
   actions: read
+concurrency:
+  group: linux-download-${{ inputs.version }}-${{ inputs.runner }}-${{ inputs.format }}-${{ inputs.build_run }}-${{ inputs.sha256 }}
+  cancel-in-progress: false
 jobs:
   receive:
     runs-on: ${{ inputs.runner }}
@@ -46,16 +49,18 @@ jobs:
             gh run download "$BUILD" -n "linux-$FORMAT-$RUNNER" -D fetched
             cp "fetched/dist/$package" .
           else
+            # Use the read-only workflow token only here. The GUI and updater
+            # run in later steps with the same anonymous access as users.
+            gh api repos/steveseguin/game-capture/releases/latest > "$RUNNER_TEMP/latest-release.json"
             base="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
-            curl -fsSL --retry 3 "$base/$package" -o "$package"
-            curl -fsSL --retry 3 "$base/SHA256SUMS-linux-$VERSION.txt" -o checksums
+            curl -fsSL --retry 2 --connect-timeout 10 --max-time 45 "$base/$package" -o "$package"
+            curl -fsSL --retry 2 --connect-timeout 10 --max-time 20 "$base/SHA256SUMS-linux-$VERSION.txt" -o checksums
             grep -Fx "$EXPECTED  $package" checksums
           fi
           echo "$EXPECTED  $package" | sha256sum -c -
           mkdir payload
           if [[ "$FORMAT" == portable ]]; then
             tar -xzf "$package" -C payload --strip-components=1
-            ldd payload/usr/bin/game-capture | grep 'not found' || true
           else
             dpkg-deb -x "$package" payload
             cp payload/usr/share/doc/game-capture/release-artifact-manifest.json payload/
@@ -65,12 +70,18 @@ jobs:
           FORMAT: ${{ inputs.format }}
           BUILD: ${{ inputs.build_run }}
         run: |
-          sudo apt-get update
+          sudo apt-get -o Acquire::Retries=2 update
           sudo apt-get install -y --no-install-recommends libopengl0 libegl1 libglx0 libdrm2 ffmpeg python3-numpy pulseaudio pulseaudio-utils
           sed '/^#/d; /^$/d' native-qt/qa/linux-installed-desktop-packages.txt | xargs sudo apt-get install -y --no-install-recommends
           if [[ "$FORMAT" == deb ]]; then
             sudo apt-get install -y ./game-capture-linux-*.deb
             cmp /usr/bin/game-capture payload/usr/bin/game-capture
+          else
+            ldd payload/usr/bin/game-capture > "$RUNNER_TEMP/linked-libraries"
+            if grep 'not found' "$RUNNER_TEMP/linked-libraries"; then
+              echo "::error::Portable package has missing libraries after installing host graphics dependencies"
+              exit 1
+            fi
           fi
           manifest=$(sha256sum payload/release-artifact-manifest.json | cut -d ' ' -f 1)
           args=()
@@ -82,12 +93,28 @@ jobs:
       - name: Check the installed version against the public release
         if: inputs.build_run == ''
         run: |
+          python3 native-qt/e2e/linux-update-network-gate.py
           manifest=$(sha256sum payload/release-artifact-manifest.json | cut -d ' ' -f 1)
           xvfb-run -a -s '-screen 0 1600x1000x24' python3 native-qt/e2e/linux-private-desktop.py \
             --reports=reports/update-desktop --window-manager -- \
             python3 native-qt/e2e/linux-update-network.py --publisher=payload/usr/bin/game-capture \
-            --manifest-sha256="$manifest" --reports=reports/update
-          jq -e '.cases[] | select(.name == "cold-online") | .cache.release.assets | length == 1' reports/update/*/results.json
+            --manifest-sha256="$manifest" --reports=reports/update \
+            --release-json="$RUNNER_TEMP/latest-release.json" --allow-rate-limit
+          report=(reports/update/*/results.json)
+          [[ ${#report[@]} == 1 ]]
+          if jq -e '.status == "rate-limited"' "$report" >/dev/null; then
+            jq -e '.passed == false and .skipped == ["cold-online","warm-online"]
+              and (.rateLimit.httpStatus == 403 or .rateLimit.httpStatus == 429)
+              and (.cases | length == 9) and .cases[-3].name == "unavailable-online"
+              and .cases[-2].name == "failed-refresh" and .cases[-1].name == "warm-after-failure"' "$report" >/dev/null
+            message="GitHub rate limited the live update lookup. Cold and warm online checks are incomplete. Media, cache and failed-refresh checks passed."
+            echo "::warning::$message"
+            echo "**Partial updater verification.** $message" >> "$GITHUB_STEP_SUMMARY"
+          else
+            jq -e '.passed and .status == "passed" and (.cases | length == 10)
+              and ([.cases[] | select(.name == "cold-online") | .cache.release.assets | length] == [1])' "$report" >/dev/null
+            echo "Media and all ten updater checks passed." >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Show startup errors
         if: failure()
         run: grep -E 'error while loading shared libraries|could not connect to display|platform plugin|cannot open shared object' reports/media/*/initial-app.log || true
