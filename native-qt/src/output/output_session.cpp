@@ -20,6 +20,7 @@
 #include <QRegularExpression>
 #include <QTimer>
 #include <QUrl>
+#include <QUrlQuery>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -370,12 +371,12 @@ struct Session::Impl {
             client.setKeyframeRequestCallback([this](uint64_t) { if (!stopping.load()) requestKeyframe(); });
             if (!client.initialize(peer) || client.createOffer().empty()) throw OutputError("WHIP could not create a WebRTC offer.");
             const auto gatheringStart = Clock::now();
-#ifdef __APPLE__
-            // The bundled Mac ICE agent can spend 23.5 seconds retrying an
-            // unavailable advertised server before completing usable candidates.
+#if defined(__APPLE__) || defined(__linux__)
+            // The POSIX ICE agent can spend 23.5 seconds retrying an unavailable
+            // advertised server before completing usable local candidates.
             constexpr auto gatheringTimeout = std::chrono::seconds(30);
 #else
-            // Preserve the existing Windows timeout during Mac integration.
+            // Preserve the existing Windows timeout.
             constexpr auto gatheringTimeout = std::chrono::seconds(10);
 #endif
             while (!stopping.load() && !client.iceGatheringComplete()) {
@@ -549,7 +550,24 @@ struct Session::Impl {
                 }
                 if (config.protocol == Protocol::Rist)
                     args << "-rist_profile" << "main" << "-buffer_size" << QString::number(config.latencyMs) << "-pkt_size" << "1316";
-                args << QString::fromStdString(destinationUrl(config));
+                auto destination = QString::fromStdString(destinationUrl(config));
+#ifdef __linux__
+                if (config.protocol == Protocol::Srt) {
+                    // FFmpeg 6.1 does not URL-decode SRT string options. Pass them
+                    // as literal argv entries, preserving colons, +, %, & and spaces
+                    // without changing Windows/macOS destination serialization.
+                    QUrl url(destination);
+                    QUrlQuery query(url);
+                    const auto streamKey = query.hasQueryItem("streamid") ? QStringLiteral("streamid") : QStringLiteral("srt_streamid");
+                    if (query.hasQueryItem(streamKey)) args << "-srt_streamid" << query.queryItemValue(streamKey, QUrl::FullyDecoded);
+                    if (query.hasQueryItem("passphrase")) args << "-passphrase" << query.queryItemValue("passphrase", QUrl::FullyDecoded);
+                    query.removeAllQueryItems("streamid"); query.removeAllQueryItems("srt_streamid");
+                    query.removeAllQueryItems("passphrase");
+                    url.setQuery(query);
+                    destination = url.toString(QUrl::FullyEncoded);
+                }
+#endif
+                args << destination;
             }
             const auto muxStarted = Clock::now();
             process.start(QString::fromStdString(media.ffmpegPath), args, QIODevice::ReadWrite);
@@ -597,6 +615,15 @@ struct Session::Impl {
             auto lastProgress = Clock::now(), lastVideoInput = Clock::now();
             bool checkedStartup = false;
             qint64 lastFrame = 0, lastOutputTime = -1;
+            bool frameProgressReported = false;
+#ifdef __linux__
+            // Ubuntu FFmpeg 6.1 omits frame= for stream-copy video. Its
+            // advancing output clock still proves mux progress. The separate
+            // video-input watchdog below continues to detect a stalled encoder.
+            constexpr bool allowTimestampOnlyProgress = true;
+#else
+            constexpr bool allowTimestampOnlyProgress = false;
+#endif
             QByteArray progress;
 #ifdef _WIN32
             QByteArray mp4;
@@ -623,15 +650,18 @@ struct Session::Impl {
                     const auto line = progress.left(end).trimmed(); progress.remove(0, end + 1);
                     bool advanced = false;
                     if (line.startsWith("frame=")) {
+                        frameProgressReported = true;
                         const auto frame = line.mid(6).toLongLong();
                         advanced = frame > lastFrame; lastFrame = std::max(lastFrame, frame);
                     } else if (line.startsWith("out_time_us=")) {
                         bool valid = false;
                         const auto time = line.mid(12).toLongLong(&valid);
-                        advanced = valid && time > lastOutputTime && lastFrame > 0;
+                        advanced = valid && time > lastOutputTime &&
+                            (lastFrame > 0 || (allowTimestampOnlyProgress && !frameProgressReported));
                         if (valid) lastOutputTime = std::max(lastOutputTime, time);
                     }
-                    if (!checkedStartup && line.startsWith("progress=") && lastFrame > 0 && lastOutputTime >= 0) {
+                    if (!checkedStartup && line.startsWith("progress=") &&
+                        (lastFrame > 0 || (allowTimestampOnlyProgress && !frameProgressReported)) && lastOutputTime >= 0) {
                         checkedStartup = true;
                         const auto ageMs = (webrtc::mediaTime100ns() - epoch - lastOutputTime*10)/10000;
                         const auto startupMs = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now()-muxStarted).count();
@@ -640,7 +670,7 @@ struct Session::Impl {
                         // session once the endpoint is reachable. Limit this to
                         // one refresh, including on deliberately high-latency links.
                         if (config.protocol == Protocol::Srt && allowStartupRefresh &&
-                            std::max(ageMs, int64_t(startupMs)) > std::max(1500, config.latencyMs + 750))
+                            std::max<int64_t>(ageMs, startupMs) > std::max(1500, config.latencyMs + 750))
                             throw OutputError("SRT connected with stale startup media; refreshing the live session.", false, true);
                     }
                     if (advanced) {

@@ -3,6 +3,18 @@
 #include <cstdint>
 #include <iostream>
 
+// Pulse startup corrected by 48 ms (below the normal reset threshold).
+using versus::audio::monitorBlockStart;
+static_assert(monitorBlockStart(8176, 10480, 10480, 10000) == 10480);
+// PipeWire can report 80 ms of latency even for a fresh 10 ms block.
+static_assert(monitorBlockStart(8176, 7120, 10480, 10000) == 10480);
+// Leaving only 31 live frames from each 480-frame block also breaks stereo.
+static_assert(monitorBlockStart(9551, 10480, 10480, 10000) == 10480);
+// Keep short jitter, real queued backlog and valid future latency distinct.
+static_assert(monitorBlockStart(10480, 10512, 10490, 10000) == 10480);
+static_assert(monitorBlockStart(-1, 7120, 8560, 10000) == 8560);
+static_assert(monitorBlockStart(-1, 11200, 10480, 10000) == 11200);
+
 // Arithmetic regression gate, not packaged-application testing.
 int main() {
     for (const uint32_t block : {128u, 512u, 1024u}) {

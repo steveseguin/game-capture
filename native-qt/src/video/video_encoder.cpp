@@ -5,6 +5,9 @@
 #ifdef __APPLE__
 #include "versus/platform/macos_ffmpeg.h"
 #include "versus/platform/macos_encoder.h"
+#elif defined(__linux__)
+#include "versus/platform/posix_ffmpeg.h"
+#include "versus/platform/linux_encoder.h"
 #endif
 
 #include <spdlog/spdlog.h>
@@ -537,6 +540,8 @@ const char *requestedEncoderModeName(const EncoderConfig &config) {
             return "Intel";
         case HardwareEncoder::AMF:
             return "AMD";
+        case HardwareEncoder::VAAPI: return "VAAPI";
+        case HardwareEncoder::V4L2: return "V4L2 M2M";
         case HardwareEncoder::VideoToolbox:
             return "Apple VideoToolbox";
         case HardwareEncoder::None:
@@ -571,6 +576,8 @@ bool encoderMatchesExplicitSelection(const EncoderConfig &config,
             return lower.find("amd") != std::string::npos ||
                    lower.find("radeon") != std::string::npos ||
                    lower.find("amf") != std::string::npos;
+        case HardwareEncoder::VAAPI: return lower.find("vaapi") != std::string::npos;
+        case HardwareEncoder::V4L2: return lower.find("v4l2m2m") != std::string::npos;
         case HardwareEncoder::VideoToolbox:
             return lower.find("videotoolbox") != std::string::npos;
         case HardwareEncoder::None:
@@ -713,6 +720,8 @@ bool envFlagEnabled(const char *name) {
 std::filesystem::path resolveFfmpegPathImpl(const std::string &configuredPath) {
 #ifdef __APPLE__
     return platform::resolveMacFfmpeg(configuredPath);
+#elif defined(__linux__)
+    return platform::resolvePosixFfmpeg(configuredPath);
 #else
     const std::string configured = trimCopyForPath(configuredPath);
     if (!configured.empty()) {
@@ -768,6 +777,8 @@ std::filesystem::path resolveFfmpegPathImpl(const std::string &configuredPath) {
 bool isBundledFfmpegPath(const std::filesystem::path &path) {
 #ifdef __APPLE__
     return platform::isBundledMacFfmpeg(path);
+#elif defined(__linux__)
+    return platform::isBundledPosixFfmpeg(path);
 #else
     if (path.empty()) {
         return false;
@@ -961,6 +972,9 @@ CommandCaptureResult runCommandCapture(const std::filesystem::path &exe, const s
 #ifdef __APPLE__
     const auto result = platform::runMacFfmpegProbe(exe, args);
     return {result.output, result.started, result.timedOut, result.exitCode};
+#elif defined(__linux__)
+    const auto result = platform::runPosixFfmpegProbe(exe, args);
+    return {result.output, result.started, result.timedOut, result.exitCode};
 #else
     return {};
 #endif
@@ -1013,7 +1027,7 @@ FfmpegProbeInfo probeFfmpegImpl(const std::string &configuredPath) {
     const auto modified = std::filesystem::last_write_time(resolved, modifiedError);
     const std::string cacheKey =
         (info.userOverride ? "user:" : "auto:") +
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
         resolved.lexically_normal().string(); // APFS can be case sensitive.
 #else
         toLowerCopy(resolved.lexically_normal().string());
@@ -1084,7 +1098,7 @@ FfmpegProbeInfo probeFfmpegImpl(const std::string &configuredPath) {
     }
 
     info.hasLibvpxVp9 = textContainsInsensitive(encoderProbe.output, "libvpx-vp9");
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     info.hasLibaomAv1 = textContainsInsensitive(encoderProbe.output, "libaom-av1");
 #endif
     info.gplEnabled = textContainsInsensitive(info.configuration, "--enable-gpl");
@@ -5099,6 +5113,8 @@ class VideoEncoder::Impl {
 
 #elif defined(__APPLE__)
 class VideoEncoder::Impl : public versus::platform::MacVideoEncoder {};
+#elif defined(__linux__)
+class VideoEncoder::Impl : public versus::platform::LinuxVideoEncoder {};
 #else
 // Non-Windows stub
 class VideoEncoder::Impl {
@@ -5437,7 +5453,7 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
 #if defined(_WIN32) && !defined(VERSUS_HAS_FFMPEG)
     (void)presentationTimestamp;
     bool ok = impl_->encode(*input, packet, sourceTimestamp, allowInputBufferReuse);
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(__linux__)
     (void)allowInputBufferReuse;
     bool ok = impl_->encode(*input, packet, sourceTimestamp, presentationTimestamp);
 #else

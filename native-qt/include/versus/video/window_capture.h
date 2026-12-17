@@ -53,6 +53,15 @@ bool frameAdmissionAllowed(const std::function<bool()> &admissionCallback);
 
 }  // namespace detail
 
+#ifdef __linux__
+struct DesktopCaptureOptions {
+    bool showCursor = false;
+    bool rememberSource = false;
+    int cropLeft = 0, cropTop = 0, cropRight = 0, cropBottom = 0;
+    std::string settingsFile;
+};
+#endif
+
 class WindowCapture {
   public:
     using FrameCallback = std::function<void(CapturedFrame)>;
@@ -70,6 +79,14 @@ class WindowCapture {
                       int fps,
                       bool preserveAlpha = false);
     void stopCapture();
+#ifdef __linux__
+    // Reset only before scheduling a new startup. Cancellation is safe from
+    // the UI thread; the startup worker retains ownership of all cleanup.
+    void setDesktopOptions(const DesktopCaptureOptions &options);
+    void prepareCaptureStart();
+    void cancelCaptureStart();
+    bool captureStartCancelled() const;
+#endif
     bool isCapturing() const;
     std::string lastError() const;
     bool usingCompatibilityCapture() const;

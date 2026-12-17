@@ -200,6 +200,19 @@ class VersusApp {
     bool startCapture(const std::string &windowId);
     bool startCapture(VideoSourceMode mode, const std::string &sourceId, bool audioOnly = false);
     void stopCapture();
+#ifdef __linux__
+    void setDesktopCaptureOptions(const video::DesktopCaptureOptions &options) { windowCapture_.setDesktopOptions(options); }
+    bool startWindowPreview(const std::string &sourceId = "portal:window");
+    void requestAudioReconnect() {
+        if (live_.load() && !audioReconnectInProgress_.exchange(true)) audioReconnectRequested_.store(true);
+    }
+    bool audioReconnecting() const { return audioReconnectInProgress_.load(); }
+    bool hasWindowPreview() const { return windowPreview_.load(); }
+    bool isWindowPreviewActive() const;
+    void prepareCaptureStart();
+    void cancelCaptureStart();
+    bool captureStartCancelled() const;
+#endif
     void setSelectedWindow(const std::string &windowId);
     void setVideoSourceMode(VideoSourceMode mode);
 
@@ -208,6 +221,13 @@ class VersusApp {
 
     void setVideoConfig(const versus::video::EncoderConfig &config);
     void setAudioSourceMode(AudioSourceMode mode);
+#ifdef __linux__
+    void setAudioProcess(uint32_t processId, uint64_t processStartTime = 0);
+    void setCommunicationsOutputDeviceId(const std::string &deviceId);
+    std::string audioCaptureWarning() const;
+    bool microphoneIsPrimary() const;
+    std::vector<versus::audio::AudioDeviceInfo> listAudioOutputDevices();
+#endif
     void setIncludeMicrophone(bool enabled);
     void setMicrophoneMuted(bool muted);
     void muteBroadcast(bool muted);
@@ -316,6 +336,11 @@ class VersusApp {
         bool includeMicrophone = false;
         std::string microphoneDeviceId;
         std::optional<audio::InputMap> microphoneMap;
+#ifdef __linux__
+        std::string communicationsOutputDeviceId;
+        uint32_t audioProcessId = 0;
+        uint64_t audioProcessStartTime = 0;
+#endif
         std::string activeMicrophoneSourceName;
     };
     struct PendingRemoteCandidate {
@@ -528,6 +553,11 @@ class VersusApp {
     std::atomic<bool> live_{false};
     platform::AtomicSharedPtr<output::Session> externalOutput_;
     std::atomic<bool> capturing_{false};
+#ifdef __linux__
+    std::atomic<bool> audioReconnectRequested_{false};
+    std::atomic<bool> audioReconnectInProgress_{false};
+    std::atomic<bool> windowPreview_{false};
+#endif
     std::atomic<bool> stopRequested_{false};
     std::atomic<bool> reconnecting_{false};
     std::atomic<bool> videoTrackActive_{false};
@@ -943,7 +973,17 @@ class VersusApp {
     bool includeMicrophone_ = false;
     std::string microphoneDeviceId_;
     std::optional<audio::InputMap> microphoneMap_;
-    std::string activeMicrophoneSourceName_ = "default-microphone";
+#ifdef __linux__
+    // Protected by lifecycleStateMutex_; retain each failed input independently
+    // until its capture generation stops or a new one starts.
+    std::string primaryAudioWarning_, microphoneAudioWarning_;
+    bool microphoneIsPrimary_ = false;
+    void setAudioCaptureWarning(const std::string &message, bool microphone);
+    std::string communicationsOutputDeviceId_;
+    uint32_t audioProcessId_ = 0;
+    uint64_t audioProcessStartTime_ = 0;
+#endif
+    std::string activeMicrophoneSourceName_ = "none";
     std::deque<float> additionalAudioBuffer_;
     uint32_t additionalAudioSampleRate_ = 0;
     uint32_t additionalAudioChannels_ = 0;

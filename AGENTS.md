@@ -3,6 +3,7 @@
 ## Git workflow
 
 - Work only on `main` in this existing primary checkout.
+- Windows, macOS and Linux share the same `main` branch. Bring it up to date with `git pull --ff-only origin main` before making changes on another machine. Resolve any divergence on `main` without force-pushing.
 - Never create or use feature branches or linked Git worktrees. Do not switch away from `main` unless the user explicitly changes this instruction.
 - Commit and push requested changes on `main`, preserving unrelated local edits.
 

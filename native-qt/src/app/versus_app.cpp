@@ -17,6 +17,12 @@
 #include "versus/platform/macos_media_activity.h"
 #include "versus/platform/macos_video_clock.h"
 #endif
+#ifdef __linux__
+#include "versus/platform/linux_system_resources.h"
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+#endif
 
 #include <nlohmann/json.hpp>
 #include <spdlog/spdlog.h>
@@ -861,11 +867,53 @@ std::string VersusApp::lastCaptureError() const {
         return syphonCapture_.lastError();
     }
 #endif
+#ifdef __linux__
+    if (lifecycleStateSnapshot().videoSourceMode == VideoSourceMode::Window) return windowCapture_.lastError();
+#endif
     if (lifecycleStateSnapshot().videoSourceMode == VideoSourceMode::Camera) {
         return cameraCapture_.lastError();
     }
     return {};
 }
+
+#ifdef __linux__
+bool VersusApp::isWindowPreviewActive() const {
+    return windowPreview_.load() && windowCapture_.isCapturing() && getSourceHealth().hasFrame;
+}
+
+bool VersusApp::startWindowPreview(const std::string &sourceId) {
+    if (live_.load() || capturing_.load() || !platform::capabilities().canCapture()) return false;
+    stopCapture();
+    const auto windows = windowCapture_.getWindows();
+    if (windows.empty() || windows.front().id != "portal:window" ||
+        (sourceId != "portal:window" && sourceId != "portal:monitor")) return false;
+    resetSourceHealth(VideoSourceMode::Window, sourceId);
+    windowPreview_.store(true);
+    windowCapture_.setFrameCallback([this](video::CapturedFrame frame) {
+        handleVideoFrame(std::move(frame));
+    });
+    windowCapture_.setFrameAdmissionCallback([this]() {
+        return !live_.load(std::memory_order_acquire) ||
+            encodeThreadRunning_.load(std::memory_order_acquire);
+    });
+    try {
+        if (windowCapture_.startCapture(sourceId, 1280, 720, 30) &&
+            !captureStartCancelled()) {
+            spdlog::info("[App] Local window preview started (video only)");
+            return true;
+        }
+    } catch (...) {
+        stopCapture();
+        throw;
+    }
+    stopCapture();
+    return false;
+}
+
+void VersusApp::prepareCaptureStart() { windowCapture_.prepareCaptureStart(); }
+void VersusApp::cancelCaptureStart() { windowCapture_.cancelCaptureStart(); }
+bool VersusApp::captureStartCancelled() const { return windowCapture_.captureStartCancelled(); }
+#endif
 
 bool VersusApp::startCapture(const std::string &windowId) {
     return startCapture(lifecycleStateSnapshot().videoSourceMode, windowId);
@@ -874,8 +922,14 @@ bool VersusApp::startCapture(const std::string &windowId) {
 bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, bool audioOnly) {
     // A previous startup can fail after one of the capture backends has
     // already opened but before capturing_ becomes true. Always begin from a
-    // fully stopped state, then arm a rollback for every early return below.
-    stopCapture();
+    // fully stopped state (or a video-only granted preview), then arm rollback.
+#ifdef __linux__
+    const bool reuseWindowPreview = mode == VideoSourceMode::Window &&
+        (sourceId == "portal:window" || sourceId == "portal:monitor") &&
+        getSourceHealth().sourceId == sourceId && isWindowPreviewActive();
+    if (!reuseWindowPreview)
+#endif
+        stopCapture();
     {
         std::lock_guard<std::mutex> lock(captureErrorMutex_);
         lastCaptureError_.clear();
@@ -961,14 +1015,20 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
     const auto frameCallback = [this](video::CapturedFrame frame) {
         handleVideoFrame(std::move(frame));
     };
-    windowCapture_.setFrameCallback(frameCallback);
-    windowCapture_.setFrameAdmissionCallback([this]() {
+#ifdef __linux__
+    // Do not replace callbacks while a granted preview is delivering frames.
+    if (!reuseWindowPreview)
+#endif
+    {
+        windowCapture_.setFrameCallback(frameCallback);
+        windowCapture_.setFrameAdmissionCallback([this]() {
         // Capture is rate-limited before readback and handleVideoFrame retains
         // at most two pending images. Keep fresh images even while encoding;
         // rejecting it based on output-thread phase lowers motion cadence.
         return !live_.load(std::memory_order_acquire) ||
             encodeThreadRunning_.load(std::memory_order_acquire);
-    });
+        });
+    }
     spoutCapture_.setFrameCallback(frameCallback);
 #ifdef __APPLE__
     syphonCapture_.setFrameCallback(frameCallback);
@@ -1006,6 +1066,12 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
             std::lock_guard<std::mutex> lock(videoSendMutex_);
             captureConfig = videoConfig_;
         }
+#ifdef __linux__
+        if (reuseWindowPreview) {
+            windowCapture_.setFrameRate(captureConfig.frameRate > 0 ? captureConfig.frameRate : 60);
+            spdlog::info("[App] Reusing granted window preview for publishing");
+        } else
+#endif
         if (!windowCapture_.startCapture(
                 sourceId,
                 captureConfig.width > 0 ? captureConfig.width : 1920,
@@ -1228,6 +1294,9 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
             }
         }
         audioEncoderBitrateKbps_.store(audioConfig.bitrate, std::memory_order_relaxed);
+#ifdef __linux__
+        windowPreview_.store(false);
+#endif
         capturing_ = true;
     }
     startEncodeThread();
@@ -1238,11 +1307,17 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
 
 void VersusApp::stopCapture() {
     stopVideoMaintenanceThread();
+#ifdef __linux__
+    audioReconnectInProgress_.store(false); audioReconnectRequested_.store(false);
+#endif
     stopEncodeThread();
 #ifdef __APPLE__
     syphonCapture_.stopCapture();
 #endif
     windowCapture_.stopCapture();
+#ifdef __linux__
+    windowPreview_.store(false);
+#endif
     spoutCapture_.stopCapture();
     cameraCapture_.stopCapture();
     {
@@ -1272,6 +1347,13 @@ void VersusApp::stopCapture() {
     }
     audioCapture_.StopCapture();
     microphoneAudioCapture_.StopCapture();
+    {
+        std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+        activeMicrophoneSourceName_ = "none";
+#ifdef __linux__
+        primaryAudioWarning_.clear(); microphoneAudioWarning_.clear(); microphoneIsPrimary_ = false;
+#endif
+    }
     primaryAudioResampler_ = {};
     additionalAudioResampler_ = {};
     {
@@ -1308,6 +1390,12 @@ void VersusApp::stopCapture() {
         pendingVideoFrames_.clear();
         cachedVideoFrame_.reset();
     }
+#if defined(__linux__) && defined(__GLIBC__)
+    // Repeated capture sessions leave large freed frame/encoder allocations in
+    // glibc arenas. Return unused pages once workers and queues are retired;
+    // keep allocator trimming out of capture, encode and resize hot paths.
+    malloc_trim(0);
+#endif
 }
 
 void VersusApp::setSelectedWindow(const std::string &windowId) {
@@ -1355,6 +1443,39 @@ void VersusApp::setAudioSourceMode(AudioSourceMode mode) {
     std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
     audioSourceMode_ = mode;
 }
+
+#ifdef __linux__
+bool VersusApp::microphoneIsPrimary() const {
+    std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+    return microphoneIsPrimary_;
+}
+std::string VersusApp::audioCaptureWarning() const {
+    std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+    if (primaryAudioWarning_.empty()) return microphoneAudioWarning_;
+    if (microphoneAudioWarning_.empty() || microphoneAudioWarning_ == primaryAudioWarning_) return primaryAudioWarning_;
+    return primaryAudioWarning_ + "\n" + microphoneAudioWarning_;
+}
+void VersusApp::setAudioCaptureWarning(const std::string &message, bool microphone) {
+    {
+        std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+        (microphone ? microphoneAudioWarning_ : primaryAudioWarning_) = message;
+    }
+    emitRuntimeEvent(message, false);
+}
+std::vector<versus::audio::AudioDeviceInfo> VersusApp::listAudioOutputDevices() {
+    audio::WindowAudioCaptureCore capture;
+    return capture.GetOutputDevices();
+}
+void VersusApp::setCommunicationsOutputDeviceId(const std::string &id) {
+    std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+    communicationsOutputDeviceId_ = id;
+}
+void VersusApp::setAudioProcess(uint32_t pid, uint64_t birth) {
+    std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+    audioProcessId_ = pid;
+    audioProcessStartTime_ = birth;
+}
+#endif
 
 void VersusApp::setIncludeMicrophone(bool enabled) {
     std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
@@ -1570,7 +1691,15 @@ bool VersusApp::goLive(const StartOptions &options) {
     bool signalingConnected = false;
     {
         std::lock_guard<std::mutex> lock(signalingOpsMutex_);
+#ifdef __linux__
+        // The GUI can cancel startup after capture has begun but while the
+        // initial signaling handshake is still pending.
+        signalingConnected = signaling_.connect(options.server, [this]() {
+            return captureStartCancelled();
+        });
+#else
         signalingConnected = signaling_.connect(options.server);
+#endif
     }
     if (!signalingConnected) {
         spdlog::error("[App] Failed to connect to signaling server");
@@ -1674,6 +1803,9 @@ void VersusApp::stopLive() {
     pendingGlobalKeyframe_.store(false);
     stopSignalingRecoveryThread();
     stopVideoMaintenanceThread();
+#ifdef __linux__
+    audioReconnectInProgress_.store(false); audioReconnectRequested_.store(false);
+#endif
     frameQueueMode_ = FrameQueueMode::Normal;
     protectAudio_ = false;
     viewerFallback_ = false;
@@ -2134,6 +2266,12 @@ void VersusApp::populateSystemResourceUsage(ConnectionHealth &health) const {
     health.systemMemoryPercent = resources.memoryPercent;
     health.systemMemoryTotalBytes = resources.memoryTotalBytes;
     health.systemMemoryUsedBytes = resources.memoryUsedBytes;
+#elif defined(__linux__)
+    const auto resources = platform::linuxSystemResources();
+    health.systemCpuPercent = resources.cpuPercent;
+    health.systemMemoryPercent = resources.memoryPercent;
+    health.systemMemoryTotalBytes = resources.memoryTotalBytes;
+    health.systemMemoryUsedBytes = resources.memoryUsedBytes;
 #else
     (void)health;
 #endif
@@ -2351,6 +2489,13 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"reconnecting", reconnecting_.load(std::memory_order_relaxed)},
         {"stop_requested", stopRequested_.load(std::memory_order_relaxed)}
     };
+#ifdef __linux__
+    root["app"]["audio_reconnecting"] = audioReconnecting();
+    root["app"]["window_preview"] = hasWindowPreview();
+    root["app"]["window_preview_active"] = isWindowPreviewActive();
+    root["app"]["primary_audio_capturing"] = audioCapture_.IsCapturing();
+    root["app"]["microphone_capturing"] = microphoneAudioCapture_.IsCapturing();
+#endif
     root["room_quality"] = {
         {"generation", roomQualitySnapshot.generation},
         {"active_room", roomQualitySnapshot.activeRoom},
@@ -2487,6 +2632,11 @@ std::string VersusApp::buildDiagnosticsJson() const {
     }
     root["audio"] = {
         {"source_mode", audioSourceModeName(diagnosticsAudioSourceMode)},
+#ifdef __linux__
+        {"communications_output_device", lifecycleStateSnapshot().communicationsOutputDeviceId},
+        {"capture_warning", audioCaptureWarning()},
+        {"microphone_is_primary", microphoneIsPrimary()},
+#endif
         {"include_microphone", diagnosticsIncludeMicrophone},
         {"microphone_muted", microphoneMuted_.load(std::memory_order_relaxed)},
         {"active_microphone_source", diagnosticsMicrophoneSource},
@@ -2964,8 +3114,17 @@ int VersusApp::refreshPeerTransportsForLocalControl() {
 }
 
 void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
+#ifdef __linux__
+    {
+        std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+        primaryAudioWarning_.clear(); microphoneAudioWarning_.clear(); microphoneIsPrimary_ = false;
+    }
+#endif
     const LifecycleStateSnapshot lifecycleState = lifecycleStateSnapshot();
     const AudioSourceMode audioSourceMode = lifecycleState.audioSourceMode;
+#ifdef __linux__
+    if (lifecycleState.audioProcessId) selectedWindowProcessId = lifecycleState.audioProcessId;
+#endif
     const bool includeMicrophone = lifecycleState.includeMicrophone;
     const std::string microphoneDeviceId = lifecycleState.microphoneDeviceId;
     {
@@ -3101,24 +3260,34 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         spdlog::warn("[Audio] {} microphone capture failed: {}",
                      role,
                      micResult.error.empty() ? "unknown error" : micResult.error);
-#ifdef __APPLE__
+#ifdef __linux__
+        setAudioCaptureWarning(micResult.error.empty() ? "Microphone capture failed." : micResult.error, true);
+#elif defined(__APPLE__)
         emitRuntimeEvent(micResult.error.empty() ? "Microphone capture failed." : micResult.error, false);
 #endif
         setActiveMicrophoneSource("none");
         return false;
     };
     const auto startMicrophoneAsPrimary = [&]() {
-        if (audioSourceMode == AudioSourceMode::DefaultMicrophone)
-            return startMicrophone(primaryCallback, "Primary");
-        // Capture can start before the output session. For Chunkcast, an
-        // added mic must keep its gain and meter even when it is the only
-        // source. The additional input already supports standalone audio.
-        return startMicrophone([this](audio::StreamChunk &&chunk) {
-            if (auto output = externalOutput_.load(); output && output->isChunkcast())
-                handleAdditionalAudioChunk(std::move(chunk));
-            else
-                handlePrimaryAudioChunk(std::move(chunk));
-        }, "Primary");
+        // Chunkcast routes an added mic through the additional channel even
+        // when it is the only input, retaining its independent gain and meter.
+        audio::WindowAudioCaptureCore::StreamCallback callback = primaryCallback;
+        if (audioSourceMode != AudioSourceMode::DefaultMicrophone) {
+            callback = [this](audio::StreamChunk &&chunk) {
+                if (auto output = externalOutput_.load(); output && output->isChunkcast())
+                    handleAdditionalAudioChunk(std::move(chunk));
+                else
+                    handlePrimaryAudioChunk(std::move(chunk));
+            };
+        }
+        const bool started = startMicrophone(callback, "Primary");
+#ifdef __linux__
+        if (started) {
+            std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+            microphoneIsPrimary_ = true;
+        }
+#endif
+        return started;
     };
 
     audio::CaptureResult result;
@@ -3128,8 +3297,12 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                 audio::DefaultAudioEndpoint::MultimediaOutput, primaryCallback);
             break;
         case AudioSourceMode::CommunicationsOutput:
+#ifdef __linux__
+            result = audioCapture_.StartOutputDeviceStreamCapture(lifecycleState.communicationsOutputDeviceId, primaryCallback);
+#else
             result = audioCapture_.StartDefaultEndpointStreamCapture(
                 audio::DefaultAudioEndpoint::CommunicationsOutput, primaryCallback);
+#endif
             break;
         case AudioSourceMode::DefaultMicrophone:
             startMicrophoneAsPrimary();
@@ -3145,17 +3318,25 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         default:
             if (selectedWindowProcessId == 0) {
                 spdlog::warn("[Audio] Selected-window audio requested but no process id was available");
+#ifdef __linux__
+                setAudioCaptureWarning("Choose an Audio app for selected-app audio. Wayland window selection does not identify the audio process.", false);
+#endif
                 if (includeMicrophone) {
                     spdlog::warn("[Audio] Falling back to default microphone/input as primary audio source");
                     startMicrophoneAsPrimary();
                 }
                 return;
             }
+#ifdef __linux__
+            result = audioCapture_.StartProcessStreamCapture(selectedWindowProcessId,
+                lifecycleState.audioProcessId ? lifecycleState.audioProcessStartTime : 0, primaryCallback);
+#else
             result = audioCapture_.StartStreamCapture(selectedWindowProcessId, primaryCallback,
                 audioOutputChannels_.load() == 6 ? 6 : 2);
             if (result.success && audioOutputChannels_.load() == 6 && result.channels == 2) {
                 emitRuntimeEvent("Windows rejected six-channel window audio; capturing stereo instead. Surround channels from this source are unavailable.", false);
             }
+#endif
             break;
     }
 
@@ -3170,6 +3351,9 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         spdlog::warn("[Audio] Capture source={} failed: {}",
                      audioSourceModeName(audioSourceMode),
                      result.error.empty() ? "unknown error" : result.error);
+#ifdef __linux__
+        setAudioCaptureWarning(result.error.empty() ? "Audio capture failed. Select an available audio source." : result.error, false);
+#endif
         if (includeMicrophone && audioSourceMode != AudioSourceMode::DefaultMicrophone) {
             spdlog::warn("[Audio] Falling back to default microphone/input as primary audio source");
             startMicrophoneAsPrimary();
@@ -4419,7 +4603,14 @@ bool VersusApp::applyRuntimeVideoControl(int bitrateKbps,
     const bool bitrateChanged = nextConfig.bitrate != videoConfig_.bitrate;
     const bool resolutionChanged = nextConfig.width != videoConfig_.width || nextConfig.height != videoConfig_.height;
     const bool fpsChanged = nextConfig.frameRate != videoConfig_.frameRate;
-    const bool requiresReinit = resolutionChanged || fpsChanged;
+    const bool requiresReinit = resolutionChanged || fpsChanged
+#ifdef __linux__
+        // libavcodec's libvpx/libaom wrappers read rate control at initialization.
+        // Updating AVCodecContext alone reports a new target without changing
+        // the stream. Use the existing reconfigure/rollback path on Linux.
+        || bitrateChanged
+#endif
+        ;
 
     if (!capturing_) {
         videoConfig_ = nextConfig;
@@ -8128,6 +8319,17 @@ std::shared_ptr<const video::CapturedFrame> VersusApp::getCachedVideoFrame() {
 }
 
 void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
+#ifdef __linux__
+    if (windowPreview_.load()) {
+        // Preview owns only a native video grant and one cached image. It must
+        // not queue encoder work, open audio devices, or publish anything.
+        updateSourceHealthFromFrame(frame);
+        auto image = std::make_shared<const video::CapturedFrame>(std::move(frame));
+        std::lock_guard<std::mutex> lock(latestVideoFrameMutex_);
+        cachedVideoFrame_ = std::move(image);
+        return;
+    }
+#endif
     static int frameCount = 0;
     static auto lastLog = std::chrono::steady_clock::now();
     frameCount++;
@@ -8277,6 +8479,9 @@ void VersusApp::startVideoMaintenanceThread() {
     videoMaintenanceThread_ = std::thread([this, sourceMode, packedAlpha]() {
         int64_t lastInfoBroadcastMs = 0;
         int64_t lastAlphaAnnouncementMs = 0;
+#ifdef __linux__
+        bool primaryAudioWasCapturing = audioCapture_.IsCapturing();
+#endif
 #ifdef __APPLE__
         bool windowSuspended = false;
 #endif
@@ -8331,7 +8536,11 @@ void VersusApp::startVideoMaintenanceThread() {
                         default:
                             message = windowCapture_.lastError();
                             if (message.empty()) {
+#ifdef __linux__
+                                message = "Desktop capture stopped. Select the window or monitor again and restart. Check desktop sharing permission if the chooser is unavailable.";
+#else
                                 message = "Window capture stopped. Select a valid window and start streaming again.";
+#endif
                             }
                             break;
                     }
@@ -8347,10 +8556,39 @@ void VersusApp::startVideoMaintenanceThread() {
                 continue;
             }
 
-#ifdef __APPLE__
-            // AVFoundation stops this exact input on loss; it never opens a
-            // replacement. Reconcile the app state once, outside the native
-            // notification callback, so operators see the loss as well.
+#ifdef __linux__
+            if (audioReconnectRequested_.exchange(false) && !stopRequested_.load()) {
+                // Serialize source teardown/reopen with maintenance and Stop.
+                // Only an explicit operator action reaches this path.
+                audioCapture_.StopCapture(); microphoneAudioCapture_.StopCapture();
+                primaryAudioResampler_ = {}; additionalAudioResampler_ = {};
+                uint32_t pid = 0;
+                const auto state = lifecycleStateSnapshot();
+                if (state.videoSourceMode == VideoSourceMode::Window && !state.audioProcessId) {
+                    for (const auto &window : windowCapture_.getWindows())
+                        if (window.id == state.selectedWindowId) { pid = window.processId; break; }
+                }
+                if (!stopRequested_.load()) startAudioCapture(pid);
+                primaryAudioWasCapturing = audioCapture_.IsCapturing();
+                audioReconnectInProgress_.store(false);
+                emitRuntimeEvent("Selected audio reconnection finished. Check the audio meters and any device warning.", false);
+            }
+            if (primaryAudioWasCapturing && !stopRequested_.load() && !audioCapture_.IsCapturing()) {
+                primaryAudioWasCapturing = false;
+                audioCapture_.StopCapture();
+                primaryAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
+                primaryAudioPeak_.store(0.0f, std::memory_order_relaxed);
+                if (!microphoneAudioCapture_.IsCapturing()) {
+                    audioLevelRms_.store(0.0f, std::memory_order_relaxed);
+                    audioPeak_.store(0.0f, std::memory_order_relaxed);
+                }
+                setAudioCaptureWarning("Primary audio stopped. Video continues. Check the selected audio app/output and audio service, then choose Reconnect selected audio.", false);
+            }
+#endif
+#if defined(__APPLE__) || defined(__linux__)
+            // These backends stop the exact input on loss without replacing it.
+            // Reconcile the app state outside native callbacks so operators
+            // see the loss and stale samples/meters are cleared.
             bool microphoneStopped = false;
             if (!stopRequested_.load() && !microphoneAudioCapture_.IsCapturing()) {
                 std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
@@ -8380,8 +8618,14 @@ void VersusApp::startVideoMaintenanceThread() {
                 const std::string message =
                     "Microphone/input stopped. Audio from this input is off. Reconnect or select an input, then stop and start streaming again.";
                 spdlog::warn("[Audio] {}", message);
+#ifdef __linux__
+                setAudioCaptureWarning(message, true);
+#else
                 emitRuntimeEvent(message, false);
+#endif
             }
+#endif
+#ifdef __APPLE__
             if (sourceMode == VideoSourceMode::Window) {
                 const bool suspended = windowCapture_.isSuspended();
                 if (suspended != windowSuspended) {
@@ -9152,6 +9396,11 @@ VersusApp::LifecycleStateSnapshot VersusApp::lifecycleStateSnapshot() const {
     snapshot.includeMicrophone = includeMicrophone_;
     snapshot.microphoneDeviceId = microphoneDeviceId_;
     snapshot.microphoneMap = microphoneMap_;
+#ifdef __linux__
+    snapshot.communicationsOutputDeviceId = communicationsOutputDeviceId_;
+    snapshot.audioProcessId = audioProcessId_;
+    snapshot.audioProcessStartTime = audioProcessStartTime_;
+#endif
     snapshot.activeMicrophoneSourceName = activeMicrophoneSourceName_;
     return snapshot;
 }

@@ -1,11 +1,17 @@
-﻿#include "versus/ui/main_window.h"
+#include "versus/ui/main_window.h"
 
 #include "versus/ui/update_checker.h"
+#include "versus/video/ffmpeg_bundle_policy.h"
 #include "versus/platform/capabilities.h"
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include "versus/platform/app_paths.h"
+#include "versus/platform/output_profiles.h"
+#endif
+#ifdef __linux__
+#include "versus/platform/linux_shortcuts.h"
+#endif
+#ifdef __APPLE__
 #include "versus/platform/macos_capture.h"
-#include "versus/platform/macos_output_profiles.h"
 #include "versus/platform/macos_audio_choices.h"
 #include "versus/platform/macos_audio_input.h"
 #include <QStandardItemModel>
@@ -52,6 +58,8 @@
 #include <QProcess>
 #include <QRegularExpression>
 #include <QSettings>
+#include <QScopeGuard>
+#include <QStandardItemModel>
 #include <QToolTip>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -120,7 +128,7 @@ static QString canonicalResolution(const QString &text) {
 
 // Output URLs can contain credentials too. Protect the whole profile with the
 // current Windows user's key, rather than persisting just the token securely.
-#ifndef __APPLE__
+#if !defined(__APPLE__) && !defined(__linux__)
 static QByteArray protectOutputProfiles(const QByteArray &input, bool decrypt) {
 #ifdef _WIN32
     if (input.isEmpty()) return {};
@@ -146,7 +154,15 @@ static void setFormRowVisible(QFormLayout *form, QWidget *field, bool visible) {
         if (!item) item = form->itemAt(row, QFormLayout::SpanningRole);
         auto *widget = item ? item->widget() : nullptr;
         if (widget && (widget == field || widget->isAncestorOf(field))) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 4, 0)
             form->setRowVisible(row, visible);
+#else
+            // Qt 6.2 (Ubuntu 22.04) predates row visibility. Our form rows
+            // use widget fields, including containers for compound controls.
+            widget->setVisible(visible);
+            if (auto *label = form->labelForField(widget)) label->setVisible(visible);
+            form->invalidate();
+#endif
             return;
         }
     }
@@ -187,6 +203,10 @@ versus::video::VideoCodec codecFromUiValue(const QString &value) {
 }
 
 bool codecUsesExternalFfmpeg(versus::video::VideoCodec codec) {
+#ifdef __linux__
+    (void)codec;
+    return false; // Native libavcodec is the default; custom helpers are opt-in.
+#endif
 #ifdef __APPLE__
     if (codec == versus::video::VideoCodec::H265) return false;
 #endif
@@ -572,7 +592,7 @@ QIcon makeBrandTrayFallbackIcon() {
 }
 
 QString defaultLogFolderPath() {
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     return platform::logDirectory();
 #else
     QString localAppData = qEnvironmentVariable("LOCALAPPDATA");
@@ -765,6 +785,13 @@ MainWindow::MainWindow(
 #endif
     }
 
+#ifdef __linux__
+    connect(qApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState state) {
+        if (state == Qt::ApplicationActive)
+            QTimer::singleShot(0, this, &MainWindow::finishPendingShareLinkCopy);
+    });
+#endif
+
     // Stats timer (update every second when live)
     statsTimer_ = new QTimer(this);
     statsTimer_->setInterval(1000);
@@ -835,6 +862,11 @@ MainWindow::MainWindow(
                     core_->stopCapture();
                 }
                 isLive_ = false;
+#ifdef __linux__
+                // Fatal cleanup clears the core's audio warnings after the
+                // status update above. Refresh before stopping the stats timer.
+                refreshAudioCaptureWarning();
+#endif
                 if (statsTimer_) {
                     statsTimer_->stop();
                 }
@@ -945,7 +977,7 @@ MainWindow::~MainWindow() {
 bool MainWindow::hasPendingAsyncOperation() const {
     const bool startPending = startFuture_.isValid() && !startFuture_.isFinished();
     const bool stopPending = stopFuture_.isValid() && !stopFuture_.isFinished();
-    return startPending || stopPending;
+    return startPending || stopPending || savingPersistedSettings_;
 }
 
 void MainWindow::maybeQuitAfterPendingOperations() {
@@ -959,6 +991,11 @@ void MainWindow::maybeQuitAfterPendingOperations() {
 
 void MainWindow::requestQuit() {
     quitRequested_ = true;
+#ifdef __linux__
+    if (core_ && (startInProgress_ || (startFuture_.isValid() && !startFuture_.isFinished()))) {
+        core_->cancelCaptureStart();
+    }
+#endif
     if (hasPendingAsyncOperation()) {
         if (forceQuitEnabled_ || quitAfterPendingOps_) {
             forceQuitRequested_ = true;
@@ -983,11 +1020,20 @@ void MainWindow::requestStop() {
     const bool startPending = startFuture_.isValid() && !startFuture_.isFinished();
     if (startInProgress_ || startPending) {
         stopAfterPendingStart_ = true;
+#ifdef __linux__
+        core_->cancelCaptureStart();
+#endif
         updateStatus("Stop requested; waiting for startup to finish...", "connecting");
         return;
     }
 
     const bool stopPending = stopFuture_.isValid() && !stopFuture_.isFinished();
+#ifdef __linux__
+    if (!stopPending && !stopInProgress_ && core_->hasWindowPreview()) {
+        stopWindowPreview();
+        return;
+    }
+#endif
     if (stopInProgress_ || stopPending || !isLive_) {
         return;
     }
@@ -1117,6 +1163,9 @@ void MainWindow::loadPersistedSettings() {
     restoreComboByData(syphonAlphaSelect_, settings.value("syphon/alpha", "straight"));
 #endif
     restoreComboByData(audioSourceSelect_, settings.value("audio/source", "selected-window"));
+#ifdef __linux__
+    refreshCommunicationsOutputs(settings.value("audio/communicationsOutputDeviceId", "").toString());
+#endif
     if (sourceModeSelect_ && audioSourceSelect_) {
         const QString sourceMode = sourceModeSelect_->currentData().toString();
         const QString audioMode = audioSourceSelect_->currentData().toString();
@@ -1166,11 +1215,15 @@ void MainWindow::loadPersistedSettings() {
 
     onBitratePresetChanged(bitrateSelect_ ? bitrateSelect_->currentIndex() : 0);
     outputProfiles_.clear();
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     const auto storedProfiles = platform::loadOutputProfiles(
         QByteArray::fromBase64(settings.value("output/profilesEncrypted").toByteArray()));
     outputProfilesReadable_ = storedProfiles.ok();
     lastSavedOutputProfiles_ = storedProfiles.value;
+#ifdef __linux__
+    outputProfileStatus_->setText(storedProfiles.error);
+    outputProfileStatus_->setVisible(!storedProfiles.ok());
+#endif
     if (!storedProfiles.ok()) {
         spdlog::warn("[UI] {}", storedProfiles.error.toStdString());
         QTimer::singleShot(0, this, [this, message = storedProfiles.error] { updateStatus(message, "error"); });
@@ -1199,6 +1252,12 @@ void MainWindow::loadPersistedSettings() {
     { QSignalBlocker block(outputSelect_); restoreComboByData(outputSelect_, settings.value("output/protocol", "vdo")); }
     switchOutputProtocol();
     syncCodecUiState();
+#ifdef __linux__
+    globalShortcutsCheck_->setChecked(runtimeOptions_.systemIntegrationsEnabled && settings.value("shortcuts/enabled", false).toBool());
+    showCursorCheck_->setChecked(settings.value("capture/showCursor", false).toBool());
+    rememberSourceCheck_->setChecked(settings.value("capture/rememberSource", false).toBool());
+    for (int i = 0; i < 4; ++i) cropMargins_[i]->setValue(settings.value(QString("capture/crop%1").arg(i), 0).toInt());
+#endif
     loadingPersistedSettings_ = false;
     resetOperatorHealthUi();
 }
@@ -1208,7 +1267,25 @@ void MainWindow::savePersistedSettings() {
         return;
     }
 
+    // Secret Service may dispatch UI events while its synchronous operation
+    // runs. A nested first save must not create a second item or overwrite a
+    // newer reference with the outer call's older snapshot.
+    if (savingPersistedSettings_) { saveAgain_ = true; return; }
+    savingPersistedSettings_ = true;
+    const auto finishSave = qScopeGuard([this] {
+        savingPersistedSettings_ = false;
+        if (std::exchange(saveAgain_, false))
+            QTimer::singleShot(0, this, &MainWindow::savePersistedSettings);
+        if (quitRequested_) QTimer::singleShot(0, this, &MainWindow::maybeQuitAfterPendingOperations);
+    });
     QSettings settings = makeUiSettings();
+#ifdef __linux__
+    settings.setValue("shortcuts/enabled", globalShortcutsCheck_->isChecked());
+    settings.setValue("capture/showCursor", showCursorCheck_->isChecked());
+    settings.setValue("capture/rememberSource", rememberSourceCheck_->isChecked());
+    if (!rememberSourceCheck_->isChecked()) settings.remove("capture/portalRestore");
+    for (int i = 0; i < 4; ++i) settings.setValue(QString("capture/crop%1").arg(i), cropMargins_[i]->value());
+#endif
     settings.setValue("window/geometry", saveGeometry());
     settings.setValue("stream/target", streamIdInput_ ? streamIdInput_->text().trimmed() : QString());
     settings.setValue("stream/room", roomInput_ ? roomInput_->text().trimmed() : QString());
@@ -1248,6 +1325,9 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("network/iceMode", iceModeSelect_ ? iceModeSelect_->currentData().toString() : QString("all"));
     settings.setValue("audio/source", audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString("selected-window"));
     settings.setValue("audio/windowSource", preferredWindowAudioSource_);
+#ifdef __linux__
+    settings.setValue("audio/communicationsOutputDeviceId", communicationsOutputSelect_ ? communicationsOutputSelect_->currentData().toString() : QString());
+#endif
     settings.setValue("audio/microphoneMuted", microphoneMuteButton_ && microphoneMuteButton_->isChecked());
     settings.setValue("audio/includeMicrophone", includeMicrophoneCheck_ ? includeMicrophoneCheck_->isChecked() : false);
     settings.setValue("audio/microphoneDeviceId", microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentData().toString() : QString());
@@ -1277,7 +1357,7 @@ void MainWindow::savePersistedSettings() {
                 {"passphrase", QString::fromStdString(config.passphrase)}, {"latencyMs", config.latencyMs},
                 {"aacBitrateKbps", config.aacBitrateKbps}});
         }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
         if (outputProfilesReadable_) {
             const auto reference = QByteArray::fromBase64(settings.value("output/profilesEncrypted").toByteArray());
             const auto data = QJsonDocument(profiles).toJson(QJsonDocument::Compact);
@@ -1285,8 +1365,8 @@ void MainWindow::savePersistedSettings() {
                 return !profile.url.empty() || !profile.bearerToken.empty() || !profile.streamKey.empty() ||
                     !profile.passphrase.empty() || !profile.streamId.empty();
             });
-            // Normal window/VDO use needs no Keychain item. Avoid repeated
-            // Keychain writes when unrelated UI settings are saved.
+            // Normal window/VDO use needs no secret-store item. Avoid repeated
+            // secret-store writes when unrelated UI settings are saved.
             if ((hasDestination || !reference.isEmpty()) && data != lastSavedOutputProfiles_) {
                 const auto saved = platform::saveOutputProfiles(data, reference);
                 if (saved.ok()) {
@@ -1294,6 +1374,13 @@ void MainWindow::savePersistedSettings() {
                     lastSavedOutputProfiles_ = data;
                     settings.setValue("output/protocol", name);
                 } else {
+#ifdef __linux__
+                    // Do not retry a failed autosave on every keystroke. The
+                    // session may still publish; restart after repairing storage.
+                    outputProfilesReadable_ = false;
+                    outputProfileStatus_->setText(saved.error);
+                    outputProfileStatus_->show();
+#endif
                     spdlog::warn("[UI] {}", saved.error.toStdString());
                     updateStatus(saved.error, "error");
                 }
@@ -1322,10 +1409,14 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
     }
 
     QSettings settings = makeUiSettings();
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     const auto deleted = platform::deleteOutputProfiles(
         QByteArray::fromBase64(settings.value("output/profilesEncrypted").toByteArray()));
     if (!deleted.ok()) {
+#ifdef __linux__
+        outputProfileStatus_->setText(deleted.error);
+        outputProfileStatus_->show();
+#endif
         spdlog::warn("[UI] {}", deleted.error.toStdString());
         return false;
     }
@@ -1367,6 +1458,8 @@ void MainWindow::onResetToDefaults() {
         "and the saved window layout.\n\n"
 #ifdef __APPLE__
         "It does not uninstall Game Capture, change macOS privacy permissions, or delete logs.",
+#elif defined(__linux__)
+        "Saved output destinations are removed from your desktop password store. It does not uninstall Game Capture, change system permissions, or delete logs.",
 #else
         "It does not uninstall Game Capture, change Windows Firewall rules, or delete logs.",
 #endif
@@ -1402,6 +1495,12 @@ void MainWindow::connectSettingSignals() {
         savePersistedSettings();
         if (!isLive_) resetOperatorHealthUi();
     };
+#ifdef __linux__
+    connect(globalShortcutsCheck_, &QCheckBox::toggled, this, saveNow);
+    connect(showCursorCheck_, &QCheckBox::toggled, this, saveNow);
+    connect(rememberSourceCheck_, &QCheckBox::toggled, this, saveNow);
+    for (auto *margin : cropMargins_) connect(margin, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
+#endif
     for (auto *field : {outputUrlInput_, outputSecretInput_, outputStreamIdInput_})
         connect(field, &QLineEdit::textChanged, this, saveNow);
     for (auto *field : {outputLatencySpin_, aacBitrateSpin_})
@@ -1479,6 +1578,9 @@ void MainWindow::connectSettingSignals() {
                 saveNow();
             });
     }
+#ifdef __linux__
+    connect(communicationsOutputSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+#endif
     if (includeMicrophoneCheck_) {
         connect(includeMicrophoneCheck_, &QCheckBox::toggled, this, saveNow);
     }
@@ -1543,17 +1645,7 @@ void MainWindow::setupMenuBar() {
 
     copyShareLinkAction_ = fileMenu->addAction("Copy Share Link");
     copyShareLinkAction_->setEnabled(false);
-    connect(copyShareLinkAction_, &QAction::triggered, this, [this]() {
-        if (!core_) {
-            return;
-        }
-        const QString shareLink = QString::fromStdString(core_->getShareLink());
-        if (shareLink.isEmpty()) {
-            return;
-        }
-        QGuiApplication::clipboard()->setText(shareLink);
-        updateStatus("Share link copied to clipboard", "ready");
-    });
+    connect(copyShareLinkAction_, &QAction::triggered, this, &MainWindow::copyShareLink);
 
     openShareLinkAction_ = fileMenu->addAction("Open Share Link");
     openShareLinkAction_->setEnabled(false);
@@ -1646,13 +1738,21 @@ void MainWindow::setupUI() {
     sourceModeSelect_->setObjectName("sourceModeSelect");
     sourceModeSelect_->setAccessibleName("Video source type");
     if (platform::capabilities().canCapture()) {
+#ifdef __linux__
+        sourceModeSelect_->addItem("Window / Desktop", QVariant("window"));
+#else
         sourceModeSelect_->addItem("Window", QVariant("window"));
+#endif
         if (platform::capabilities().cameraCapture) sourceModeSelect_->addItem("Camera / Webcam", QVariant("camera"));
         if (platform::capabilities().spoutCapture) sourceModeSelect_->addItem("Spout2 (avatar apps)", QVariant("spout"));
 #ifdef __APPLE__
         sourceModeSelect_->addItem("Syphon (texture sharing)", QVariant("syphon"));
         sourceModeSelect_->setToolTip(
             "Share an app/game window, a selected camera, or a Syphon sender. Enable Syphon output in the sending app first. Camera and microphone access starts only when you go live.");
+#elif defined(__linux__)
+        sourceModeSelect_->setToolTip(
+            "Share a window, desktop/monitor or camera. On Wayland, select the source in the desktop permission dialog. "
+            "Camera and microphone access starts only when you go live.");
 #else
         sourceModeSelect_->setToolTip(
             "Window captures visible app/game windows. Camera / Webcam captures a Windows video input device. "
@@ -1877,6 +1977,15 @@ void MainWindow::setupUI() {
     previewLabel_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     previewLabel_->setStyleSheet("background-color: #0a141e; border: 1px solid #263443; border-radius: 6px;");
     previewLayout->addWidget(previewLabel_);
+#ifdef __linux__
+    windowPreviewButton_ = new QPushButton("Preview window", this);
+    windowPreviewButton_->setObjectName("windowPreviewButton");
+    windowPreviewButton_->setAccessibleName("Preview window");
+    windowPreviewButton_->setToolTip("Choose a window for a local preview. Audio and publishing start only when you go live.");
+    windowPreviewButton_->hide();
+    connect(windowPreviewButton_, &QPushButton::clicked, this, &MainWindow::onWindowPreviewClicked);
+    previewLayout->addWidget(windowPreviewButton_);
+#endif
     captureSplitter->addWidget(previewFrame);
 
     captureSplitter->setStretchFactor(0, 5);
@@ -1948,6 +2057,51 @@ void MainWindow::setupUI() {
     advancedPanel_ = new QWidget(this);
     auto *advancedForm = advancedForm_ = new QFormLayout(advancedPanel_);
     advancedForm->setSpacing(8);
+#ifdef __linux__
+    showCursorCheck_ = new QCheckBox("Show cursor", this);
+    showCursorCheck_->setAccessibleName("Show cursor");
+    showCursorCheck_->setToolTip("Include the pointer in window or desktop capture. Camera capture is unaffected.");
+    advancedForm->addRow("Capture", showCursorCheck_);
+    globalShortcutsCheck_ = new QCheckBox("Enable global shortcuts", this);
+    globalShortcutsCheck_->setAccessibleName("Enable global shortcuts");
+    globalShortcutsCheck_->setEnabled(runtimeOptions_.systemIntegrationsEnabled);
+    auto *shortcutStatus = new QLabel(this); shortcutStatus->setWordWrap(true);
+    auto *shortcuts = new platform::LinuxShortcuts(this);
+    connect(shortcuts, &platform::LinuxShortcuts::statusChanged, shortcutStatus, &QLabel::setText);
+    connect(globalShortcutsCheck_, &QCheckBox::toggled, shortcuts, &platform::LinuxShortcuts::setEnabled);
+    connect(shortcuts, &platform::LinuxShortcuts::activated, this, [this](int action, bool pressed) {
+        if (action == 0 && pressed && goLiveButton_->isEnabled()) onGoLiveClicked();
+        if (action == 1 && pressed && microphoneMuteButton_->isEnabled()) microphoneMuteButton_->toggle();
+        // Always honor release, including while Stop/start disables controls.
+        // Otherwise a held shortcut could leave the next stream unmuted.
+        if (action == 2 && (!pressed || microphoneMuteButton_->isEnabled()))
+            microphoneMuteButton_->setChecked(!pressed);
+    });
+    advancedForm->addRow(globalShortcutsCheck_); advancedForm->addRow(shortcutStatus);
+    rememberSourceCheck_ = new QCheckBox("Remember Wayland source", this);
+    rememberSourceCheck_->setAccessibleName("Remember Wayland source");
+    rememberSourceCheck_->setToolTip("Ask the desktop to remember your selection. Older desktops may still ask each time. Turning this off forgets the saved selection.");
+    advancedForm->addRow(rememberSourceCheck_);
+    auto *cropRow = new QWidget(this);
+    auto *cropLayout = new QHBoxLayout(cropRow);
+    cropLayout->setContentsMargins(0, 0, 0, 0);
+    const QStringList edges{"Left", "Top", "Right", "Bottom"};
+    for (int i = 0; i < 4; ++i) {
+        auto *spin = cropMargins_[i] = new QSpinBox(this);
+        spin->setRange(0, 8190); spin->setPrefix(edges[i] + " "); spin->setSuffix(" px");
+        spin->setAccessibleName("Crop " + edges[i].toLower());
+        spin->setToolTip("Remove source pixels from this edge before scaling. Applies to window/desktop capture only; zero keeps the full source.");
+        installSpinWheelGuard(spin); cropLayout->addWidget(spin);
+    }
+    advancedForm->addRow("Crop", cropRow);
+    retryAudioButton_ = new QPushButton("Reconnect selected audio", this);
+    retryAudioButton_->setAccessibleName("Reconnect selected audio");
+    retryAudioButton_->setToolTip("Reopen the selected audio sources while video stays live. If you selected a default device, the current desktop default is used.");
+    connect(retryAudioButton_, &QPushButton::clicked, this, [this] {
+        if (core_ && isLive_ && !stopInProgress_ && !startInProgress_) core_->requestAudioReconnect();
+    });
+    advancedForm->addRow(retryAudioButton_);
+#endif
     layout->addWidget(advancedPanel_);
     advancedPanel_->setVisible(false);
     connect(advancedToggle_, &QCheckBox::toggled, this, &MainWindow::onAdvancedToggleChanged);
@@ -2021,6 +2175,14 @@ void MainWindow::setupUI() {
     outputForm_->addRow(outputHelp_);
     advancedForm->addRow(outputPanel_);
     outputPanel_->hide();
+#ifdef __linux__
+    outputProfileStatus_ = new QLabel(this);
+    outputProfileStatus_->setObjectName("outputProfileStorageStatus");
+    outputProfileStatus_->setWordWrap(true);
+    outputProfileStatus_->setStyleSheet(QString("color: %1;").arg(COLOR_RED));
+    advancedForm->addRow(outputProfileStatus_);
+    outputProfileStatus_->hide();
+#endif
 
     roomInput_ = new QLineEdit(this);
     roomInput_->setObjectName("roomInput");
@@ -2140,9 +2302,14 @@ void MainWindow::setupUI() {
     audioSourceSelect_->setObjectName("audioSourceSelect");
     if (platform::capabilities().audioCapture) {
         audioSourceSelect_->addItem("Selected window/app audio", QVariant("selected-window"));
+#ifdef __linux__
+        audioSourceSelect_->addItem("System audio (all apps)", QVariant("default-output"));
+        audioSourceSelect_->addItem("Communications output (selected device)", QVariant("communications-output"));
+#else
         audioSourceSelect_->addItem(platform::capabilities().communicationsAudioCapture ? "Default output mix" : "System audio (all apps)", QVariant("default-output"));
         if (platform::capabilities().communicationsAudioCapture)
             audioSourceSelect_->addItem("Communications output (VOIP)", QVariant("communications-output"));
+#endif
         if (platform::capabilities().microphoneCapture)
             audioSourceSelect_->addItem("Selected microphone/input", QVariant("default-microphone"));
     }
@@ -2152,6 +2319,48 @@ void MainWindow::setupUI() {
         : "Selected app audio includes its child processes and other windows. Default output mix shares audio from all apps.");
     installComboWheelGuard(audioSourceSelect_);
     advancedForm->addRow("Audio Source", audioSourceSelect_);
+#ifdef __linux__
+    audioSourceSelect_->setToolTip("Selected app audio includes its playback streams and child processes. On Wayland, choose the Audio app explicitly. System audio shares all apps on the selected output.");
+    auto *audioApplicationPanel = new QWidget(this);
+    auto *audioApplicationLayout = new QHBoxLayout(audioApplicationPanel);
+    audioApplicationLayout->setContentsMargins(0, 0, 0, 0);
+    audioApplicationSelect_ = new QComboBox(audioApplicationPanel);
+    audioApplicationSelect_->setAccessibleName("Audio app");
+    audioApplicationSelect_->setToolTip("Choose a running audio app for this session. App choices are not restored after relaunch. Refresh after opening an app or starting its sound.");
+    installComboWheelGuard(audioApplicationSelect_);
+    audioApplicationRefresh_ = new QPushButton("Refresh audio apps", audioApplicationPanel);
+    audioApplicationLayout->addWidget(audioApplicationSelect_, 1);
+    audioApplicationLayout->addWidget(audioApplicationRefresh_);
+    advancedForm->addRow("Audio app", audioApplicationPanel);
+    connect(audioApplicationRefresh_, &QPushButton::clicked, this, &MainWindow::refreshAudioApplications);
+    connect(audioSourceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, audioApplicationPanel]() {
+        audioApplicationPanel->setVisible(audioSourceSelect_->currentData().toString() == "selected-window");
+    });
+    refreshAudioApplications();
+    auto *communicationsPanel = new QWidget(this);
+    auto *communicationsLayout = new QHBoxLayout(communicationsPanel);
+    communicationsLayout->setContentsMargins(0, 0, 0, 0);
+    communicationsOutputSelect_ = new QComboBox(communicationsPanel);
+    communicationsOutputSelect_->setAccessibleName("Communications output device");
+    communicationsOutputSelect_->setToolTip("Select the output used by your voice-chat apps. All sound playing through that output is shared. Configure your voice-chat app to play through the same output.");
+    installComboWheelGuard(communicationsOutputSelect_);
+    communicationsOutputRefresh_ = new QPushButton("Refresh outputs", communicationsPanel);
+    communicationsLayout->addWidget(communicationsOutputSelect_, 1);
+    communicationsLayout->addWidget(communicationsOutputRefresh_);
+    auto *communicationsLabel = new QLabel("Communications device", this);
+    communicationsLabel->setBuddy(communicationsOutputSelect_);
+    advancedForm->addRow(communicationsLabel, communicationsPanel);
+    connect(communicationsOutputRefresh_, &QPushButton::clicked, this, [this] { refreshCommunicationsOutputs(); });
+    connect(audioSourceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, communicationsPanel, communicationsLabel] {
+        const bool visible = audioSourceSelect_->currentData().toString() == "communications-output";
+        communicationsPanel->setVisible(visible);
+        communicationsLabel->setVisible(visible);
+    });
+    communicationsPanel->setVisible(audioSourceSelect_->currentData().toString() == "communications-output");
+    communicationsLabel->setVisible(communicationsPanel->isVisible());
+    refreshCommunicationsOutputs();
+#endif
+
 
     audioEncodingToggle_ = new QCheckBox("Audio encoding", this);
     audioEncodingToggle_->setObjectName("audioEncodingToggle");
@@ -2189,7 +2398,7 @@ void MainWindow::setupUI() {
     aacBitrateSpin_->setRange(32, 320); aacBitrateSpin_->setValue(versus::defaults::AudioBitrateKbps); aacBitrateSpin_->setSuffix(" kbps");
     installSpinWheelGuard(aacBitrateSpin_);
     audioEncodingForm->addRow("AAC bitrate", aacBitrateSpin_);
-    audioEncodingForm->setRowVisible(aacBitrateSpin_, false);
+    setFormRowVisible(audioEncodingForm, aacBitrateSpin_, false);
 
     audioChannelsSelect_ = new QComboBox(this);
     audioChannelsSelect_->setObjectName("audioChannelsSelect");
@@ -2274,6 +2483,7 @@ void MainWindow::setupUI() {
 
     remoteControlTokenInput_ = new QLineEdit(this);
     remoteControlTokenInput_->setObjectName("remoteControlTokenInput");
+    remoteControlTokenInput_->setAccessibleName("Control token");
     remoteControlTokenInput_->setPlaceholderText("Optional token (defaults to password or stream ID)");
     remoteControlTokenInput_->setEnabled(false);
     if (auto *remoteTokenRow = wrapSensitiveLineEdit(remoteControlTokenInput_, &remoteControlTokenRevealButton_, "control token", this)) {
@@ -2300,6 +2510,13 @@ void MainWindow::setupUI() {
 #ifdef __APPLE__
         encoderSelect_->addItem("Apple VideoToolbox", QVariant("videotoolbox"));
         encoderSelect_->addItem("Software (x264 / VP9 / AV1)", QVariant("software"));
+#elif defined(__linux__)
+        // Additional devices are exposed when their runtime backend is usable.
+        if (QFileInfo::exists("/dev/nvidiactl"))
+            encoderSelect_->addItem("NVIDIA NVENC", QVariant("nvenc"));
+        encoderSelect_->addItem("VAAPI (Intel/AMD, experimental)", QVariant("vaapi"));
+        encoderSelect_->addItem("V4L2 M2M (supported devices, experimental)", QVariant("v4l2"));
+        encoderSelect_->addItem("Software (x264 / VP9 / AV1 / HEVC)", QVariant("software"));
 #else
         encoderSelect_->addItem("NVIDIA NVENC", QVariant("nvenc"));
         encoderSelect_->addItem("FFmpeg NVENC (Advanced)", QVariant("ffmpeg_nvenc"));
@@ -2451,6 +2668,9 @@ void MainWindow::setupUI() {
     connect(alphaTransportSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this](int) {
         syncCodecUiState();
     });
+#ifdef __linux__
+    connect(ffmpegOptionsInput_, &QLineEdit::textChanged, this, [this]() { refreshFfmpegStatus(); });
+#endif
     connect(ffmpegPathInput_, &QLineEdit::textChanged, this, [this]() {
         refreshFfmpegStatus();
     });
@@ -2494,6 +2714,16 @@ void MainWindow::setupUI() {
     statusLabel_->setWordWrap(true);
     statusLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     layout->addWidget(statusLabel_);
+#ifdef __linux__
+    audioCaptureWarningLabel_ = new QLabel(this);
+    audioCaptureWarningLabel_->setObjectName("audioCaptureWarningLabel");
+    audioCaptureWarningLabel_->setTextFormat(Qt::PlainText);
+    audioCaptureWarningLabel_->setWordWrap(true);
+    audioCaptureWarningLabel_->setAlignment(Qt::AlignCenter);
+    audioCaptureWarningLabel_->setStyleSheet(QString("color: %1; padding: 6px;").arg(COLOR_YELLOW));
+    audioCaptureWarningLabel_->hide();
+
+#endif
 #ifdef __APPLE__
     microphoneWarningLabel_ = new QLabel(this);
     microphoneWarningLabel_->setObjectName("microphoneWarningLabel");
@@ -2721,7 +2951,11 @@ void MainWindow::setupUI() {
                 updateLabel->setText(tr("Update check unavailable"));
                 break;
             case UpdateStatus::NoCompatibleDownload:
+#ifdef __linux__
+                updateLabel->setText(tr("Latest release has no compatible Linux download"));
+#else
                 updateLabel->setText(tr("Latest release has no Apple Silicon download"));
+#endif
                 break;
             }
             releasesLink->setVisible(result.status == UpdateStatus::Available);
@@ -2737,7 +2971,18 @@ void MainWindow::setupUI() {
     scrollArea->setWidgetResizable(true);
     scrollArea->setFrameShape(QFrame::NoFrame);
     scrollArea->setWidget(content);
+#ifdef __linux__
+    // Keep audio failures visible even while the operator scrolls settings or
+    // connection status changes independently of capture health.
+    auto *central = new QWidget(this);
+    auto *centralLayout = new QVBoxLayout(central);
+    centralLayout->setContentsMargins(0, 0, 0, 0);
+    centralLayout->addWidget(audioCaptureWarningLabel_);
+    centralLayout->addWidget(scrollArea, 1);
+    setCentralWidget(central);
+#else
     setCentralWidget(scrollArea);
+#endif
     resize(980, 720);
     setMinimumSize(760, 520);
 
@@ -2796,17 +3041,7 @@ void MainWindow::setupTrayIcon() {
 
     copyShareLinkTrayAction_ = trayMenu_->addAction("Copy Share Link");
     copyShareLinkTrayAction_->setEnabled(false);
-    connect(copyShareLinkTrayAction_, &QAction::triggered, this, [this]() {
-        if (!core_) {
-            return;
-        }
-        const QString shareLink = QString::fromStdString(core_->getShareLink());
-        if (shareLink.isEmpty()) {
-            return;
-        }
-        QGuiApplication::clipboard()->setText(shareLink);
-        updateStatus("Share link copied to clipboard", "ready");
-    });
+    connect(copyShareLinkTrayAction_, &QAction::triggered, this, &MainWindow::copyShareLink);
 
     openShareLinkTrayAction_ = trayMenu_->addAction("Open Share Link");
     openShareLinkTrayAction_->setEnabled(false);
@@ -3057,6 +3292,15 @@ void MainWindow::onWindowSelected(const QString &windowId) {
     selectedWindowId_ = windowId;
     refreshSelectedWindowPreview();
     updateGoLiveButton();
+#ifdef __linux__
+    // A camera that becomes inaccessible disappears on automatic refresh.
+    // Clear its selection and disable startup, but keep the actionable error
+    // until the user selects a source or starts another explicit operation.
+    if (selectedWindowId_.isEmpty() && statusIsError_ && sourceModeSelect_ &&
+        sourceModeSelect_->currentData().toString() == "camera") {
+        return;
+    }
+#endif
     if (isLive_ && chunkcastSelected()) return;
     updateSourceStatus();
 }
@@ -3095,6 +3339,9 @@ void MainWindow::onRefreshWindows() {
     }
     refreshWindowList();
     refreshMicrophoneDevices();
+#ifdef __linux__
+    refreshAudioApplications();
+#endif
     refreshSelectedWindowPreview();
 }
 
@@ -3143,12 +3390,18 @@ void MainWindow::refreshWindowList() {
             windowListWidget_->setEmptyText(
 #ifdef __APPLE__
                 "No cameras detected. Connect a camera, check System Settings > Privacy & Security > Camera, then Refresh.");
+#elif defined(__linux__)
+                "No cameras found. Check connection and permissions, then Refresh.");
 #else
                 "No cameras detected. Connect a camera, allow desktop camera access in Windows Settings, then Refresh.");
 #endif
             auto cameras = core_->listCameras();
             windowListWidget_->setWindowList(cameras);
-            if (selectedWindowId_.isEmpty()) {
+            if (selectedWindowId_.isEmpty()
+#ifdef __linux__
+                && !statusIsError_
+#endif
+            ) {
                 updateStatus(cameras.empty() ? "Waiting for camera" : "Select a camera", "idle");
             }
         } else {
@@ -3168,6 +3421,50 @@ void MainWindow::refreshWindowList() {
         }
     }
 }
+
+#ifdef __linux__
+void MainWindow::refreshCommunicationsOutputs(const QString &preferredId) {
+    if (!communicationsOutputSelect_) return;
+    const auto selected = preferredId.isNull() ? communicationsOutputSelect_->currentData().toString() : preferredId;
+    QSignalBlocker blocker(communicationsOutputSelect_);
+    communicationsOutputSelect_->clear();
+    communicationsOutputSelect_->addItem("Choose a communications output", QString());
+    if (core_) for (const auto &device : core_->listAudioOutputDevices())
+        communicationsOutputSelect_->addItem(QString::fromStdString(device.name), QString::fromStdString(device.id));
+    int index = communicationsOutputSelect_->findData(selected);
+    if (index < 0 && !selected.isEmpty()) {
+        communicationsOutputSelect_->addItem("Selected output unavailable; choose again", selected);
+        index = communicationsOutputSelect_->count() - 1;
+    }
+    communicationsOutputSelect_->setCurrentIndex(index >= 0 ? index : 0);
+}
+void MainWindow::refreshAudioApplications() {
+    if (!audioApplicationSelect_) return;
+    const auto selected = audioApplicationSelect_->currentData().toUInt();
+    const auto birth = audioApplicationSelect_->currentData(Qt::UserRole + 1).toULongLong();
+    const auto label = audioApplicationSelect_->currentText();
+    QSignalBlocker blocker(audioApplicationSelect_);
+    audioApplicationSelect_->clear();
+    const bool wayland = !qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") ||
+        qEnvironmentVariable("XDG_SESSION_TYPE") == "wayland";
+    audioApplicationSelect_->addItem(wayland ? "Choose an audio app" : "Selected X11 window (automatic)", 0u);
+    audio::WindowAudioCaptureCore capture;
+    for (const auto &session : capture.GetAudioSessions()) {
+        const auto name = session.displayName.empty() ? session.executableName : session.displayName;
+        audioApplicationSelect_->addItem(QString::fromStdString(name) + " (PID " + QString::number(session.processId) + ")", session.processId);
+        audioApplicationSelect_->setItemData(audioApplicationSelect_->count() - 1, QVariant::fromValue<qulonglong>(session.processStartTime), Qt::UserRole + 1);
+    }
+    int index = audioApplicationSelect_->findData(selected);
+    if (selected && (index < 0 || audioApplicationSelect_->itemData(index, Qt::UserRole + 1).toULongLong() != birth)) {
+        // Keep the obsolete identity explicit. Never replace a chosen app with
+        // another process, even if its name or PID happens to match.
+        audioApplicationSelect_->addItem(label + " [unavailable; select again]", selected);
+        index = audioApplicationSelect_->count() - 1;
+        audioApplicationSelect_->setItemData(index, QVariant::fromValue<qulonglong>(birth), Qt::UserRole + 1);
+    }
+    audioApplicationSelect_->setCurrentIndex(index >= 0 ? index : 0);
+}
+#endif
 
 void MainWindow::refreshMicrophoneDevices(const QString &preferredDeviceId) {
     if (!microphoneDeviceSelect_) {
@@ -3224,7 +3521,19 @@ void MainWindow::refreshMicrophoneDevices(const QString &preferredDeviceId) {
         }
     }
 
-    const int preferredIndex = microphoneDeviceSelect_->findData(preferred);
+    int preferredIndex = microphoneDeviceSelect_->findData(preferred);
+#ifdef __linux__
+    // An unavailable audio service cannot enumerate even a still-connected
+    // input. Retain the explicit ID so refresh/relaunch does not erase the
+    // user's choice or route a later start to a different microphone.
+    if (preferredIndex < 0 && !preferred.isEmpty() && preferred != "none") {
+        preferredIndex = microphoneDeviceSelect_->count();
+        microphoneDeviceSelect_->addItem("Selected input unavailable; choose again", preferred);
+        microphoneDeviceSelect_->setItemData(preferredIndex,
+            "The selected input is unavailable. Reconnect it or choose another input. "
+            "No replacement microphone will be opened.", Qt::ToolTipRole);
+    }
+#endif
     microphoneDeviceSelect_->setCurrentIndex(preferredIndex >= 0 ? preferredIndex : 0);
     // Refresh blocks combo signals. A disconnected selected device can now
     // resolve to None, so also clear the routing state instead of accidentally
@@ -3348,6 +3657,11 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
     } else if (encoderMode == "amf") {
         config.preferredHardware = versus::video::HardwareEncoder::AMF;
         config.explicitEncoderSelection = true;
+#ifdef __linux__
+    } else if (encoderMode == "vaapi" || encoderMode == "v4l2") {
+        config.preferredHardware = encoderMode == "vaapi" ? video::HardwareEncoder::VAAPI : video::HardwareEncoder::V4L2;
+        config.explicitEncoderSelection = true;
+#endif
     } else if (encoderMode == "software") {
         config.preferredHardware = versus::video::HardwareEncoder::None;
         config.explicitEncoderSelection = true;
@@ -3358,7 +3672,7 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
     if (outputSelect_ && outputSelect_->currentData().toString() != "vdo") {
         config.bFrames = 0;
     }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     // Keep saved software tuning without passing it to native H.264/HEVC encoders,
     // including destinations which select H.264 above.
     if (!config.packedAlpha && config.codec != versus::video::VideoCodec::VP9 &&
@@ -3866,6 +4180,15 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
             ? audioSourceSelect_->currentData().toString()
             : QString("selected-window");
         const bool includeMicrophone = includeMicrophoneCheck_ ? includeMicrophoneCheck_->isChecked() : false;
+#ifdef __linux__
+        const QString communicationsOutputDeviceId = communicationsOutputSelect_->currentData().toString();
+        if (audioSourceValue == "communications-output" && communicationsOutputDeviceId.isEmpty()) {
+            updateStatus("Choose a communications output before streaming", "error");
+            return;
+        }
+        const uint32_t audioProcessId = audioApplicationSelect_ ? audioApplicationSelect_->currentData().toUInt() : 0;
+        const uint64_t audioProcessStartTime = audioApplicationSelect_ ? audioApplicationSelect_->currentData(Qt::UserRole + 1).toULongLong() : 0;
+#endif
         const QString microphoneDeviceId = microphoneDeviceSelect_
             ? microphoneDeviceSelect_->currentData().toString()
             : QString();
@@ -3911,9 +4234,15 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                      static_cast<int>(config.alphaBackgroundMode),
                      config.packedAlpha);
 
+#ifdef __linux__
+        const bool requiresFfmpeg = muxedOutput ||
+            ((config.codec == versus::video::VideoCodec::VP9 || config.codec == versus::video::VideoCodec::AV1 || config.enableAlpha) &&
+             (!config.ffmpegPath.empty() || !config.ffmpegOptions.empty()));
+#else
         const bool requiresFfmpeg =
             (chunkcastSelected() && !audioOnly) || muxedOutput || codecUsesExternalFfmpeg(config.codec) || config.forceFfmpegNvenc || config.enableAlpha ||
             (config.explicitEncoderSelection && (config.preferredHardware == versus::video::HardwareEncoder::QuickSync || config.preferredHardware == versus::video::HardwareEncoder::AMF));
+#endif
 
         const QString streamTargetRaw = (externalOutput || localTest) ? QString() : streamIdInput_->text().trimmed();
         const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);
@@ -3968,6 +4297,10 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         startInProgress_ = true;
         testingLocally_ = localTest;
         localTestReport_.clear();
+#ifdef __linux__
+        applyDesktopCaptureOptions();
+        core_->prepareCaptureStart();
+#endif
         forceQuitEnabled_ = false;
         const quint64 startOpId = ++startOpId_;
         updateStatus("Starting...", "connecting");
@@ -3994,6 +4327,11 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                                            includeMicrophone,
                                            microphoneDeviceId,
                                            microphoneMap,
+#ifdef __linux__
+                                           communicationsOutputDeviceId,
+                                           audioProcessId,
+                                           audioProcessStartTime,
+#endif
                                            primaryAudioGain,
                                            microphoneAudioGain,
                                            audioLimiterEnabled,
@@ -4023,25 +4361,34 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                     if (!info.resolved || !info.error.empty()) {
                         failureStatus = QString("FFmpeg unavailable: %1. Choose a working FFmpeg path or repair the bundled installation.")
                             .arg(QString::fromStdString(info.error));
-                    } else if (info.bundled && (info.gplEnabled || info.nonfreeEnabled)) {
+                    } else if (versus::video::rejectBundledFfmpeg(info.bundled, info.gplEnabled, info.nonfreeEnabled)) {
                         failureStatus = "Bundled FFmpeg rejected (GPL/nonfree flags). Repair the installation.";
                     } else if ((config.codec == versus::video::VideoCodec::VP9 ||
                                 (config.enableAlpha && config.codec == versus::video::VideoCodec::H264)) &&
                                !info.hasLibvpxVp9) {
                         failureStatus = "FFmpeg lacks libvpx-vp9. Choose a compatible FFmpeg for the VP9/alpha workflow.";
                     }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
                     else if (config.codec == versus::video::VideoCodec::AV1 && !info.hasLibaomAv1) {
                         failureStatus = "FFmpeg lacks libaom-av1. Choose a compatible FFmpeg for AV1 publishing.";
                     }
 #endif
                 }
+#ifdef __linux__
+                if (core->captureStartCancelled()) {
+                    failureStatus = "Capture startup cancelled";
+                }
+#endif
                 if (failureStatus.isEmpty()) {
                     const auto sourceMode = videoSourceModeFromUiValue(sourceModeValue);
                     core->setSelectedWindow(selectedWindowId);
                     core->setVideoSourceMode(sourceMode);
                     core->setVideoConfig(config);
                     core->setAudioSourceMode(audioSourceModeFromUiValue(audioSourceValue));
+#ifdef __linux__
+                    core->setAudioProcess(audioProcessId, audioProcessStartTime);
+                    core->setCommunicationsOutputDeviceId(communicationsOutputDeviceId.toStdString());
+#endif
                     core->setIncludeMicrophone(includeMicrophone);
                     core->setMicrophoneDeviceId(microphoneDeviceId.toStdString(), microphoneMap);
                     core->setAudioMixConfig(primaryAudioGain, microphoneAudioGain, audioLimiterEnabled);
@@ -4052,12 +4399,28 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                             : "Failed to apply audio encoding settings";
                     } else if (!core->startCapture(sourceMode, selectedWindowId, options.output.audioOnly)) {
                         const std::string detail = core->lastCaptureError();
+#ifdef __linux__
+                        if (core->captureStartCancelled()) {
+                            failureStatus = "Capture startup cancelled";
+                        } else
+#endif
                         failureStatus = detail.empty()
                             ? QStringLiteral("Failed to start capture")
                             : QString::fromStdString(detail);
                     } else {
+#ifdef __linux__
+                        if (core->captureStartCancelled()) {
+                            failureStatus = "Capture startup cancelled";
+                            cleanupFailedStartup();
+                        } else
+#endif
                         if (!core->goLive(options)) {
+#ifdef __linux__
+                            failureStatus = core->captureStartCancelled()
+                                ? "Capture startup cancelled" : "Failed to connect";
+#else
                             failureStatus = "Failed to connect";
+#endif
                             cleanupFailedStartup();
                         } else {
                             started = true;
@@ -4093,7 +4456,11 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                     self->trials_.clear();
                     self->testingLocally_ = false;
                     self->isLive_ = false;
-                    self->updateStatus(failureStatus.isEmpty() ? "Failed to start stream" : failureStatus, "error");
+                    self->updateStatus(failureStatus.isEmpty() ? "Failed to start stream" : failureStatus,
+#ifdef __linux__
+                        self->core_->captureStartCancelled() ? "idle" :
+#endif
+                        "error");
                     self->setConfigControlsEnabled(true);
                     if (self->previewTimer_) {
                         self->previewTimer_->start();
@@ -4165,7 +4532,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                     self->testingLocally_ ? "Testing locally..." :
                     self->core_->isExternalOutput() ? "Connecting to output..." : "LIVE",
                     self->core_->isExternalOutput() ? "connecting" : "live");
-                self->refreshPublisherCameraPreview();
+                self->refreshPublisherPreview();
 
                 self->updateShareLink();
 
@@ -4297,6 +4664,25 @@ void MainWindow::updateGoLiveButton() {
     if (!goLiveButton_) {
         return;
     }
+#ifdef __linux__
+    if (windowPreviewButton_) {
+        windowPreviewButton_->setVisible(!isLive_ && sourceModeSelect_ &&
+            sourceModeSelect_->currentData().toString() == "window" && selectedWindowId_.startsWith("portal:"));
+        windowPreviewButton_->setEnabled(!startInProgress_ && !stopInProgress_);
+        const QString text = core_ && core_->hasWindowPreview() ? "Stop preview" : "Preview window";
+        windowPreviewButton_->setText(text);
+        windowPreviewButton_->setAccessibleName(text);
+    }
+    if (previewStartInProgress_ || previewStopInProgress_) {
+        goLiveButton_->setText("GO LIVE");
+        goLiveButton_->setAccessibleName("Go live");
+        goLiveButton_->setAccessibleDescription("Wait for the local preview operation to finish.");
+        goLiveButton_->setEnabled(false);
+        if (goLiveAction_) goLiveAction_->setEnabled(false);
+        if (goLiveMenuAction_) goLiveMenuAction_->setEnabled(false);
+        return;
+    }
+#endif
 
     const bool running = isLive_ && !stopInProgress_ && !testingLocally_;
     const bool casting = running && chunkcastSelected();
@@ -4400,6 +4786,30 @@ void MainWindow::updateGoLiveButton() {
     }
 }
 
+#ifdef __linux__
+void MainWindow::refreshAudioCaptureWarning() {
+    if (retryAudioButton_) {
+        const bool reconnecting = core_ && core_->audioReconnecting();
+        retryAudioButton_->setEnabled(isLive_ && !startInProgress_ && !stopInProgress_ && !reconnecting);
+        retryAudioButton_->setText(reconnecting ? "Reconnecting selected audio…" : "Reconnect selected audio");
+    }
+    if (!audioCaptureWarningLabel_) return;
+    const auto warning = core_ ? QString::fromStdString(core_->audioCaptureWarning()) : QString();
+    const auto text = warning.isEmpty() ? QString() : "Audio: " + warning;
+    if (audioCaptureWarningLabel_->text() == text) return;
+    audioCaptureWarningLabel_->setText(text);
+    audioCaptureWarningLabel_->setVisible(!text.isEmpty());
+    if (!text.isEmpty()) {
+#if QT_VERSION >= QT_VERSION_CHECK(6, 8, 0)
+        QAccessibleAnnouncementEvent event(audioCaptureWarningLabel_, text);
+#else
+        QAccessibleEvent event(audioCaptureWarningLabel_, QAccessible::NameChanged);
+#endif
+        QAccessible::updateAccessibility(&event);
+    }
+}
+#endif
+
 void MainWindow::showInputError(QWidget *field, const QString &message) {
     advancedToggle_->setChecked(true);
     field->setFocus();
@@ -4409,11 +4819,17 @@ void MainWindow::showInputError(QWidget *field, const QString &message) {
 
 void MainWindow::updateStatus(const QString &text, const QString &statusClass) {
     invalidField_ = nullptr;
+#ifdef __linux__
+    refreshAudioCaptureWarning();
+#endif
     if (!statusLabel_) {
         return;
     }
     const bool changed = statusLabel_->text() != text;
     statusLabel_->setText(text);
+#ifdef __linux__
+    statusIsError_ = statusClass == "error";
+#endif
 
     QString color;
     if (statusClass == "live") {
@@ -4464,6 +4880,9 @@ void MainWindow::onTrayIconActivated(QSystemTrayIcon::ActivationReason reason) {
 }
 
 void MainWindow::onStatsTimer() {
+#ifdef __linux__
+    refreshAudioCaptureWarning();
+#endif
 #ifdef __APPLE__
     refreshMicrophoneWarning();
 #endif
@@ -4567,7 +4986,7 @@ void MainWindow::onStatsTimer() {
         if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "spout") {
             refreshSelectedWindowPreview();
         } else {
-            refreshPublisherCameraPreview();
+            refreshPublisherPreview();
         }
     } else {
         resetOperatorHealthUi();
@@ -4957,12 +5376,28 @@ void MainWindow::syncCodecUiState() {
 
     const bool externalOutput = outputSelect_ && outputSelect_->currentData().toString() != "vdo";
     const bool muxedOutput = outputSelect_ && ((outputSelect_->currentData().toString() == "srt" || outputSelect_->currentData().toString() == "udp" || outputSelect_->currentData().toString() == "rist") || (outputSelect_->currentData().toString() == "rtmp" || outputSelect_->currentData().toString().startsWith("rtsp")));
+    const QString mode = encoderSelect_->currentData().toString();
+#ifdef __linux__
+    if (auto *model = qobject_cast<QStandardItemModel *>(codecSelect_->model())) {
+        for (int i = 0; i < codecSelect_->count(); ++i) {
+            const auto codec = codecSelect_->itemData(i).toString();
+            const bool allowed = mode == "v4l2" ? codec == "h264" :
+                mode == "vaapi" ? (codec == "h264" || codec == "h265") : true;
+            if (auto *item = model->item(i)) item->setEnabled(allowed);
+        }
+        if (auto *item = model->item(codecSelect_->currentIndex()); item && !item->isEnabled())
+            codecSelect_->setCurrentIndex(codecSelect_->findData("h264"));
+    }
+#endif
     const auto selectedCodec = codecFromUiValue(effectiveCodecValue());
     const bool usesExternalFfmpeg = codecUsesExternalFfmpeg(selectedCodec);
-    const QString mode = encoderSelect_->currentData().toString();
     const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec();
     const bool publishingMp4 = chunkcastSelected() && !audioOnlyCheck_->isChecked();
-    const bool enableFfmpegFields = muxedOutput || mode == "ffmpeg_nvenc" || mode == "qsv" || mode == "amf" || usesExternalFfmpeg || alphaWorkflowSelected;
+    const bool enableFfmpegFields =
+#ifdef __linux__
+        selectedCodec == versus::video::VideoCodec::VP9 || selectedCodec == versus::video::VideoCodec::AV1 ||
+#endif
+        muxedOutput || mode == "ffmpeg_nvenc" || mode == "qsv" || mode == "amf" || usesExternalFfmpeg || alphaWorkflowSelected;
     if (ffmpegPathInput_) {
         ffmpegPathInput_->setEnabled(configControlsEnabled_ && (publishingMp4 || enableFfmpegFields));
 #ifdef _WIN32
@@ -4984,7 +5419,8 @@ void MainWindow::syncCodecUiState() {
         ffmpegOptionsInput_->setToolTip(browserAlphaActive
             ? QString("Browser alpha uses default FFmpeg options. Clear this field to go live.")
             : QString(kFfmpegOptionsTooltip));
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
+        ffmpegOptionsInput_->setPlaceholderText("Optional VP9/AV1 options (for example: -threads 4)");
         const bool softwareCodec = !externalOutput && (selectedCodec == versus::video::VideoCodec::VP9 ||
                                                        selectedCodec == versus::video::VideoCodec::AV1);
         ffmpegOptionsInput_->setEnabled(configControlsEnabled_ && (browserAlphaActive ? leftoverOptions : softwareCodec));
@@ -5105,14 +5541,23 @@ void MainWindow::refreshFfmpegStatus() {
     const bool muxedOutput = outputSelect_ && ((outputSelect_->currentData().toString() == "srt" || outputSelect_->currentData().toString() == "udp" || outputSelect_->currentData().toString() == "rist") || (outputSelect_->currentData().toString() == "rtmp" || outputSelect_->currentData().toString().startsWith("rtsp")));
     const bool alphaWorkflowSelected = alphaWorkflowEffectiveForSelectedCodec();
     const auto selectedCodec = codecFromUiValue(effectiveCodecValue());
+#ifdef __linux__
+    const bool customHelper = (ffmpegPathInput_ && !ffmpegPathInput_->text().trimmed().isEmpty()) ||
+        (ffmpegOptionsInput_ && !ffmpegOptionsInput_->text().trimmed().isEmpty());
+    const bool needsFfmpeg = muxedOutput || (chunkcastSelected() && !audioOnlyCheck_->isChecked()) || (customHelper &&
+        (selectedCodec == versus::video::VideoCodec::VP9 || selectedCodec == versus::video::VideoCodec::AV1 || alphaWorkflowSelected));
+#else
     const bool needsFfmpeg =
         codecSelect_ &&
         (muxedOutput || (chunkcastSelected() && !audioOnlyCheck_->isChecked()) || codecUsesExternalFfmpeg(selectedCodec) ||
          (encoderSelect_ && (encoderSelect_->currentData().toString() == "ffmpeg_nvenc" ||
                              (encoderSelect_->currentData().toString() == "qsv" || encoderSelect_->currentData().toString() == "amf"))) ||
          alphaWorkflowSelected);
+#endif
     if (!needsFfmpeg) {
-#ifdef __APPLE__
+#ifdef __linux__
+        ffmpegStatusLabel_->setText("Leave the path and options empty for default encoding. Custom FFmpeg settings apply to VP9/AV1.");
+#elif defined(__APPLE__)
         ffmpegStatusLabel_->setText("The bundled FFmpeg helper handles VP9, AV1 and SRT, RTMP, RTSP, UDP and RIST output.");
 #else
         ffmpegStatusLabel_->setText("Needed for VP9/AV1/H.265, FFmpeg NVENC, Intel Quick Sync, or OBS alpha.");
@@ -5120,7 +5565,7 @@ void MainWindow::refreshFfmpegStatus() {
         ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
         return;
     }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     ffmpegStatusLabel_->setText("Checking FFmpeg...");
 #else
     ffmpegStatusLabel_->setText("Checking ffmpeg.exe...");
@@ -5183,7 +5628,9 @@ void MainWindow::showFfmpegStatus(const versus::video::FfmpegProbeInfo &info) {
         return;
     }
     if (!info.resolved) {
-#ifdef __APPLE__
+#ifdef __linux__
+        ffmpegStatusLabel_->setText("FFmpeg was not found. Install FFmpeg or choose a compatible executable.");
+#elif defined(__APPLE__)
         ffmpegStatusLabel_->setText("FFmpeg was not found. Repair the bundled installation or select a compatible helper.");
 #else
         ffmpegStatusLabel_->setText("ffmpeg.exe not found. Use the bundled FFmpeg or a compatible custom path for the selected codec/workflow.");
@@ -5196,7 +5643,12 @@ void MainWindow::showFfmpegStatus(const versus::video::FfmpegProbeInfo &info) {
         (alphaWorkflowSelected && selectedCodec == versus::video::VideoCodec::H264);
     const QString source = info.userOverride
         ? QStringLiteral("custom")
-        : (info.bundled ? QStringLiteral("bundled") : QStringLiteral("development"));
+        : (info.bundled ? QStringLiteral("bundled") :
+#ifdef __linux__
+            QStringLiteral("system"));
+#else
+            QStringLiteral("development"));
+#endif
     QString status = QString("Using %1 FFmpeg: %2").arg(source, QString::fromStdString(info.path));
     if (!info.version.empty()) {
         status += QString("\n%1").arg(QString::fromStdString(info.version));
@@ -5218,7 +5670,7 @@ void MainWindow::showFfmpegStatus(const versus::video::FfmpegProbeInfo &info) {
             ? "\nlibvpx-vp9 available; the alpha mask is CPU encoded."
             : "\nlibvpx-vp9 available.";
     }
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     if (selectedCodec == versus::video::VideoCodec::AV1) {
         status += info.hasLibaomAv1 ? "\nlibaom-av1 available; AV1 is CPU encoded." : "\nMissing libaom-av1; AV1 will not start.";
         if (!info.hasLibaomAv1) {
@@ -5245,8 +5697,12 @@ QString MainWindow::audioSourceSummaryText() const {
         return QStringLiteral("Primary: -");
     }
     const QString text = audioSourceSelect_->currentText().trimmed();
-    if (audioSourceSelect_->currentData().toString() == "none") return QStringLiteral("Primary: No audio");
     const int gain = primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100;
+#ifdef __linux__
+    if (isLive_ && core_ && core_->microphoneIsPrimary())
+        return QStringLiteral("Primary: Selected microphone/input (%1%)").arg(gain);
+#endif
+    if (audioSourceSelect_->currentData().toString() == "none") return QStringLiteral("Primary: No audio");
     return QStringLiteral("Primary: %1 (%2%)").arg(text.isEmpty() ? QStringLiteral("-") : text).arg(gain);
 }
 
@@ -5286,7 +5742,11 @@ void MainWindow::refreshMicrophoneWarning() {
 QString MainWindow::microphoneSourceSummaryText() const {
     if (microphoneMuteButton_ && microphoneMuteButton_->isEnabled() && microphoneMuteButton_->isChecked()) return "Mic/input: Muted";
     const QString primarySource = audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString();
-    if (primarySource == QStringLiteral("default-microphone")) {
+    if (primarySource == QStringLiteral("default-microphone")
+#ifdef __linux__
+        || (isLive_ && core_ && core_->microphoneIsPrimary())
+#endif
+    ) {
         return QStringLiteral("Mic/input: Primary source");
     }
     if (!includeMicrophoneCheck_ || !includeMicrophoneCheck_->isChecked()) {
@@ -5464,6 +5924,12 @@ void MainWindow::updateOperatorHealthUi(const versus::app::ConnectionHealth &hea
 }
 
 void MainWindow::setConfigControlsEnabled(bool enabled) {
+#ifdef __linux__
+    const bool captureEditable = enabled && !(core_ && core_->hasWindowPreview());
+    showCursorCheck_->setEnabled(captureEditable);
+    rememberSourceCheck_->setEnabled(captureEditable);
+    for (auto *margin : cropMargins_) margin->setEnabled(captureEditable);
+#endif
     configControlsEnabled_ = enabled;
     const bool switchingSource = isLive_ && chunkcastSelected() && !startInProgress_ && !stopInProgress_ && !testingLocally_;
     audioOnlyCheck_->setEnabled(enabled);
@@ -5551,6 +6017,12 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     }
     if (audioSourceSelect_) {
         audioSourceSelect_->setEnabled(enabled && platform::capabilities().audioCapture);
+#ifdef __linux__
+        if (communicationsOutputSelect_) communicationsOutputSelect_->setEnabled(enabled);
+        if (communicationsOutputRefresh_) communicationsOutputRefresh_->setEnabled(enabled);
+        if (audioApplicationSelect_) audioApplicationSelect_->setEnabled(enabled);
+        if (audioApplicationRefresh_) audioApplicationRefresh_->setEnabled(enabled);
+#endif
     }
     if (audioBitrateSpin_) {
         audioBitrateSpin_->setEnabled(enabled);
@@ -5599,6 +6071,42 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     syncCodecUiState();
 }
 
+void MainWindow::copyShareLink() {
+    if (!core_) return;
+    const auto link = QString::fromStdString(core_->getShareLink());
+    if (link.isEmpty()) return;
+#ifdef __linux__
+    // GNOME rejects Wayland clipboard offers from an unfocused client. A tray
+    // menu belongs to the shell, so complete its request after our window gains
+    // focus instead of claiming that an unaccepted clipboard write succeeded.
+    if (QGuiApplication::platformName().startsWith("wayland") &&
+        (!isVisible() || QGuiApplication::applicationState() != Qt::ApplicationActive)) {
+        pendingShareLinkCopy_ = link;
+        updateStatus("Activate this window to finish copying the share link.", "ready");
+        if (isMinimized()) showNormal(); else show();
+        raise();
+        activateWindow();
+        if (showHideAction_) showHideAction_->setText("Hide");
+        QTimer::singleShot(0, this, &MainWindow::finishPendingShareLinkCopy);
+        return;
+    }
+    pendingShareLinkCopy_.clear();
+#endif
+    QGuiApplication::clipboard()->setText(link);
+    updateStatus("Share link copied to clipboard", "ready");
+}
+
+#ifdef __linux__
+void MainWindow::finishPendingShareLinkCopy() {
+    if (pendingShareLinkCopy_.isEmpty() || quitRequested_ || !isVisible() ||
+        QGuiApplication::applicationState() != Qt::ApplicationActive) return;
+    const auto link = pendingShareLinkCopy_;
+    pendingShareLinkCopy_.clear();
+    QGuiApplication::clipboard()->setText(link);
+    updateStatus("Share link copied to clipboard", "ready");
+}
+#endif
+
 void MainWindow::updateTrayLiveIndicator(bool live) {
     if (!trayIcon_) {
         return;
@@ -5607,6 +6115,81 @@ void MainWindow::updateTrayLiveIndicator(bool live) {
     trayIcon_->setToolTip(live ? APP_TRAY_LIVE : APP_TRAY_IDLE);
     trayIcon_->setIcon(makeTrayLiveIcon(trayBaseIcon_, live));
 }
+
+#ifdef __linux__
+void MainWindow::applyDesktopCaptureOptions() {
+    video::DesktopCaptureOptions options;
+    options.showCursor = showCursorCheck_->isChecked();
+    options.rememberSource = rememberSourceCheck_->isChecked();
+    options.cropLeft = cropMargins_[0]->value(); options.cropTop = cropMargins_[1]->value();
+    options.cropRight = cropMargins_[2]->value(); options.cropBottom = cropMargins_[3]->value();
+    if (runtimeOptions_.persistedSettingsEnabled) options.settingsFile = makeUiSettings().fileName().toStdString();
+    core_->setDesktopCaptureOptions(options);
+}
+
+void MainWindow::onWindowPreviewClicked() {
+    if (!core_ || isLive_ || startInProgress_ || stopInProgress_ || hasPendingAsyncOperation()) return;
+    if (core_->hasWindowPreview()) { stopWindowPreview(); return; }
+    if (!sourceModeSelect_ || sourceModeSelect_->currentData().toString() != "window" ||
+        !selectedWindowId_.startsWith("portal:")) return;
+    previewStartInProgress_ = startInProgress_ = true;
+    stopAfterPendingStart_ = false;
+    applyDesktopCaptureOptions();
+    core_->prepareCaptureStart();
+    setConfigControlsEnabled(false);
+    updateStatus("Choose a window for local preview. Audio and publishing are off.", "connecting");
+    refreshSelectedWindowPreview();
+    updateGoLiveButton();
+    struct Result { bool started = false; QString error; };
+    auto result = std::make_shared<Result>();
+    auto *watcher = new QFutureWatcher<void>(this);
+    connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher, result]() {
+        watcher->deleteLater();
+        previewStartInProgress_ = startInProgress_ = false;
+        const bool stopRequested = stopAfterPendingStart_;
+        stopAfterPendingStart_ = false;
+        setConfigControlsEnabled(true);
+        updateStatus(result->started ? "Local preview — audio and publishing are off."
+                                    : result->error.isEmpty() ? "Window preview cancelled or unavailable." : result->error,
+                     result->started || result->error.isEmpty() ? "idle" : "error");
+        refreshSelectedWindowPreview();
+        updateGoLiveButton();
+        if (stopRequested && core_->hasWindowPreview()) stopWindowPreview();
+        else maybeQuitAfterPendingOperations();
+    });
+    auto *core = core_;
+    const auto sourceId = selectedWindowId_.toStdString();
+    startFuture_ = QtConcurrent::run([core, result, sourceId]() {
+        try { result->started = core->startWindowPreview(sourceId); }
+        catch (const std::exception &error) { result->error = QString::fromUtf8(error.what()); }
+        catch (...) { result->error = "Window preview failed; see log."; }
+    });
+    watcher->setFuture(startFuture_);
+}
+
+void MainWindow::stopWindowPreview() {
+    if (!core_ || startInProgress_ || stopInProgress_ || hasPendingAsyncOperation()) return;
+    previewStopInProgress_ = stopInProgress_ = true;
+    setConfigControlsEnabled(false);
+    previewLabel_->setPixmap(QPixmap());
+    previewLabel_->setText("Stopping local preview...");
+    previewLabel_->setAccessibleDescription(previewLabel_->text());
+    updateGoLiveButton();
+    auto *watcher = new QFutureWatcher<void>(this);
+    connect(watcher, &QFutureWatcher<void>::finished, this, [this, watcher]() {
+        watcher->deleteLater();
+        previewStopInProgress_ = stopInProgress_ = false;
+        setConfigControlsEnabled(true);
+        updateStatus("Local preview stopped.", "idle");
+        refreshSelectedWindowPreview();
+        updateGoLiveButton();
+        maybeQuitAfterPendingOperations();
+    });
+    auto *core = core_;
+    stopFuture_ = QtConcurrent::run([core]() { core->stopCapture(); });
+    watcher->setFuture(stopFuture_);
+}
+#endif
 
 void MainWindow::refreshSelectedWindowPreview() {
     if (!previewLabel_) {
@@ -5624,7 +6207,19 @@ void MainWindow::refreshSelectedWindowPreview() {
     const bool texturePreview = sourceMode == "spout" || sourceMode == "syphon";
     previewLabel_->setWordWrap(sourceMode == "spout");
     previewLabel_->setAccessibleName(texturePreview ? QString() : QStringLiteral("Selected source preview"));
+#ifdef __linux__
+    if (core_ && core_->hasWindowPreview() && !startInProgress_ && !stopInProgress_ &&
+        (sourceMode != "window" || !selectedWindowId_.startsWith("portal:") || !core_->isWindowPreviewActive())) {
+        stopWindowPreview();
+    }
+    if (sourceMode != "camera" &&
+        (sourceMode != "window" || !selectedWindowId_.startsWith("portal:")))
+        previewLabel_->setAccessibleDescription(QString());
+#endif
     if (selectedWindowId_.isEmpty()) {
+#ifdef __linux__
+        previewLabel_->setAccessibleDescription(QString());
+#endif
         previewLabel_->setPixmap(QPixmap());
         previewLabel_->setText(
 #ifdef __APPLE__
@@ -5637,6 +6232,25 @@ void MainWindow::refreshSelectedWindowPreview() {
                     : "Select a window to see live preview"));
         return;
     }
+
+#ifdef __linux__
+    if (sourceMode == "window" && selectedWindowId_.startsWith("portal:")) {
+        if (previewStartInProgress_ || previewStopInProgress_) {
+            previewLabel_->setPixmap(QPixmap());
+            previewLabel_->setText(previewStartInProgress_ ? "Choose a window in the desktop permission dialog."
+                                                         : "Stopping local preview...");
+            previewLabel_->setAccessibleDescription(previewLabel_->text());
+        } else if (isLive_ || (core_ && core_->isWindowPreviewActive())) {
+            refreshPublisherPreview();
+        } else {
+            previewLabel_->setPixmap(QPixmap());
+            previewLabel_->setText("Preview window to choose a source before going live.\nYour desktop will ask for permission.");
+            previewLabel_->setWordWrap(true);
+            previewLabel_->setAccessibleDescription(previewLabel_->text());
+        }
+        return;
+    }
+#endif
 
     if (sourceMode == "camera") {
         previewLabel_->setPixmap(QPixmap());
@@ -5686,6 +6300,9 @@ void MainWindow::refreshSelectedWindowPreview() {
         }
         lines << "Camera opens when streaming starts";
         previewLabel_->setText(lines.join('\n'));
+#ifdef __linux__
+        previewLabel_->setAccessibleDescription(previewLabel_->text());
+#endif
         return;
     }
 
@@ -5790,16 +6407,35 @@ void MainWindow::refreshSelectedWindowPreview() {
         Qt::SmoothTransformation));
 }
 
-void MainWindow::refreshPublisherCameraPreview() {
-    if (!previewLabel_ || !core_ || !isLive_ || !sourceModeSelect_ ||
-        sourceModeSelect_->currentData().toString() != QStringLiteral("camera")) {
+void MainWindow::refreshPublisherPreview() {
+    if (!previewLabel_ || !core_ || !sourceModeSelect_) {
+        return;
+    }
+#ifdef __linux__
+    if (!isLive_ && !core_->isWindowPreviewActive()) return;
+#else
+    if (!isLive_) return;
+#endif
+    const auto sourceMode = sourceModeSelect_->currentData().toString();
+    const bool camera = sourceMode == QStringLiteral("camera");
+    if (!camera
+#ifdef __linux__
+        && sourceMode != QStringLiteral("window")
+#endif
+    ) {
         return;
     }
 
+    // Reuse the current capture generation; Wayland preview must not create a
+    // second portal session or retain pixels after consent/capture has ended.
+#ifdef __linux__
+    previewLabel_->setAccessibleDescription(!isLive_ ? "Local window preview. Audio and publishing are off."
+        : camera ? "Live preview of the selected camera" : "Live preview of the selected window");
+#endif
     const auto frame = core_->getPublisherPreviewFrame();
     if (!frame || frame->data.empty() || frame->width <= 0 || frame->height <= 0) {
         previewLabel_->setPixmap(QPixmap());
-        previewLabel_->setText("Waiting for live camera preview...");
+        previewLabel_->setText(camera ? "Waiting for live camera preview..." : "Waiting for live window preview...");
         return;
     }
 
@@ -5830,7 +6466,8 @@ void MainWindow::refreshPublisherCameraPreview() {
 
     if (image.isNull()) {
         previewLabel_->setPixmap(QPixmap());
-        previewLabel_->setText("Live camera preview is unavailable for this pixel format");
+        previewLabel_->setText(camera ? "Live camera preview is unavailable for this pixel format"
+                                      : "Live window preview is unavailable for this pixel format");
         return;
     }
 
@@ -5851,6 +6488,9 @@ void MainWindow::refreshPublisherCameraPreview() {
 
 void MainWindow::closeEvent(QCloseEvent *event) {
     savePersistedSettings();
+#ifdef __linux__
+    pendingShareLinkCopy_.clear();
+#endif
 
     if (!runtimeOptions_.systemIntegrationsEnabled) {
         QMainWindow::closeEvent(event);
@@ -5886,6 +6526,11 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
     if (hasPendingAsyncOperation() && !forceQuitRequested_) {
         quitRequested_ = true;
+#ifdef __linux__
+        if (core_ && (startInProgress_ || (startFuture_.isValid() && !startFuture_.isFinished()))) {
+            core_->cancelCaptureStart();
+        }
+#endif
         if (forceQuitEnabled_ || quitAfterPendingOps_) {
             forceQuitRequested_ = true;
             qApp->setProperty("force_exit_without_shutdown", true);

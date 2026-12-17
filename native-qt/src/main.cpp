@@ -1,4 +1,4 @@
-﻿#include <QApplication>
+#include <QApplication>
 #include <QIcon>
 #include <QSettings>
 #include <QFileInfo>
@@ -28,6 +28,9 @@
 
 #include <spdlog/spdlog.h>
 #include <spdlog/sinks/basic_file_sink.h>
+#ifdef __linux__
+#include <spdlog/sinks/rotating_file_sink.h>
+#endif
 #include <spdlog/sinks/stdout_sinks.h>
 #include <rtc/rtc.hpp>
 
@@ -37,7 +40,7 @@
 #include "versus/ui/main_window.h"
 #include "versus/video/window_capture.h"
 #include "versus/platform/capabilities.h"
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
 #include "versus/platform/app_paths.h"
 #include <QColorSpace>
 #include <QSurfaceFormat>
@@ -66,7 +69,7 @@ std::string resolveLogFilePath() {
     std::error_code ec;
     std::filesystem::create_directories(logDir, ec);
     return (logDir / "game-capture-debug.log").string();
-#elif defined(__APPLE__)
+#elif defined(__APPLE__) || defined(__linux__)
     return QDir(versus::platform::logDirectory()).filePath("game-capture-debug.log").toStdString();
 #else
     return "game-capture-debug.log";
@@ -259,6 +262,10 @@ int main(int argc, char *argv[]) {
     bool includeMicrophone = false;
     std::string microphoneDeviceId;
     std::optional<versus::audio::InputMap> microphoneMap;
+#ifdef __linux__
+    std::string communicationsOutputDeviceId;
+    uint32_t audioProcessId = 0;
+#endif
     std::string diagnosticsOutArg;
     bool localControlEnabled = false;
     bool localControlUi = false;
@@ -528,6 +535,22 @@ int main(int argc, char *argv[]) {
                 std::fputs("Use --microphone-map=1,2,3,4,5,6 with six inputs from 1 to 256 or 0 for silence.\n", stderr);
                 return 2;
             }
+#ifdef __linux__
+        } else if (arg.starts_with("--communications-output-device=")) {
+            communicationsOutputDeviceId = arg.substr(std::string("--communications-output-device=").size());
+            if (!communicationsOutputDeviceId.starts_with("pulse-output:") || communicationsOutputDeviceId.size() <= 13) {
+                spdlog::error("--communications-output-device requires pulse-output:<output name>"); return 2;
+            }
+        } else if (arg.find("--audio-process=") == 0) {
+            const std::string value = arg.substr(16);
+            try {
+                size_t consumed = 0; const auto parsed = std::stoull(value, &consumed);
+                if (consumed != value.size() || !parsed || parsed > UINT32_MAX || value.front() == '-') throw std::invalid_argument("pid");
+                audioProcessId = uint32_t(parsed);
+            } catch (...) {
+                spdlog::error("--audio-process requires a positive local process ID"); return 2;
+            }
+#endif
         } else if (arg.find("--microphone-device=") == 0) {
             microphoneDeviceId = arg.substr(20);
             includeMicrophone = true;
@@ -662,7 +685,15 @@ int main(int argc, char *argv[]) {
     }
     try {
         std::vector<spdlog::sink_ptr> sinks;
+#ifdef __linux__
+        // Recovery often requires a relaunch (for example after unlocking the
+        // desktop password store). Preserve the previous failure's evidence,
+        // while bounding disk use for long-running publishers.
+        sinks.push_back(std::make_shared<spdlog::sinks::rotating_file_sink_mt>(
+            logPath, 5 * 1024 * 1024, 3, true));
+#else
         sinks.push_back(std::make_shared<spdlog::sinks::basic_file_sink_mt>(logPath, true));
+#endif
         if (headless) {
             sinks.push_back(std::make_shared<spdlog::sinks::stdout_sink_mt>());
         }
@@ -726,6 +757,9 @@ int main(int argc, char *argv[]) {
         audioSourceMode = versus::app::AudioSourceMode::None;
         spdlog::info("[Main] Defaulting audio source to none for Spout video source");
     } else if (videoSourceMode == versus::app::VideoSourceMode::Camera &&
+#ifdef __linux__
+               audioProcessId == 0 &&
+#endif
                audioSourceArg == "selected-window") {
         audioSourceArg = "none";
         audioSourceMode = versus::app::AudioSourceMode::None;
@@ -904,6 +938,12 @@ int main(int argc, char *argv[]) {
             encoderOverride.forceFfmpegNvenc = true;
             spdlog::warn("[Main] External FFmpeg NVENC mode is experimental; prefer --video-encoder=nvenc for production.");
             hasVideoConfigOverride = true;
+#ifdef __linux__
+        } else if (normalized == "vaapi" || normalized == "v4l2") {
+            encoderOverride.preferredHardware = normalized == "vaapi" ? versus::video::HardwareEncoder::VAAPI : versus::video::HardwareEncoder::V4L2;
+            encoderOverride.explicitEncoderSelection = true;
+            hasVideoConfigOverride = true;
+#endif
         } else if (normalized == "qsv" || normalized == "quicksync" || normalized == "intel") {
             encoderOverride.preferredHardware = versus::video::HardwareEncoder::QuickSync;
             encoderOverride.explicitEncoderSelection = true;
@@ -1049,6 +1089,10 @@ int main(int argc, char *argv[]) {
         core.setVideoConfig(encoderOverride);
     }
     core.setAudioSourceMode(audioSourceMode);
+#ifdef __linux__
+    core.setAudioProcess(audioProcessId);
+    core.setCommunicationsOutputDeviceId(communicationsOutputDeviceId);
+#endif
     // Protect ordinary Opus publishing against isolated loss. External
     // protocols and PCM retain their own transport/negotiation contracts.
     if (!audioRedSpecified && !pcmAudio &&

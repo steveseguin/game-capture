@@ -19,4 +19,17 @@ private:
     uint32_t remainder_ = 0;
 };
 
+// Frame offsets for one selected-app monitor at 48 kHz. Pulse's latency
+// estimate can lag for seconds after startup or a route change. If it points
+// into audio already emitted, use the arrival clock minus *all* unread frames
+// so fragments in one batch retain their order and old backlog still expires.
+constexpr int64_t monitorBlockStart(int64_t next, int64_t estimate, int64_t firstUnread, int64_t output) {
+    if (estimate < output && firstUnread > estimate) estimate = firstUnread;
+    // A correction smaller than 50 ms also matters when the old clock would
+    // repeatedly trim blocks. Preserve sample cadence through normal jitter.
+    if (next < 0 || (next < output && estimate >= output) ||
+        estimate - next > 2400 || next - estimate > 2400) return estimate;
+    return next;
+}
+
 } // namespace versus::audio

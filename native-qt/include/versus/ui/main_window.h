@@ -88,10 +88,28 @@ class MainWindow : public QMainWindow {
     void updateShareLink();
     void switchChunkcastSource();
     bool chunkcastSelected() const;
+    void copyShareLink();
+#ifdef __linux__
+    void finishPendingShareLinkCopy();
+    QString pendingShareLinkCopy_;
+    void onWindowPreviewClicked();
+    void stopWindowPreview();
+    QPushButton *windowPreviewButton_ = nullptr;
+    bool previewStartInProgress_ = false;
+    bool previewStopInProgress_ = false;
+#endif
     void refreshWindowList();
     void refreshMicrophoneDevices(const QString &preferredDeviceId = QString());
+#ifdef __linux__
+    void refreshAudioApplications();
+    void refreshCommunicationsOutputs(const QString &preferredId = QString());
+    QComboBox *communicationsOutputSelect_ = nullptr;
+    QPushButton *communicationsOutputRefresh_ = nullptr;
+    QComboBox *audioApplicationSelect_ = nullptr;
+    QPushButton *audioApplicationRefresh_ = nullptr;
+#endif
     void refreshSelectedWindowPreview();
-    void refreshPublisherCameraPreview();
+    void refreshPublisherPreview();
     QString effectiveCodecValue() const;
     bool alphaWorkflowEffectiveForSelectedCodec() const;
     QString textureAlphaPreviewText() const;
@@ -215,9 +233,12 @@ class MainWindow : public QMainWindow {
     QString previousOutput_ = QStringLiteral("vdo");
     bool switchingOutput_ = false;
     QHash<QString, output::Config> outputProfiles_;
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__linux__)
     bool outputProfilesReadable_ = true;
     QByteArray lastSavedOutputProfiles_;
+#endif
+#ifdef __linux__
+    QLabel *outputProfileStatus_ = nullptr;
 #endif
     QComboBox *audioChannelsSelect_ = nullptr;
     QPushButton *inputRoutingButton_ = nullptr;
@@ -235,6 +256,11 @@ class MainWindow : public QMainWindow {
     QLineEdit *ffmpegOptionsInput_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     QWidget *invalidField_ = nullptr;
+#ifdef __linux__
+    bool statusIsError_ = false;
+    QLabel *audioCaptureWarningLabel_ = nullptr;
+    void refreshAudioCaptureWarning();
+#endif
     QLabel *shareLabel_ = nullptr;
     QPushButton *copyShareLinkButton_ = nullptr;
     QPushButton *openShareLinkButton_ = nullptr;
@@ -311,6 +337,16 @@ class MainWindow : public QMainWindow {
     bool forceQuitRequested_ = false;
     bool minimizeToTrayOnClose_ = true;
     bool loadingPersistedSettings_ = false;
+    bool savingPersistedSettings_ = false;
+    bool saveAgain_ = false;
+#ifdef __linux__
+    void applyDesktopCaptureOptions();
+    QCheckBox *globalShortcutsCheck_ = nullptr;
+    QCheckBox *showCursorCheck_ = nullptr;
+    QCheckBox *rememberSourceCheck_ = nullptr;
+    QSpinBox *cropMargins_[4] = {};
+    QPushButton *retryAudioButton_ = nullptr;
+#endif
     bool roomModeLqPreference_ = true;
     bool configControlsEnabled_ = true;
     QString previousSourceMode_ = QStringLiteral("window");
