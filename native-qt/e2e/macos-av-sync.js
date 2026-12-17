@@ -57,6 +57,7 @@ const api=async(route,body)=>{
     if(browserOptions.executablePath)result.browserExecutableSha256=hash(browserExe);
     const stream='macsync'+crypto.randomBytes(12).toString('hex'),discovery=path.join(report,'control.json');
     const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(QT_|DYLD_|GAME_CAPTURE_|VERSUS_)/.test(k)));
+    if(opts.trace==='true')env.VERSUS_FRAME_TRACE=path.join(report,'frames.csv');
     child=spawn(exe,['--headless','--window='+title,'--stream='+stream,'--password=false','--video-encoder='+encoder,
       '--width='+width,'--height='+height,'--fps='+fps,'--bitrate-kbps='+bitrate,'--audio-source=selected-window',
       '--duration-ms='+((seconds*2+hold+180)*1000),'--local-control','--local-control-port=0','--local-control-discovery='+discovery],

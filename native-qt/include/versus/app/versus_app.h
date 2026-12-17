@@ -485,7 +485,8 @@ class VersusApp {
     bool encodeAndSendVideoFrame(
         const versus::video::CapturedFrame &frame,
         bool forceKeyframe,
-        int64_t outputTimestamp = std::numeric_limits<int64_t>::min());
+        int64_t outputTimestamp = std::numeric_limits<int64_t>::min(),
+        int64_t captureDelay100ns = 0);
     bool adaptHqEncoderToFrameLocked(const versus::video::CapturedFrame &frame, int64_t nowMs);
     std::shared_ptr<const versus::video::CapturedFrame> getCachedVideoFrame();
     std::string makePeerKey(const std::string &uuid, const std::string &session) const;

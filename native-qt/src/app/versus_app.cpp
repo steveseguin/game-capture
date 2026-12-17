@@ -15,6 +15,7 @@
 #include "versus/platform/macos_camera.h"
 #include "versus/platform/macos_system_resources.h"
 #include "versus/platform/macos_media_activity.h"
+#include "versus/platform/macos_video_clock.h"
 #endif
 
 #include <nlohmann/json.hpp>
@@ -6962,15 +6963,18 @@ void VersusApp::adjustVideoRateLocked(const std::vector<std::shared_ptr<PeerSess
 
 bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                                         bool forceKeyframe,
-                                        int64_t outputTimestamp) {
+                                        int64_t outputTimestamp,
+                                        int64_t captureDelay100ns) {
     if (!live_) {
         return false;
     }
 
+    // Slot expiry uses the scheduler's deadline. Media timestamps use the
+    // capture timeline, so queue residence does not shift video after audio.
     const int64_t frameOutputTimestamp =
         outputTimestamp == std::numeric_limits<int64_t>::min()
         ? frame.timestamp
-        : outputTimestamp;
+        : outputTimestamp - captureDelay100ns;
     if (frameOutputTimestamp == std::numeric_limits<int64_t>::min()) {
         return false;
     }
@@ -8765,6 +8769,7 @@ void VersusApp::startEncodeThread() {
 #ifdef __APPLE__
         platform::MacMediaActivity mediaActivity;
         const auto sourceMode = lifecycleStateSnapshot().videoSourceMode;
+        platform::MacVideoClock videoClock;
         bool windowSuspended = false;
 #endif
         using Clock = std::chrono::steady_clock;
@@ -8887,10 +8892,16 @@ void VersusApp::startEncodeThread() {
 
             const int64_t outputTimestamp = outputFrameTimestamp100ns(
                 scheduledFrameDue);
+            int64_t captureDelay100ns = 0;
+#ifdef __APPLE__
+            if (sourceMode == VideoSourceMode::Window || sourceMode == VideoSourceMode::Camera)
+                captureDelay100ns = videoClock.captureDelay100ns(outputTimestamp, frame->timestamp);
+#endif
             if (!encodeAndSendVideoFrame(
                     *frame,
                     false,
-                    outputTimestamp)) {
+                    outputTimestamp,
+                    captureDelay100ns)) {
                 if (++sendFailCount % 100 == 1) {
                     spdlog::warn("[EncodeThread] encodeAndSendVideoFrame failed (count={})", sendFailCount);
                 }

@@ -2,6 +2,7 @@
 
 #include "versus/app/encoder_recovery_policy.h"
 #include "versus/app/remote_control_policy.h"
+#include "versus/platform/macos_video_clock.h"
 
 class TestRuntimeRecoveryPolicy : public QObject {
     Q_OBJECT
@@ -13,9 +14,24 @@ class TestRuntimeRecoveryPolicy : public QObject {
     void testOutputPacerTargetsSixtyFpsWithoutCatchupBursts();
     void testOutputPacerToleratesEncodeJitterButSkipsLongStalls();
     void testExpiredOutputSlotIsSkippedAfterReconfiguration();
+    void testMacCaptureDelayDoesNotAccumulateOnHeldFrames();
     void testAnonymousViewerResolutionHintIsSilent();
     void testExplicitResolutionControlGetsAuthorizationFeedback();
 };
+
+void TestRuntimeRecoveryPolicy::testMacCaptureDelayDoesNotAccumulateOnHeldFrames() {
+    versus::platform::MacVideoClock clock;
+    constexpr int64_t start = 100000000, delay = 350000, interval = 333333;
+    QCOMPARE(clock.captureDelay100ns(start, start - delay), delay);
+    for (int i = 1; i <= 60; ++i)
+        QCOMPARE(clock.captureDelay100ns(start + i * interval, start - delay), delay);
+    const auto next = start + 61 * interval;
+    QCOMPARE(clock.captureDelay100ns(next, next - 2000000), delay);
+    QCOMPARE(clock.captureDelay100ns(next + interval, next + interval + 1), delay);
+    QCOMPARE(clock.captureDelay100ns(next + 2 * interval, next + interval - delay),
+             delay + interval / 32);
+    QCOMPARE(clock.captureDelay100ns(next + 20000000, next + 19900000), int64_t{100000});
+}
 
 void TestRuntimeRecoveryPolicy::testTemporarySoftwareEncoderPressureRemainsRetryable() {
     using versus::app::SoftwareEncoderFailureDisposition;
