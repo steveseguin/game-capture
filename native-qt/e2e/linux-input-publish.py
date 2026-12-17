@@ -231,7 +231,7 @@ def main():
         wait(lambda:any(r['name']=='Show advanced settings' for r in json.loads(ui('dump'))), 'GUI unavailable')
         assert not api()['app']['capturing']
         ui('press', 'Show advanced settings')
-        if args.camera_id: ui('choose', 'Window', 'Camera / Webcam')
+        if args.camera_id: ui('choose', 'Window / Desktop', 'Camera / Webcam')
         ui('choose', 'VDO.Ninja (default)', 'UDP / MPEG-TS (LAN)'); ui('text', 'Output URL', destination)
         ui('choose', 'Auto (Hardware, then Software)', 'NVIDIA NVENC' if args.encoder=='nvenc' else 'Software (x264 / VP9 / AV1 / HEVC)')
         if args.camera_id:

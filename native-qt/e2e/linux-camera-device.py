@@ -108,7 +108,7 @@ def main():
             result['initialWindowFps']=int(fps)
             if not a.baseline:assert fps=='30','ARM first-run frame rate is not 30'
             if fps!='30':ui('choose',fps,'30')
-            ui('choose','Window','Camera / Webcam')
+            ui('choose','Window / Desktop','Camera / Webcam')
             if a.camera_resolution!='1920x1080':ui('choose','1920x1080',a.camera_resolution)
             ui('choose','VDO.Ninja (default)','UDP / MPEG-TS (LAN)');ui('text','Output URL',destination)
             ui('choose','Auto (Hardware, then Software)','Software (x264 / VP9 / AV1 / HEVC)')
