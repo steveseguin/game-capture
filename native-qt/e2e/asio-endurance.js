@@ -19,15 +19,18 @@ async function observe({ channels, tones }) {
     const t = 2 * Math.PI * f * i / 48000;
     return [Math.sin(t), Math.cos(t)];
   }));
+  // FL, FR, C, LFE, SL, SR. All inputs in endurance mode carry distinct tones.
+  const stereoSlots = [[0, 2, 3, 4], [1, 2, 3, 5]];
   function fresh() {
-    return { frames: 0, peaks: Array(channels).fill(0), floor: Array(channels).fill(1),
+    return { timeOrigin: performance.timeOrigin, frames: 0, videoFrames: 0, maxVideoGapMs: 0,
+      videoStalls: [], peaks: Array(channels).fill(0), floor: Array(channels).fill(1),
       high: Array(channels).fill(0), clips: 0, gaps: 0, maxBlockMs: 0, impulses: 0,
       routingErrors: 0, spectrumChecks: 0, markers: [], flashes: [] };
   }
   const inbound = async () => [...(await pc.getStats()).values()]
     .find(s => s.type === 'inbound-rtp' && s.kind === 'audio');
   let previous = await inbound(), batch = fresh(), total = 0, last = 0;
-  let bright = false, quiet = false, failure = '';
+  let bright = false, quiet = false, failure = '', lastVideo = 0;
   // The same 6th order Butterworth high pass at 6 kHz as asio-analyze.py.
   // Preserve state across both callback and report boundaries.
   const stages = [[.20822075,.84028692,.18834516],[1,.94280904,.33333333],[1,1.19543396,.69059892]];
@@ -66,16 +69,19 @@ async function observe({ channels, tones }) {
         if (!quiet && dip && total) batch.markers.push(ms);
         quiet = dip;
       }
-      if (channels === 6 && part < 10) {
+      if (part < 10) {
         sample[ch].set(input, part*480);
         if (part === 9) {
-          let s = 0, c = 0;
-          for (let i = 0; i < 4800; i++) {
-            s += sample[ch][i] * cycles[ch][i][0];
-            c += sample[ch][i] * cycles[ch][i][1];
+          for (const slot of channels === 6 ? [ch] : stereoSlots[ch]) {
+            let s = 0, c = 0;
+            for (let i = 0; i < 4800; i++) {
+              s += sample[ch][i] * cycles[slot][i][0];
+              c += sample[ch][i] * cycles[slot][i][1];
+            }
+            batch.spectrumChecks++;
+            // The LFE contribution to stereo is half level, even during dips.
+            if (Math.hypot(s, c)/2400 < (channels === 6 ? .01 : .005)) batch.routingErrors++;
           }
-          batch.spectrumChecks++;
-          if (Math.hypot(s, c)/2400 < .01) batch.routingErrors++;
         }
       }
     }
@@ -83,6 +89,12 @@ async function observe({ channels, tones }) {
     batch.frames += 480;
   }
   function video(frame, ms) {
+    if (lastVideo) {
+      batch.maxVideoGapMs = Math.max(batch.maxVideoGapMs, ms-lastVideo);
+      if (ms-lastVideo >= 150) batch.videoStalls.push([lastVideo, ms]);
+    }
+    lastVideo = ms;
+    batch.videoFrames++;
     ctx.drawImage(frame, 0, 0, 8, 8);
     const white = ctx.getImageData(2, 2, 1, 1).data[0] > 180;
     if (white && !bright) batch.flashes.push(ms);
@@ -144,6 +156,7 @@ module.exports = async function endurance(peers, opts) {
     function median(values) { return values.sort((a,b) => a-b)[Math.floor(values.length/2)]; }
     const edge = Math.max(3, Math.floor(offsets.length/4));
     return { six: p.six, samples: sum('frames'), packets: sum('packetsReceived'), lost: sum('packetsLost'),
+      videoFrames: sum('videoFrames'), maxVideoGapMs: Math.max(...rows.map(r => r.maxVideoGapMs)),
       concealed: sum('concealedSamples'), clips: sum('clips'), gaps: sum('gaps'), impulses: sum('impulses'),
       routingErrors: sum('routingErrors'), spectrumChecks: sum('spectrumChecks'), markers: audio.length,
       flashes: flashes.length, pairs: offsets.length, maxBlockMs: Math.max(...rows.map(r => r.maxBlockMs)),
