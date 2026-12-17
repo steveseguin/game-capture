@@ -89,6 +89,19 @@ NV12 improved reproduction of the reference patches on this machine at a small C
 
 The earlier frame-loss pattern on 0.2.68 was consistent with waiting for input without collecting ready output. The revised wait services both. Longer transform stalls occurred in a few earlier ARGB32 runs and remain unexplained. The original Go Live crash never reproduced locally, including on the old version. The change to wait for drain completion addresses a possible teardown race. The RTX 2080 Ti crash and RTX 4070 Laptop throughput both need independent confirmation.
 
+## Custom resolution (#3)
+
+In the signed Windows app, a moving window was selected in the desktop UI and published to a local RTMP receiver. Each size was entered in **Advanced → Resolution**. FFmpeg decoded eight seconds from each recording and verified the dimensions and strictly increasing presentation timestamps.
+
+| Entered and decoded size | Frames | Decoded fps | Longest frame interval |
+|---|---:|---:|---:|
+| 2560 × 1440 | 240 | 29.97 | 38 ms |
+| 2560 × 1080 | 240 | 29.91 | 38 ms |
+| 3840 × 2160 | 240 | 29.92 | 39 ms |
+| 720 × 1280 | 240 | 29.91 | 38 ms |
+
+The app rejected 1921 × 1080 before publishing and restored 2560 × 1080 after restart. The desktop automation used Pillow 13.0.0 with an isolated settings directory. Existing user settings were unchanged.
+
 ## Chunkcast (#17)
 
 The signed package ran audio-only and video sessions, each with and without `--fresh-frames`. Only the audio-only case with the flag warned. The receiver decoded 6.63–6.79 seconds of audio in each run and video in both video cases. The CLI previously ignored an explicitly requested video-only option without reporting it.
