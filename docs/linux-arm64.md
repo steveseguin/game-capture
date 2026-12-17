@@ -1,7 +1,7 @@
 # Experimental Linux ARM64 development
 
-ARM64 support is integrated into `linux-parity`; its initial branch was
-`linux-arm64`. It reuses the Qt/POSIX core,
+Build ARM64 Linux from `main` in the same checkout as the other platforms.
+It reuses the Qt/POSIX core,
 X11/PipeWire capture, Pulse audio, V4L2 camera and FFmpeg encoder implementations.
 There is no separate ARM application. The first target is **Ubuntu 24.04 arm64**
 with software H.264. This is a development package, not a qualified release.

@@ -1,10 +1,5 @@
 name: Mac Native Timer Diagnostic
 on:
-  push:
-    branches: [macos-timer-diagnostic]
-    paths:
-      - .github/workflows/macos-timer-diagnostic.yml
-      - native-qt/qa/macos-frame-wait-probe.mm
   workflow_dispatch:
 permissions:
   contents: read

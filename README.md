@@ -44,7 +44,7 @@ On Windows, an MCP client can find sources, check a stream plan before going liv
 
 The Linux port targets Ubuntu 24.04 on x86-64 and is still under development. It uses the shared application core with Linux window, camera, audio and encoder backends. Local development DEBs and their exact workflow evidence are tracked in the [Linux parity ledger](native-qt/qa/linux-parity.json); there is no qualified Linux release yet. H.264 NVENC has bounded coverage on the GTX 750 Ti. Broader hardware encoding, full output/recovery coverage, clean installation and Windows/macOS regression qualification remain open.
 
-Experimental **ARM64 Linux** support is integrated into `linux-parity` and reuses these backends. See the [native ARM64 build/package instructions and workflow scope](docs/linux-arm64.md) and the separate [ARM evidence ledger](native-qt/qa/linux-arm64.json). Raspberry Pi, ARM hardware encoding and full ARM parity remain unqualified.
+Experimental **ARM64 Linux** support shares these backends with x86-64 on `main`. See the [native ARM64 build/package instructions and workflow scope](docs/linux-arm64.md) and the separate [ARM evidence ledger](native-qt/qa/linux-arm64.json). Raspberry Pi, ARM hardware encoding and full ARM parity remain unqualified.
 
 An additional [portable Linux archive](docs/linux-portable.md) builds against Ubuntu 22.04 and bundles Qt/FFmpeg to reduce distribution dependencies. Extract the archive and run `AppRun`; it requires no installation or FUSE. It retains host desktop/audio services and GPU drivers. This does not change the Ubuntu 24.04 DEB's requirements.
 

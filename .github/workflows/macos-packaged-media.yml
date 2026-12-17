@@ -1,15 +1,6 @@
 name: Mac Packaged Media Compatibility
 
 on:
-  push:
-    branches: [macos-hosted-media, macos-hosted-strict-timer]
-    paths:
-      - .github/workflows/macos-packaged-media.yml
-      - native-qt/qa/macos-hosted-media.py
-      - native-qt/qa/macos-vt-host-probe.mm
-      - native-qt/qa/macos-frame-wait-probe.mm
-      - native-qt/e2e/macos-window-publish.js
-      - native-qt/e2e/macos-foundation-packaged.py
   workflow_dispatch:
     inputs:
       encoder:

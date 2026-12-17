@@ -1,12 +1,6 @@
 name: Mac Packaged Startup Compatibility
 
 on:
-  push:
-    branches: [macos-hosted-compatibility]
-    paths:
-      - .github/workflows/macos-package-compatibility.yml
-      - native-qt/qa/macos-hosted-package.py
-      - native-qt/e2e/macos-foundation-packaged.py
   workflow_dispatch:
 
 permissions:

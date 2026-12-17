@@ -22,11 +22,11 @@ ninja
 
 ## Hosted Windows build gate
 
-The Mac integration branch includes an isolated [Windows Build Gate](https://github.com/steveseguin/game-capture/blob/macos-main-integration/.github/workflows/windows-build-gate.yml). Relevant source changes on that branch trigger a GitHub-hosted Windows 2022 job with pinned Qt 6.9.3 and two build workers. It compiles the application, verifies the selected Windows backend files and NVENC/Graphics Capture/Spout definitions, and runs the compiled platform-capability gate. Logs, dependency revisions, compilation commands and the executable hash are retained for seven days; no release binary is published.
+Run the [Windows Build Gate](../.github/workflows/windows-build-gate.yml) manually from `main` in GitHub Actions. The job uses a GitHub-hosted Windows 2022 runner with pinned Qt 6.9.3 and two build workers. It compiles the application, verifies the selected Windows backend files and NVENC/Graphics Capture/Spout definitions, and runs the compiled platform-capability gate. Logs, dependency revisions, compilation commands and the executable hash are retained for seven days; no release binary is published.
 
 [Run 39064131632](https://github.com/steveseguin/game-capture/actions/runs/39064131632) passed on source `2a5e9a0914315912a73dc87a15791a7a1dc47f40`, using MSVC 14.44.35207, Windows SDK 10.0.26100.0 and Qt 6.9.3. All 28 application compilation units linked, the six expected Windows backend files were selected, and no Mac implementation entered the compilation graph. One platform-capability gate executed and passed; missing registration fails the job.
 
-These are build and unit gates. Packaged Windows application testing—including real capture, hardware encoders, delivered media, controls and recovery—remains required before merging the wider Mac port or changing the stable Windows release. The prepared self-hosted workflow below remains the route for those application workflows.
+These are build and unit gates. Before changing the stable Windows release, exercise the packaged Windows application with real capture, hardware encoders, delivered media, controls and recovery. The prepared self-hosted workflow below remains the route for those application workflows.
 
 ## Testing
 

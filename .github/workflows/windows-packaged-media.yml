@@ -2,8 +2,6 @@ name: Windows Packaged Media
 
 on:
   workflow_dispatch:
-  push:
-    branches: [macos-windows-packaged-media]
 
 permissions:
   contents: read

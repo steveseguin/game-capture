@@ -2,17 +2,6 @@ name: Windows Build Gate
 
 on:
   workflow_dispatch:
-  push:
-    branches: [macos-windows-build-gate, macos-main-integration]
-    paths:
-      - .github/workflows/windows-build-gate.yml
-      - native-qt/CMakeLists.txt
-      - native-qt/src/**
-      - native-qt/include/**
-      - native-qt/cmake/**
-      - native-qt/resources/**
-      - native-qt/qa/windows-build-gate.ps1
-      - native-qt/qa/windows-build-selection.py
 
 permissions:
   contents: read

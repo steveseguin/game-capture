@@ -1,8 +1,6 @@
 name: Mac Independent Browser Receiver
 
 on:
-  push:
-    branches: [macos-independent-receiver]
   workflow_dispatch:
     inputs:
       stream:

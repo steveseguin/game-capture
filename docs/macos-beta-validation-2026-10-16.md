@@ -203,7 +203,7 @@ Raw recordings, logs, private local-control files and interval payloads remain i
 
 ## Reproduction
 
-The [QA changes](https://github.com/steveseguin/game-capture/tree/macos-production-readiness) are on `macos-production-readiness`, based on the beta tag; the Mac runtime remains separate from Windows production. Use that branch, the signed, extracted beta app and compiled fixture helpers; choose a fresh report category for each attempt. Reports receive a unique identifier automatically. For the window/audio endurance workflow on this machine:
+The original run used `macos-production-readiness`, based on the beta tag. The [QA scripts](../native-qt/e2e) are now on `main`. To reproduce the historical run, use the matching scripts, signed and extracted beta app, and compiled fixture helpers. Choose a fresh report category for each attempt. Reports receive a unique identifier automatically. For the window/audio endurance workflow on this machine:
 
 ```sh
 node native-qt/e2e/macos-window-publish.js \
