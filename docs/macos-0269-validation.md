@@ -29,12 +29,13 @@ An M1 MacBook Air running macOS 26.4.1 captured a visible Chrome window with mov
 | VideoToolbox 720p30, repeat | 908 | 13 | +19.5 ms | 22 ms |
 | VideoToolbox 720p30, GitHub download | 906 | 13 | +24 ms | 57.5 ms |
 | VideoToolbox 720p30, GitHub repeat | 908 | 13 | +4 ms | 13 ms |
+| VideoToolbox 720p30, GitHub after automation fix | 908 | 13 | +7 ms | 30 ms |
 
-**78 of 79 pulses were within the 50 ms target.** The first pulse of the first public-download run exceeded it by 7.5 ms, so that run failed the timing criterion. The remaining 12 pulses and the repeat passed. Chrome reported average audio and video jitter buffer delays of 35.7 and 6.3 ms at the first sample, converging to 35.4 and 35.0 ms by the last. No packets were lost in that run. The sender’s median video timestamp differed from capture time by less than 1 ms in each five-second interval. These observations are consistent with receiver startup buffering. They do not establish a fixed offset to apply on all Macs.
+**91 of 92 pulses were within the 50 ms target.** The first pulse of the first public-download run exceeded it by 7.5 ms, so that run failed the timing criterion. The remaining 12 pulses and both repeats passed. Chrome reported average audio and video jitter buffer delays of 35.7 and 6.3 ms at the first sample, converging to 35.4 and 35.0 ms by the last. No packets were lost in that run. During that run, the sender’s median video timestamp differed from capture time by less than 1 ms in each five-second interval. These observations are consistent with receiver startup buffering. They do not establish a fixed offset to apply on all Macs.
 
 No receiver recording had clipped samples, invalid video frames or a 100 ms silent window after startup. Browser audio recording timestamps had discontinuities of up to 5 ms. The comparison used each decoded frame’s timestamp. It measures recorded media, without measuring physical speaker or display latency.
 
-The first three VideoToolbox recordings and the second public download recording passed the media criteria. In these four runs the automation timed out waiting for Chrome’s launcher pipes to close after Game Capture quit normally. The table reports media measurements separately from those automation failures.
+The first three VideoToolbox recordings and the second public download recording passed the media criteria. In these four runs the automation timed out waiting for Chrome’s launcher pipes to close after Game Capture quit normally. The table reports media measurements separately from those automation failures. The tool now closes the browser’s log pipes after the browser process exits, so a Chrome updater cannot keep them open. The final public ZIP run passed both timing and cleanup with the original thresholds.
 
 ## Capture, playback and controls
 
@@ -48,4 +49,4 @@ The first three VideoToolbox recordings and the second public download recording
 
 Chrome downloaded the ZIP from GitHub with its original quarantine metadata. The extracted GUI launched twice with private settings on the same Mac. Separate direct downloads of the ZIP, source and checksums matched the local release files. The updater selected the exact stable Mac ZIP and displayed “You’re up to date” on 0.2.69. Warm startup, a failed HTTPS refresh and recovery of cached metadata also passed.
 
-The original nine Windows assets retained their IDs, sizes, digests and download URLs. The downloaded Windows checksum file matched the original byte for byte. This release verification used one existing Mac with capture permissions and short sessions. It does not establish first-use permissions on a new machine or long-term drift under sustained load.
+The original nine Windows assets retained their IDs, sizes, digests and download URLs. The downloaded Windows checksum file matched the original byte for byte. Each versioned and latest Windows download URL returned HTTP 200. This release verification used one existing Mac with capture permissions and short sessions. It does not establish first-use permissions on a new machine or long-term drift under sustained load.

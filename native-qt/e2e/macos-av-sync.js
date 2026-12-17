@@ -22,7 +22,20 @@ const result={scope:'Recorded source/received-media A/V timing; software referen
   encoder,seconds,holdSeconds:hold,requested:{width,height,fps,bitrateKbps:bitrate},executableSha256:hash(exe),harnessSha256:hash(__filename),phases:[],samples:[],passed:false};
 for(const file of ['macos-av-sync.js','macos-av-source.html','macos-media-receiver.js','macos-continuous-audio.js','macos-analyze-av-sync.py'])
   fs.copyFileSync(path.join(__dirname,file),path.join(report,file));
-const browsers=[],recordings=new Set();let server,child,log,control;
+const browserServers=[],recordings=new Set();let server,child,log,control;
+async function launchBrowser(options) {
+  // Chrome's updater can inherit stdout/stderr beyond the browser lifetime.
+  // Use the owned process handle and release only its log pipes after exit.
+  // Otherwise Playwright waits for the updater even after Chrome has quit.
+  const launcher=await chromium.launchServer({...options,host:'127.0.0.1'});
+  browserServers.push(launcher);
+  const chrome=launcher.process();
+  chrome.once('exit',()=>{
+    chrome.stdout?.destroy();
+    chrome.stderr?.destroy();
+  });
+  return chromium.connect(launcher.wsEndpoint());
+}
 const save=()=>{fs.writeFileSync(path.join(report,'results.pending.json'),JSON.stringify(result,null,2));fs.renameSync(path.join(report,'results.pending.json'),path.join(report,'results.json'));};
 const api=async(route,body)=>{
   const r=await fetch(control.base_url+route,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+control.token,'Content-Type':'application/json'},
@@ -36,8 +49,8 @@ const api=async(route,body)=>{
     const fixture=fs.readFileSync(path.join(__dirname,'macos-av-source.html'));
     server=http.createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/html'});res.end(fixture);});
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-    const sourceBrowser=await chromium.launch({...browserOptions,headless:false,args:['--window-size=1000,700','--window-position=80,80',
-      '--autoplay-policy=no-user-gesture-required','--disable-background-timer-throttling','--disable-renderer-backgrounding']});browsers.push(sourceBrowser);
+    const sourceBrowser=await launchBrowser({...browserOptions,headless:false,args:['--window-size=1000,700','--window-position=80,80',
+      '--autoplay-policy=no-user-gesture-required','--disable-background-timer-throttling','--disable-renderer-backgrounding']});
     const source=await sourceBrowser.newPage({viewport:{width:960,height:540}});
     await source.goto('http://127.0.0.1:'+server.address().port);
     const title='Mac AV Fixture '+crypto.randomBytes(8).toString('hex');await source.evaluate(t=>document.title=t,title);
@@ -52,7 +65,7 @@ const api=async(route,body)=>{
     execFileSync(path.resolve(opts['source-ui-helper']),[String(sourcePid),'activate'],{timeout:5000});await cdp.detach();
     result.sourceActivation={pid:sourcePid,helperSha256:hash(path.resolve(opts['source-ui-helper']))};
     await source.screenshot({path:path.join(report,'source.png')});
-    const viewerBrowser=await chromium.launch({...browserOptions,headless:true,args:['--autoplay-policy=no-user-gesture-required','--mute-audio']});browsers.push(viewerBrowser);
+    const viewerBrowser=await launchBrowser({...browserOptions,headless:true,args:['--autoplay-policy=no-user-gesture-required','--mute-audio']});
     result.browserVersions={source:sourceBrowser.version(),receiver:viewerBrowser.version()};
     if(browserOptions.executablePath)result.browserExecutableSha256=hash(browserExe);
     const stream='macsync'+crypto.randomBytes(12).toString('hex'),discovery=path.join(report,'control.json');
@@ -138,11 +151,16 @@ const api=async(route,body)=>{
       result.cleanupError='Browser or fixture server shutdown timed out';
       result.passed=false;save();console.error(result.cleanupError);process.exit(1);
     },15000);
-    await Promise.all(browsers.map(async browser=>{
-      for(const context of browser.contexts())await context.close().catch(()=>{});
-      await browser.close().catch(()=>{});
-    }));
-    if(server)await new Promise(resolve=>server.close(resolve));
+    const closed=await Promise.allSettled(browserServers.map(launcher=>launcher.close()));
+    if(server)await new Promise(resolve=>{
+      server.close(resolve);
+      server.closeAllConnections();
+    });
+    const failures=closed.filter(c=>c.status==='rejected');
+    if(failures.length){
+      result.cleanupError=failures.map(c=>String(c.reason)).join(', ');
+      result.passed=false;save();console.error(result.cleanupError);process.exitCode=1;
+    }
     clearTimeout(deadline);
     console.log(JSON.stringify({report,passed:result.passed}));
   }
