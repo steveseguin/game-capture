@@ -1,5 +1,15 @@
-# Included after the application target is defined. Native media frameworks
-# will be linked alongside their backends rather than added to Windows targets.
+# The Windows tag can precede the Mac distribution. Record the actual Mac
+# source revision in the signed bundle as well as the source archive.
+set(VERSUS_MAC_RELEASE_REVISION "" CACHE STRING "Full source commit for the stable Mac distribution")
+set(VERSUS_MAC_RELEASE_CHANNEL development)
+if(VERSUS_MAC_RELEASE_REVISION)
+    string(LENGTH "${VERSUS_MAC_RELEASE_REVISION}" revision_length)
+    if(NOT revision_length EQUAL 40 OR NOT VERSUS_MAC_RELEASE_REVISION MATCHES "^[0-9a-f]+$" OR
+       NOT CMAKE_BUILD_TYPE STREQUAL "Release")
+        message(FATAL_ERROR "The stable Mac distribution requires a Release build and a full source commit")
+    endif()
+    set(VERSUS_MAC_RELEASE_CHANNEL stable)
+endif()
 set_target_properties(game-capture PROPERTIES
     MACOSX_BUNDLE TRUE
     MACOSX_BUNDLE_INFO_PLIST "${CMAKE_CURRENT_SOURCE_DIR}/resources/macos/Info.plist.in"
@@ -44,10 +54,11 @@ if(VERSUS_MACDEPLOYQT)
     execute_process(COMMAND "${VERSUS_QMAKE_EXECUTABLE}" -query QT_INSTALL_PREFIX
         OUTPUT_VARIABLE VERSUS_QT_PREFIX OUTPUT_STRIP_TRAILING_WHITESPACE
         COMMAND_ERROR_IS_FATAL ANY)
-    add_custom_target(macos-dev-bundle
+    add_custom_target(macos-deploy-bundle
         COMMAND "${CMAKE_COMMAND}"
             "-DAPP_BUNDLE=$<TARGET_BUNDLE_DIR:game-capture>"
             "-DPACKAGE_DIR=${CMAKE_BINARY_DIR}/package"
+            "-DRELEASE_CHANNEL=${VERSUS_MAC_RELEASE_CHANNEL}"
             "-DMACDEPLOYQT=${VERSUS_MACDEPLOYQT}"
             "-DQT_LIB_DIR=${VERSUS_QT_LIB_DIR}"
             "-DQT_PROVENANCE_DIR=${VERSUS_QT_PREFIX}/share/game-capture-qt"
@@ -64,8 +75,12 @@ if(VERSUS_MACDEPLOYQT)
             --app "${CMAKE_BINARY_DIR}/package/Game Capture.app"
             --report "${CMAKE_BINARY_DIR}/package/bundle-audit.json"
         DEPENDS game-capture
-        COMMENT "Deploying the Mac development bundle"
+        COMMENT "Staging the Mac application for signing"
         VERBATIM)
+    add_custom_target(macos-dev-bundle DEPENDS macos-deploy-bundle)
+    if(VERSUS_MAC_RELEASE_REVISION)
+        add_custom_target(macos-release-bundle DEPENDS macos-deploy-bundle)
+    endif()
 else()
     message(WARNING "macdeployqt was not found; macos-dev-bundle target is unavailable")
 endif()

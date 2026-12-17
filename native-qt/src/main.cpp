@@ -772,7 +772,7 @@ int main(int argc, char *argv[]) {
         (alphaBackgroundConfigured && alphaBackgroundMode != versus::video::AlphaBackgroundMode::None &&
          videoSourceMode != versus::app::VideoSourceMode::Window &&
          videoSourceMode != versus::app::VideoSourceMode::Syphon))) {
-        spdlog::error("This Mac development build supports window/camera/Syphon video, H.264/H.265/VP9/AV1, and app/system/microphone audio. Alpha requires H.264 or VP9 window/Syphon capture.");
+        spdlog::error("Game Capture for macOS supports window/camera/Syphon video, H.264/H.265/VP9/AV1, and app/system/microphone audio. Alpha requires H.264 or VP9 window/Syphon capture.");
         return 2;
     }
 #endif

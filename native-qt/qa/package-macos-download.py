@@ -47,7 +47,7 @@ def inventory(app):
     return result
 
 
-def verify_source(archive, binaries):
+def verify_source(archive, binaries, revision=None):
     actual, manifest = {}, None
     with tarfile.open(archive, mode='r|gz') as tar:
         for entry in tar:
@@ -72,6 +72,8 @@ def verify_source(archive, binaries):
                             'executable': bool(entry.mode & stat.S_IXUSR)}
     require(manifest and manifest['format'] == 1 and actual == manifest['files'], 'Source payload verification failed')
     require(manifest['binaries'] == binaries, 'Source archive does not match every packaged binary')
+    if revision is not None:
+        require(manifest.get('baseCommit') == revision, 'Source commit differs from signed app')
     for name in ['repository/LICENSE', 'repository/native-qt/CMakeLists.txt', 'README.txt']:
         require(name in actual, 'Missing source/build material: ' + name)
     return {'verifiedPayloads': len(actual), 'nativeRepositories': len(manifest['nativeComponents']),
@@ -117,7 +119,12 @@ def main():
                 (output / name).write_text(check.stdout + check.stderr)
                 require(check.returncode == 0, name + ' verification failed')
 
-        source_check = verify_source(source, binaries)
+        revision = None
+        if info.get('GameCaptureReleaseChannel') == 'stable':
+            revision = info.get('GameCaptureSourceRevision', '')
+            require(re.fullmatch('[0-9a-f]{40}', revision), 'Missing Mac source commit')
+            require(info.get('CFBundleVersion') == version, 'Mac bundle version mismatch')
+        source_check = verify_source(source, binaries, revision)
         stem = f'game-capture-macos-arm64-{version}'
         zip_name = stem + ('' if args.distribution else '-development') + '.zip'
         source_name = stem + '-source.tar.gz'
@@ -146,7 +153,7 @@ Manifest verification does not replace packaged application testing or license/d
         (output / 'README.txt').write_text(readme)
         manifest = {'format': 1, 'createdAt': datetime.datetime.now(datetime.timezone.utc).isoformat(),
                     'packagerSha256': digest(Path(__file__)),
-                    'mode': mode, 'version': version, 'architecture': 'arm64',
+                    'mode': mode, 'version': version, 'architecture': 'arm64', 'sourceCommit': revision,
                     'minimumOS': info['LSMinimumSystemVersion'], 'appName': app.name,
                     'scope': 'Archive/source/signature gates; packaged and clean-machine execution are separate',
                     'archive': {'name': zip_name, 'sha256': digest(output / zip_name), 'bytes': (output / zip_name).stat().st_size},

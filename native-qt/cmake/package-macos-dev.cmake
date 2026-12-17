@@ -32,11 +32,22 @@ execute_process(COMMAND /usr/bin/codesign --force --sign - "${staged_app}/Conten
 if(IS_DIRECTORY "${QT_PROVENANCE_DIR}")
     file(COPY "${QT_PROVENANCE_DIR}/" DESTINATION "${license_dir}/Qt")
 endif()
+if(RELEASE_CHANNEL STREQUAL "stable")
+    # Pinned dependency prefixes are also used for local deployments. Preserve
+    # their version, recipe and hash records in the signed distribution.
+    foreach(record IN ITEMS "Qt/source.txt" "FFmpeg/sources.txt")
+        file(READ "${license_dir}/${record}" contents)
+        string(REGEX REPLACE "This development provenance is not a complete release [^\n]*"
+            "See the matching Game Capture source archive for sources and build instructions."
+            contents "${contents}")
+        file(WRITE "${license_dir}/${record}" "${contents}")
+    endforeach()
+endif()
 configure_file("${REPOSITORY_DIR}/LICENSE" "${license_dir}/Game-Capture-AGPL-3.0.txt" COPYONLY)
 configure_file("${X264_SOURCE_DIR}/COPYING" "${license_dir}/x264-GPL-2.0-or-later.txt" COPYONLY)
 configure_file("${X264_SOURCE_DIR}/x264.h" "${license_dir}/x264-public-header.h" COPYONLY)
 file(WRITE "${license_dir}/x264-source.txt"
-    "x264 source: https://code.videolan.org/videolan/x264.git\nRevision: b35605ace3ddf7c1a5d67a2eb553f034aef41d55\nBuild recipe: native-qt/cmake/x264-macos.cmake in the matching Game Capture source.\nGPL version 2 or later; combined with this application using its GPLv3 option.\nThis local development bundle is not a release/source distribution.\n")
+    "x264 source: https://code.videolan.org/videolan/x264.git\nRevision: b35605ace3ddf7c1a5d67a2eb553f034aef41d55\nBuild recipe: native-qt/cmake/x264-macos.cmake in the matching Game Capture source.\nGPL version 2 or later; combined with this application using its GPLv3 option.\n")
 set(notice_args "")
 foreach(component IN LISTS NOTICE_COMPONENTS)
     list(APPEND notice_args --component "${component}")
@@ -83,5 +94,5 @@ if("${deploy_output}\n${deploy_error}" MATCHES "ERROR:")
 endif()
 execute_process(COMMAND /usr/bin/codesign --verify --deep --strict "${staged_app}"
     COMMAND_ERROR_IS_FATAL ANY)
-message(STATUS "Development bundle: ${staged_app}")
-message(STATUS "Development use only: not signed for distribution or notarized. Mac media qualification is incomplete.")
+message(STATUS "Staged bundle: ${staged_app}")
+message(STATUS "Developer ID signing and notarization are separate steps.")

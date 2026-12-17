@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Assemble source/build materials matching a local Mac development bundle."""
+"""Assemble source and build materials matching the deployed Mac bundle."""
 import argparse
 import gzip
 import hashlib
@@ -89,6 +89,12 @@ def main():
     args = parser.parse_args()
     root, build, deps, app = [p.resolve(strict=True) for p in [args.repository, args.build, args.dependencies, args.app]]
     native_build = args.native_build.resolve(strict=True) if args.native_build else build
+    info = plistlib.loads((app/'Contents/Info.plist').read_bytes())
+    revision = git(root, 'rev-parse', 'HEAD').decode().strip()
+    stable = info.get('GameCaptureReleaseChannel') == 'stable'
+    if stable and (info.get('GameCaptureSourceRevision') != revision or
+                   git(root, 'status', '--porcelain', '--untracked-files=all').strip()):
+        parser.error('Stable Mac sources must match the signed revision in a clean checkout')
     if any(line.startswith('S ') for line in git(root, 'ls-files', '-t').decode().splitlines()):
         parser.error('Use a complete checkout; sparse sources cannot produce a complete source archive')
     rebuild_files = rebuild_provenance(args.rebuild_report, root, app) if args.rebuild_report else {}
@@ -210,7 +216,7 @@ def main():
     add('offline-native.cmake', data=('\n'.join(offline)+'\n').encode())
     readme = '''Game Capture Apple Silicon source/build materials
 
-This source candidate binds the development app and its dependency sources.
+This archive binds the packaged app and its dependency sources.
 It includes the working repository, recursively populated native dependency
 sources, eight hash-checked upstream archives, local source overrides, notices,
 recipes and the app build configuration. No Apple SDK, Xcode or tool binaries
@@ -228,12 +234,11 @@ From this extracted directory:
 
 Use the recorded SDK/compiler versions for closer reproduction. Absolute paths
 in provenance are historical evidence; use paths appropriate to your machine.
-Build gates are not application testing. A fresh rebuild, packaged workflows,
-minimum-OS checks and release/legal review remain necessary before calling this
-a qualified distribution. This archive is not a legal compliance certification
-or a claim of bit-for-bit reproducibility. Do not substitute it for a source
-archive bound to a different executable.
+These commands build a local copy. Apple signing and notarization are separate.
+See manifest.json for the source revision and original binary hashes.
 '''
+    if stable:
+        readme = f"Game Capture {info['CFBundleShortVersionString']} for macOS (stable)\nSource commit {revision}\n\n" + readme
     if args.rebuild_report:
         readme += '''
 This application was rebuilt from the recorded Git snapshot using existing
@@ -262,8 +267,8 @@ of every dependency. Absolute paths in the replay script require adaptation.
                 binaries.add(binary.relative_to(app).as_posix())
     if 'Contents/MacOS/game-capture' not in binaries:
         raise ValueError('Missing Mach-O application executable')
-    manifest = dict(format=1, scope='Mac development source candidate; fresh rebuild/release qualification pending',
-                    branch=git(root,'branch','--show-current').decode().strip(),baseCommit=git(root,'rev-parse','HEAD').decode().strip(),
+    manifest = dict(format=1, scope='Mac stable release' if stable else 'Mac development source',
+                    branch=git(root,'branch','--show-current').decode().strip(),baseCommit=revision,
                     binaries={p:sha((app/p).read_bytes()) for p in sorted(binaries)},nativeComponents=components,upstream=upstream,
                     files={n:{k:v[k] for k in ['sha256','bytes','link','executable']} for n,v in sorted(inputs.items())})
     add('manifest.json', data=(json.dumps(manifest,indent=2)+'\n').encode())

@@ -11,6 +11,8 @@
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleVersion</key><string>${MACOSX_BUNDLE_BUNDLE_VERSION}</string>
     <key>CFBundleShortVersionString</key><string>${MACOSX_BUNDLE_SHORT_VERSION_STRING}</string>
+    <key>GameCaptureReleaseChannel</key><string>${VERSUS_MAC_RELEASE_CHANNEL}</string>
+    <key>GameCaptureSourceRevision</key><string>${VERSUS_MAC_RELEASE_REVISION}</string>
     <key>LSMinimumSystemVersion</key><string>${CMAKE_OSX_DEPLOYMENT_TARGET}</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSCameraUsageDescription</key><string>Share video from the camera you select.</string>

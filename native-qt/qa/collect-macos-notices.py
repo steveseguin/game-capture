@@ -116,7 +116,7 @@ def main():
         "manifest.json records their hashes and dependency revisions where available. "
         "Mbed TLS inline notices are retained with the affected source files. "
         "Game Capture, x264, Qt build provenance and the FFmpeg helper's notices are in the parent licenses directory. "
-        "Distribution still requires the matching full source and build materials, plus release qualification.\n")
+        "The matching Game Capture source archive contains the dependency sources and build instructions.\n")
     print(json.dumps({"components": len(manifest["components"]), "noticeFiles": len(manifest["files"]), "qtAttributions": len(attributions)}))
 
 
