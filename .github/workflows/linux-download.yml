@@ -79,6 +79,15 @@ jobs:
             --reports=reports/desktop --window-manager -- \
             python3 native-qt/e2e/linux-arm64-bringup.py --publisher=payload/usr/bin/game-capture \
             --manifest-sha256="$manifest" --reports=reports/media "${args[@]}"
+      - name: Check the installed version against the public release
+        if: inputs.build_run == ''
+        run: |
+          manifest=$(sha256sum payload/release-artifact-manifest.json | cut -d ' ' -f 1)
+          xvfb-run -a -s '-screen 0 1600x1000x24' python3 native-qt/e2e/linux-private-desktop.py \
+            --reports=reports/update-desktop --window-manager -- \
+            python3 native-qt/e2e/linux-update-network.py --publisher=payload/usr/bin/game-capture \
+            --manifest-sha256="$manifest" --reports=reports/update
+          jq -e '.cases[] | select(.name == "cold-online") | .cache.release.assets | length == 1' reports/update/*/results.json
       - name: Show startup errors
         if: failure()
         run: grep -E 'error while loading shared libraries|could not connect to display|platform plugin|cannot open shared object' reports/media/*/initial-app.log || true
