@@ -9,9 +9,9 @@ A free, open-source app for streaming games, app windows, and webcams to **VDO.N
 | Platform | Download | Status |
 | --- | --- | --- |
 | **Windows 64-bit** | [Installer](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe) · [Portable](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-portable.exe) · [ZIP](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-win64.zip) | Stable / production |
-| **macOS — Apple Silicon** | [Download Mac ZIP](https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.69-beta.1/game-capture-macos-arm64-0.2.69-beta.1.zip) | **0.2.69 Beta 1 — Experimental** |
+| **macOS — Apple Silicon** | [Download Mac ZIP](https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.69-beta.2/game-capture-macos-arm64-0.2.69-beta.2.zip) | **0.2.69 Beta 2 — Experimental** |
 
-[Windows release notes](https://github.com/steveseguin/game-capture/releases/latest) · [Mac release notes, source & checksums](https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.1)
+[Windows release notes](https://github.com/steveseguin/game-capture/releases/latest) · [Mac release notes, source & checksums](https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.2)
 
 [![Game Capture on macOS with a demo window selected and Go Live controls](docs/macos-app-screenshot.png)](https://steveseguin.github.io/game-capture/macos-guide.html)
 
@@ -34,7 +34,7 @@ The production version supports Windows hardware encoders, Spout2 sources, trans
 
 Apple Silicon (M-series) only, built for **macOS 14.2+**. Uses **Apple VideoToolbox** hardware H.264 or **x264** software H.264. The app is Developer ID signed and notarized. See the [Mac setup guide](https://steveseguin.github.io/game-capture/macos-guide.html) for installation, permissions, audio, and troubleshooting.
 
-For transparent windows and Syphon sources, select H.264, choose **Browser / OBS Browser Source (H.264)** under **Alpha Playback**, enable browser alpha and share the generated link. The native OBS plugin also supports a separate alpha mask. See the [Mac release verification and timing measurements](docs/macos-0269-beta1-validation.md).
+For transparent windows and Syphon sources, select H.264, choose **Browser / OBS Browser Source (H.264)** under **Alpha Playback**, enable browser alpha and share the generated link. The native OBS plugin also supports a separate alpha mask. See the [Mac release verification and timing measurements](docs/macos-0269-beta2-validation.md).
 
 ### AI assistants and automation
 

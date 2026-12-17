@@ -1,6 +1,6 @@
 # Building and validating Game Capture
 
-These commands cover Windows development and packaged application workflows. For the Mac beta, use the matching source archive and build instructions on the [Mac 0.2.64 Beta 2 release page](https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.64-beta.2), plus the [Mac guide](macos-guide.html). Read [CONTRIBUTING.md](../CONTRIBUTING.md) before contributing.
+These commands cover Windows development and packaged application workflows. For the Mac beta, download the matching source archive from the [Mac 0.2.69 Beta 2 release page](https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.2) and follow the build instructions in its `README.txt`. See the [Mac guide](macos-guide.html) for setup. Read [CONTRIBUTING.md](../CONTRIBUTING.md) before contributing.
 
 ## Build (Windows)
 

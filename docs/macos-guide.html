@@ -63,17 +63,17 @@
     <h1>Game Capture on Mac</h1>
     <p class="intro">Share an app window or camera through VDO.Ninja, then watch it in a browser or bring it into OBS.</p>
     <div class="actions">
-      <a class="button" href="https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.69-beta.1/game-capture-macos-arm64-0.2.69-beta.1.zip">Download Mac 0.2.69 Beta 1</a>
-      <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.1">Release notes, source &amp; checksums</a>
+      <a class="button" href="https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.69-beta.2/game-capture-macos-arm64-0.2.69-beta.2.zip">Download Mac 0.2.69 Beta 2</a>
+      <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.2">Release notes, source &amp; checksums</a>
     </div>
     <p class="note">Requires an <strong>Apple Silicon (M-series) Mac</strong> and <strong>macOS 14.2+</strong>. Intel Macs are not supported. This Mac release is experimental; Windows remains the stable version.</p>
     <details><summary>What has been tested in this beta?</summary>
       <ul>
-        <li>Packaged workflows passed on an M1 with macOS 26.4.1.</li>
-        <li>Chrome and OBS Studio 32.2.2 received the same viewer link. The earlier 0.2.65 beta also had startup coverage on macOS 14.8.9 ARM64 VMs.</li>
-        <li>Physical minimum-OS, permissions and device transitions still need broader qualification.</li>
+        <li>On an M1 running macOS 26.4.1, Chrome 159 played window video, app audio and transparent windows with VideoToolbox and x264.</li>
+        <li>The built-in FaceTime HD camera passed a local stream check. Chrome also played a separate OBS Virtual Camera stream with stereo input through mute, unmute and restart.</li>
+        <li>Two of five short recordings exceeded the 50 ms audio/video sync target. Check timing on your receiving device before a production stream.</li>
       </ul>
-      <p><a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta1-validation.md">Full results and remaining limits</a></p>
+      <p><a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta2-validation.md">Full results and remaining limits</a></p>
     </details>
   </header>
   <nav aria-label="Guide sections">
@@ -90,7 +90,7 @@
       <li>Open the app from Applications. Confirm the macOS <strong>Open</strong> prompt if shown.</li>
       <li>For window capture, click <strong>Screen Recording…</strong> in Game Capture. Allow the app in the settings window that opens.</li>
       <li>Restart Game Capture if macOS asks you to.</li>
-      <li>When you first go live with a camera or microphone, allow its separate permission prompt, then try <strong>Go Live</strong> again.</li>
+      <li>When you first use a camera or microphone, allow its separate permission prompt, then try the local check or <strong>Go Live</strong> again.</li>
     </ol>
     <details><summary>Where are these permissions in System Settings?</summary>
       <p>Open <strong>System Settings → Privacy &amp; Security</strong>.</p>
@@ -107,9 +107,11 @@
       <li>In Game Capture, choose <strong>Video Source → Window</strong>. Click <strong>Refresh</strong>, use the source filter if needed, and select the window. Check the local preview.</li>
       <li>Enter a unique <strong>Stream ID</strong>, or paste the VDO.Ninja publishing URL supplied by your director. Keep any required password consistent with your viewing or room setup.</li>
       <li>Open <strong>Show advanced settings</strong> to choose audio and encoding. A starting point is <strong>H.264, Apple VideoToolbox, 1280×720, 30 FPS, 4,000 kbps</strong>.</li>
+      <li>To check capture and decoding without publishing, turn off transparency, use Opus or no audio, and click <strong>Test stream</strong>. Use <strong>File → Compare stream settings</strong> to compare H.264 settings locally. Neither check measures upload speed.</li>
       <li>Click <strong>Go Live</strong>. After streaming starts, use <strong>Copy Link</strong> to share the generated viewer URL. Open that link in a browser to verify picture and sound.</li>
       <li>Click <strong>Stop</strong> when finished. Stop before changing settings that are locked during streaming.</li>
     </ol>
+    <p>Save media settings in <strong>Profiles</strong>. During a stream, open <strong>View → Viewer statistics</strong> to check packet loss and round-trip time for each viewer.</p>
     <div class="cards">
       <article class="card"><h3>Camera / Webcam</h3><p>Choose <strong>Camera / Webcam</strong>, select the device, then set its resolution and frame rate. Camera mode starts with <strong>No microphone</strong>; choose a <strong>Microphone / Input</strong> to add sound. The live camera preview appears after starting.</p></article>
       <article class="card"><h3>Syphon</h3><p>Enable Syphon output in the sending Mac app, choose <strong>Syphon (texture sharing)</strong>, and select its sender. Syphon supplies video; select audio separately. Spout2 is the Windows source option.</p></article>
@@ -143,7 +145,7 @@
       <article class="card"><h3>x264 software</h3><p>Select <strong>H.264</strong> with <strong>Software (x264 / VP9 / AV1)</strong>. This uses the CPU and is useful when comparing a hardware-encoder problem. Lower resolution or FPS if the Mac cannot keep up.</p></article>
     </div>
     <p><strong>Auto</strong> tries hardware and then software. The software menu lists other codecs, but H.264 is the straightforward starting point for this guide.</p>
-    <p class="note">1080p60 is not yet production-qualified across machines and workloads. Start at 720p30, verify received video and audio, and increase settings gradually. See the <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta1-validation.md">qualification record</a> for measured results and remaining limits.</p>
+    <p class="note">1080p60 is not yet production-qualified across machines and workloads. Start at 720p30, verify received video and audio, and increase settings gradually. See the <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta2-validation.md">qualification record</a> for measured results and remaining limits.</p>
   </section>
   <section id="rooms-obs">
     <h2>5. Use a room or OBS</h2>
@@ -213,7 +215,7 @@
   <section id="updates">
     <h2>Updates and support</h2>
     <ol>
-      <li>Download the new beta from the <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.1">Mac release page</a>.</li>
+      <li>Download the new beta from the <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.2">Mac release page</a>.</li>
       <li>Stop streaming and quit Game Capture.</li>
       <li>Replace the app in <strong>Applications</strong>.</li>
     </ol>
@@ -223,7 +225,7 @@
       <li>Video/audio source, encoder, and steps that reproduce the issue.</li>
       <li>Logs from <strong>Help → Open Log Folder</strong>. Remove credentials before sharing.</li>
     </ul></details>
-    <p><a href="https://github.com/steveseguin/game-capture/issues">Report an issue</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta1-validation.md">Testing status and open findings</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-frame-timer-2026-10-17.md">Unreleased candidate results</a></p>
+    <p><a href="https://github.com/steveseguin/game-capture/issues">Report an issue</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta2-validation.md">Testing status and open findings</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-frame-timer-2026-10-17.md">Unreleased candidate results</a></p>
   </section>
   <footer>Game Capture · <a href="https://steveseguin.github.io/game-capture/gamecapture.html">All downloads</a> · <a href="https://github.com/steveseguin/game-capture">Source on GitHub</a></footer>
 </main>
