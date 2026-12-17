@@ -40,7 +40,12 @@ jobs:
           bundle=$(find native-qt/dist -mindepth 1 -maxdepth 1 -type d -name 'game-capture-*')
           test -n "$bundle"
           manifest=$(sha256sum "$bundle/release-artifact-manifest.json" | cut -d ' ' -f 1)
-          xvfb-run -a -s '-screen 0 1600x1000x24' python3 native-qt/e2e/linux-private-desktop.py --reports=native-qt/qa/reports/ci-desktop --window-manager -- python3 native-qt/e2e/linux-arm64-bringup.py --publisher="$bundle/usr/bin/game-capture" --manifest-sha256="$manifest" --reports=native-qt/qa/reports/ci-media --desktop-features
+          for scenario in desktop-features failure-recovery; do
+            xvfb-run -a -s '-screen 0 1600x1000x24' python3 native-qt/e2e/linux-private-desktop.py \
+              --reports="native-qt/qa/reports/ci-desktop-$scenario" --window-manager -- \
+              python3 native-qt/e2e/linux-arm64-bringup.py --publisher="$bundle/usr/bin/game-capture" \
+              --manifest-sha256="$manifest" --reports="native-qt/qa/reports/ci-media-$scenario" "--$scenario"
+          done
           xvfb-run -a -s '-screen 0 1600x1000x24' python3 native-qt/e2e/linux-output-profiles.py --publisher="$bundle/usr/bin/game-capture" --manifest-sha256="$manifest" --reports=native-qt/qa/reports/ci-profiles --first-save-cycles=10
       - name: Preserve packages and result summaries
         if: always()

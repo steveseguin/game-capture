@@ -294,7 +294,12 @@ def main():
         pid = d['output']['muxer_pid']
         identity = process_identity(pid)
         assert identity and identity[0] == app.pid, 'Output helper is not owned by this publisher'
-        assert Path(f'/proc/{pid}/exe').resolve() == bundle/'usr/lib/game-capture/ffmpeg'
+        if manifest.get('packageFormat') == 'portable-tar':
+            expected_helper = bundle/'usr/lib/game-capture/ffmpeg'
+        else:
+            assert 'ffmpeg (' in manifest['dependencies'], 'Expected a distribution FFmpeg dependency'
+            expected_helper = Path('/usr/bin/ffmpeg')
+        assert Path(f'/proc/{pid}/exe').resolve(strict=True) == expected_helper, 'Unexpected output helper'
         # Keep an identity for cleanup even if this helper never reaches receive().
         helper_pids[pid] = identity
         os.kill(pid, sig)
@@ -572,7 +577,9 @@ def main():
                      'Lost window left output helpers running')
                 helper_pids.clear()
                 failure_ui = rows()
-                assert any('Capture source is unavailable' in r['name'] or 'Window capture stopped' in r['name'] for r in failure_ui), 'No visible source-loss explanation'
+                explanations = ('Capture source is unavailable', 'Window capture stopped',
+                                'Desktop capture stopped. Select the window or monitor again and restart.')
+                assert any(message in row['name'] for row in failure_ui for message in explanations), 'No visible source-loss explanation'
                 (report/'source-loss-ui.json').write_text(json.dumps(failure_ui,indent=2)+'\n')
                 screenshot('source-loss')
                 result['sourceLossRetiredCaptureAudioAndOutput'] = True
