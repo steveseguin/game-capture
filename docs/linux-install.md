@@ -11,6 +11,17 @@ Linux packages are development builds. Use `arm64` for a 64-bit ARM system
 | Ubuntu DEB | Ubuntu 24.04, matching architecture and distribution libraries | `sudo apt install ./game-capture-*.deb` using the exact downloaded filename |
 | Portable archive | glibc 2.35 / GLIBCXX 3.4.30 or newer; matching architecture | Extract the complete archive and run its `AppRun` |
 
+**Get a development DEB.** There is no stable Linux download yet. Sign in to
+GitHub and open a successful run on `main` in
+[Linux packaged media](https://github.com/steveseguin/game-capture/actions/workflows/linux-packaged-media.yml).
+Under **Artifacts**, choose `linux-development-ubuntu-24.04` for amd64 or
+`linux-development-ubuntu-24.04-arm` for arm64. Extract the artifact ZIP,
+then install the enclosed DEB using its exact filename. Artifacts expire after
+seven days. If no matching artifact is available, see the
+[build and packaging instructions](developer-guide.md#linux-packaged-input-workflows).
+The hosted artifacts do not contain the portable archive; use the
+[portable build instructions](linux-portable.md) for that option.
+
 The portable ARM package has bounded X11 GUI/media evidence on Ubuntu 22.04
 Jetson and Ubuntu 24.04 userland on that same machine. Other distributions,
 physical Wayland desktops, Raspberry Pi and GPU drivers need their own
@@ -23,7 +34,8 @@ directory, then run the new `AppRun`. Keep the old directory for rollback.
 For a DEB upgrade, quit and install the new DEB with `apt install`. To remove it,
 use `sudo apt remove game-capture`. Preferences and password-store entries are
 retained; use File → Reset to Defaults to explicitly clear them first.
-Updates open the Releases page. Choose the same architecture and package type.
+For a newer development DEB, repeat the Actions download above. Once GitHub
+Releases offers a Linux build, choose the same architecture and package type.
 No package upgrades drivers or restarts the desktop/audio service.
 
 ## Capture controls
