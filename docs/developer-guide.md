@@ -192,6 +192,11 @@ A video relay from **DVB Dream LAN Streaming through loopback UDP, VLC, Game Cap
 
 ## Linux packaged input workflows
 
+Use `main` on all three platforms. The [Linux packaged media workflow](../.github/workflows/linux-packaged-media.yml)
+builds x86-64 and ARM64 packages and runs desktop capture, output recovery and
+profile persistence on Ubuntu 24.04. See the [Windows and Linux validation report](windows-linux-validation-2026-12-17.md)
+for the devices, package hashes and coverage of the merged code.
+
 Build and package with `cmake --build native-qt/build-linux --target game-capture`
 and `python3 native-qt/qa/package-linux.py --build native-qt/build-linux`. Use the
 payload path and manifest SHA-256 printed by that packaging invocation. Each
