@@ -60,7 +60,7 @@ def main():
     output = (args.output or native / "dist").resolve()
     output.mkdir(parents=True, exist_ok=True)
     # Refuse to overwrite an evidence-bearing payload; each package is immutable.
-    files = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+    files = subprocess.check_output(["git", "-C", str(root), "ls-files", "-z", "--cached"])
     source_files = sorted({entry for entry in files.decode().split("\0") if entry and (root / entry).is_file()})
     source_digest = hashlib.sha256()
     for entry in source_files:
@@ -111,7 +111,7 @@ def main():
                     licenses.append(str(target.relative_to(notices)))
             materials.append({"name": dependency.name, "revision": revision, "licenses": licenses})
         revision = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
-        # Include exact tracked and untracked source files, excluding ignored build/data artifacts.
+        # Keep unrelated untracked files out of the distributed source archive.
         source = work / "source"
         for entry in source_files:
             target = source / entry

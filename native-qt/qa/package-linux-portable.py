@@ -65,7 +65,7 @@ def main():
     destination = (args.output or native/'dist').resolve()
     destination.mkdir(parents=True, exist_ok=True)
     version = re.search(r'project\(game-capture-native-qt VERSION ([0-9.]+)', (native/'CMakeLists.txt').read_text())[1]+'~linux.2'
-    source_files = sorted(set(output('git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0')))
+    source_files = sorted(set(output('git', '-C', str(root), 'ls-files', '-z', '--cached').split('\0')))
     source_files = [p for p in source_files if p and (root/p).is_file()]
     source_revision = output('git', '-C', str(root), 'rev-parse', 'HEAD')
     environment = dict(os.environ, LD_LIBRARY_PATH=str(ffmpeg/'lib'))
