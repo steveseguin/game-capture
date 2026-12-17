@@ -1,6 +1,14 @@
 # macOS Apple Silicon architecture and implementation plan
 
-Current checkpoint (October 18, 2026 UTC): [macOS 0.2.65 Beta 2 — Experimental](https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.65-beta.2) is published. Runtime `ea1c552`, executable `2a6354f12b92…`, adds the Mac system-cursor exclusion, sRGB preview surface and completed-thumbnail cache fixes to the 0.2.65 baseline. The app is Developer ID signed, notarized/stapled and accompanied by complete matching source. Windows stable remains unchanged.
+[Download the stable macOS 0.2.69 release](https://github.com/steveseguin/game-capture/releases/tag/v0.2.69) · [Mac setup guide](macos-guide.html) · [Release verification and A/V timing](macos-0269-validation.md)
+
+The stable Mac build uses ScreenCaptureKit and AVFoundation capture timestamps to account for video queue delay relative to Core Audio. The output clock continues to pace repeated frames. The release report identifies the exact source commit, package hashes and measured results.
+
+## Historical implementation notes
+
+The checkpoints below describe the builds available at the time. Their open items and measurements refer to those specific builds.
+
+**October 18, 2026 UTC.** [macOS 0.2.65 Beta 2 — Experimental](https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.65-beta.2) is published. Runtime `ea1c552`, executable `2a6354f12b92…`, adds the Mac system-cursor exclusion, sRGB preview surface and completed-thumbnail cache fixes to the 0.2.65 baseline. The app is Developer ID signed, notarized/stapled and accompanied by complete matching source. Windows stable remains unchanged.
 
 The exact public-download Beta 2 package passes GUI settings/relaunch and separate 60-second VT/x264 720p60 window/stereo workflows, including subsequent controls, static frames, resize, late viewing and shutdown/source loss. The same executable also passes controlled native-resolution cursor, GUI preview/thumbnail and native OBS paired-alpha workflows. Fresh macOS 14.8.9 ARM64 startup and x264 media workflows pass functionally; the virtual machine does not meet sustained 30 fps. [Current artifact-bound report](https://github.com/steveseguin/game-capture/blob/main/docs/macos-0265-beta2-validation-2026-10-18.md).
 

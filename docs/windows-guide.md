@@ -1,6 +1,6 @@
 # Windows user guide
 
-Detailed setup and troubleshooting for the stable Windows app. For downloads and the experimental Mac version, see the [project README](../README.md).
+Detailed setup and troubleshooting for the stable Windows app. For downloads and the Mac version, see the [project README](../README.md).
 
 ## Quick Start
 

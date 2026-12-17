@@ -105,7 +105,7 @@ These higher-resolution values are recommendations, not claims that every game/r
 
 Desktop Studio's independent recording keeps **12 Mbps**, or **24 Mbps for 1080-class 60 fps**, and **192 kbps AAC**. It does not inherit the reduced upload budget. Guest-return video stays 30 fps / 2.5 Mbps, with its maximum now equal to that target rather than 4 Mbps.
 
-The Windows release and experimental Mac package have separate qualification. The Mac policy above applies to its native VT/x264 backends; Windows FFmpeg and hardware controls do not automatically apply to them. There is no new Linux support claim. For OBS/FFmpeg on other systems, use the [research field guide](https://github.com/steveseguin/video-encoder-testing/tree/main/docs/streaming-settings), with hardware availability and endpoint validation.
+We verify Windows and macOS separately. The Mac policy above applies to its native VT/x264 backends; Windows FFmpeg and hardware controls do not automatically apply to them. There is no new Linux support claim. For OBS/FFmpeg on other systems, use the [research field guide](https://github.com/steveseguin/video-encoder-testing/tree/main/docs/streaming-settings), with hardware availability and endpoint validation.
 
 Validation and limitations for this change: [packaged defaults review](defaults-validation-2026-10-18.md).
 

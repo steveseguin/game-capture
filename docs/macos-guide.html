@@ -4,11 +4,11 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>macOS Guide | Game Capture for VDO.Ninja</title>
-  <meta name="description" content="Set up Game Capture on Apple Silicon: install the Mac beta, grant permissions, choose video and audio, stream to VDO.Ninja or OBS, and troubleshoot common problems." />
+  <meta name="description" content="Set up Game Capture on Apple Silicon: install Game Capture, grant permissions, choose video and audio, stream to VDO.Ninja or OBS, and troubleshoot common problems." />
   <meta name="theme-color" content="#050b18" />
   <link rel="canonical" href="https://steveseguin.github.io/game-capture/macos-guide.html" />
   <meta property="og:title" content="Game Capture — macOS guide" />
-  <meta property="og:description" content="A practical setup guide for the experimental Apple Silicon Mac app." />
+  <meta property="og:description" content="A practical setup guide for Game Capture on Apple Silicon Macs." />
   <meta property="og:image" content="https://steveseguin.github.io/game-capture/macos-app-screenshot.png" />
   <style>
     :root { color-scheme: dark; --bg:#050b18; --panel:#101c32; --text:#e8efff; --muted:#b6c5ea; --accent:#69dfff; --border:#304563; }
@@ -59,21 +59,22 @@
 <main>
   <a class="back" href="https://steveseguin.github.io/game-capture/gamecapture.html">← Game Capture downloads</a>
   <header>
-    <span class="badge">Apple Silicon · Experimental beta</span>
+    <span class="badge">Apple Silicon · Stable</span>
     <h1>Game Capture on Mac</h1>
     <p class="intro">Share an app window or camera through VDO.Ninja, then watch it in a browser or bring it into OBS.</p>
     <div class="actions">
-      <a class="button" href="https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.69-beta.2/game-capture-macos-arm64-0.2.69-beta.2.zip">Download Mac 0.2.69 Beta 2</a>
-      <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.2">Release notes, source &amp; checksums</a>
+      <a class="button" href="https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-macos-arm64-0.2.69.zip">Download Mac 0.2.69</a>
+      <a href="https://github.com/steveseguin/game-capture/releases/tag/v0.2.69">Release notes, source &amp; checksums</a>
     </div>
-    <p class="note">Requires an <strong>Apple Silicon (M-series) Mac</strong> and <strong>macOS 14.2+</strong>. Intel Macs are not supported. This Mac release is experimental; Windows remains the stable version.</p>
-    <details><summary>What has been tested in this beta?</summary>
+    <p class="note">Requires an <strong>Apple Silicon (M-series) Mac</strong> and <strong>macOS 14.2+</strong>. Intel Macs are not supported. The app is signed with Developer ID and notarized by Apple.</p>
+    <details><summary>What did we verify in 0.2.69?</summary>
       <ul>
         <li>On an M1 running macOS 26.4.1, Chrome 159 played window video, app audio and transparent windows with VideoToolbox and x264.</li>
-        <li>The built-in FaceTime HD camera passed a local stream check. Chrome also played a separate OBS Virtual Camera stream with stereo input through mute, unmute and restart.</li>
-        <li>Two of five short recordings exceeded the 50 ms audio/video sync target. Check timing on your receiving device before a production stream.</li>
+        <li>The local receiver decoded video from the FaceTime HD camera and sound from the built-in microphone. Chrome also played a separate OBS Virtual Camera stream with stereo input through mute, unmute and restart.</li>
+        <li>Game Capture now accounts for capture delay when timing video. In short Chrome recordings, one early pulse exceeded the 50 ms target for added audio/video offset. Let playback settle and check synchronization on your own receiver before going live.</li>
+        <li>The native VDO.Ninja plugin in OBS’s renderer reproduced transparent Syphon video over black and white backgrounds.</li>
       </ul>
-      <p><a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta2-validation.md">Full results and remaining limits</a></p>
+      <p><a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-validation.md">Full results and remaining limits</a></p>
     </details>
   </header>
   <nav aria-label="Guide sections">
@@ -81,7 +82,7 @@
   </nav>
   <figure>
     <a href="https://steveseguin.github.io/game-capture/macos-app-screenshot.png" aria-label="Open full-size Mac app screenshot"><img src="https://steveseguin.github.io/game-capture/macos-app-screenshot.png" alt="Game Capture on macOS with the Neon Orbit demo window selected, a local preview, and Go Live controls" width="1800" height="1358" decoding="async" /></a>
-    <figcaption>Earlier macOS 0.2.64 Beta 2 app with the repository’s demo scene selected. Publishing is off.</figcaption>
+    <figcaption>An earlier Mac version with the demo scene selected. Publishing is off.</figcaption>
   </figure>
   <section id="install">
     <h2>1. Install and allow access</h2>
@@ -145,7 +146,7 @@
       <article class="card"><h3>x264 software</h3><p>Select <strong>H.264</strong> with <strong>Software (x264 / VP9 / AV1)</strong>. This uses the CPU and is useful when comparing a hardware-encoder problem. Lower resolution or FPS if the Mac cannot keep up.</p></article>
     </div>
     <p><strong>Auto</strong> tries hardware and then software. The software menu lists other codecs, but H.264 is the straightforward starting point for this guide.</p>
-    <p class="note">1080p60 is not yet production-qualified across machines and workloads. Start at 720p30, verify received video and audio, and increase settings gradually. See the <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta2-validation.md">qualification record</a> for measured results and remaining limits.</p>
+    <p class="note">Performance at 1080p60 depends on the Mac and the workload. Start at 720p30, verify received video and audio, and increase settings gradually. See the <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-validation.md">release report</a> for measured results and remaining limits.</p>
   </section>
   <section id="rooms-obs">
     <h2>5. Use a room or OBS</h2>
@@ -178,7 +179,7 @@
         <li>Enter the service’s publishing endpoint and credentials.</li>
         <li>Follow that service’s receiver instructions. VDO.Ninja room controls and viewer links apply only to VDO.Ninja output.</li>
       </ol>
-      <p class="note">Trusted remote RTMPS and broader service compatibility remain part of beta qualification.</p>
+      <p class="note">Verify playback with your service before going live. The Mac release checks focused on VDO.Ninja and OBS.</p>
     </details>
   </section>
   <section id="troubleshooting">
@@ -200,7 +201,7 @@
       <li>Check its <strong>Privacy &amp; Security</strong> permission and connect the device.</li>
       <li>Close other software using it. Click <strong>Refresh</strong> and select it again.</li>
       <li>After granting permission, try <strong>Go Live</strong> again.</li>
-    </ol><p class="note">Hotplug and busy-device coverage is still incomplete in this beta.</p></details>
+    </ol><p class="note">If the input is busy, close the other app using it and select the device again.</p></details>
     <details><summary>The stream stutters or falls behind</summary><ol>
       <li>Stop streaming. Try <strong>H.264 / Apple VideoToolbox / 720p30</strong>.</li>
       <li>Close unnecessary viewers on the publishing Mac and check upload bandwidth.</li>
@@ -215,17 +216,17 @@
   <section id="updates">
     <h2>Updates and support</h2>
     <ol>
-      <li>Download the new beta from the <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.2">Mac release page</a>.</li>
+      <li>Download the Mac ZIP from the <a href="https://github.com/steveseguin/game-capture/releases/tag/v0.2.69">Mac release page</a>.</li>
       <li>Stop streaming and quit Game Capture.</li>
       <li>Replace the app in <strong>Applications</strong>.</li>
     </ol>
-    <p class="note">The stable update check excludes betas. This beta reports version <strong>0.2.69</strong>. Include the ZIP’s beta number in issue reports.</p>
+    <p class="note">If you installed an earlier build that also reports <strong>0.2.69</strong>, replace it manually. The update checker only offers a higher version number.</p>
     <details><summary>What to include in a problem report</summary><ul>
-      <li>Your Mac model, macOS version, and beta download.</li>
+      <li>Your Mac model, macOS version and the name of the ZIP you downloaded.</li>
       <li>Video/audio source, encoder, and steps that reproduce the issue.</li>
       <li>Logs from <strong>Help → Open Log Folder</strong>. Remove credentials before sharing.</li>
     </ul></details>
-    <p><a href="https://github.com/steveseguin/game-capture/issues">Report an issue</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-beta2-validation.md">Testing status and open findings</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-frame-timer-2026-10-17.md">Unreleased candidate results</a></p>
+    <p><a href="https://github.com/steveseguin/game-capture/issues">Report an issue</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-0269-validation.md">Release results and limits</a> · <a href="https://github.com/steveseguin/game-capture/blob/main/docs/macos-frame-timer-2026-10-17.md">Unreleased candidate results</a></p>
   </section>
   <footer>Game Capture · <a href="https://steveseguin.github.io/game-capture/gamecapture.html">All downloads</a> · <a href="https://github.com/steveseguin/game-capture">Source on GitHub</a></footer>
 </main>

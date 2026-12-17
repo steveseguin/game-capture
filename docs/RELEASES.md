@@ -2,7 +2,13 @@
 
 Use this every time so `releases/latest/download/...` links keep working.
 
-## Stable filenames (do not change)
+## Adding macOS to an existing stable release
+
+Use a fresh arm64 Release build with `-DVERSUS_MAC_RELEASE_REVISION=$(git rev-parse HEAD)` to select the stable channel and record the full source commit in the bundle. Build the `macos-release-bundle` target, sign with Developer ID, notarize and staple. Run `native-qt/qa/package-macos-source.py` from the clean source commit, then `package-macos-download.py --distribution`. Verify the extracted application with real senders and receivers.
+
+Keep the Windows tag, downloads and `SHA256SUMS.txt` intact. Add `game-capture-macos-arm64-<version>.zip`, `game-capture-macos-arm64-<version>-source.tar.gz` and a separate `SHA256SUMS-macos-arm64-<version>.txt`. The Mac updater matches the versioned ZIP on the latest stable release. Link the full Mac commit in the notes when it differs from the Windows tag. Download the public assets, verify the checksums and launch the extracted app.
+
+## Stable Windows filenames (do not change)
 
 - `game-capture-setup.exe`
 - `game-capture-portable.exe`
@@ -222,7 +228,7 @@ gh release edit <tag> --draft=false --repo steveseguin/game-capture
 
 - Update release notes and link the packaged Windows validation report. Keep historical measurements tied to the version that produced them.
 - Verify every uploaded asset's SHA-256 and size against the local artifact, including stable aliases. Publish `SHA256SUMS.txt` with the release.
-- Keep website download links on stable aliases so they do not need a version edit each release.
+- Keep Windows website download links on stable aliases so they do not need a version edit each release.
 - The GitHub Pages site is served from `main:/docs`; `gamecapture.html` is the canonical landing page and `index.html` redirects to it.
 - Keep `sitemap.xml` limited to canonical public pages. This project is hosted under `/game-capture/`; a robots.txt file here would not control crawling at the host root.
 - After a website change, verify the deployed desktop/mobile layout, keyboard navigation, setup links, and download destinations.

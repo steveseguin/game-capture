@@ -1,6 +1,8 @@
 # Building and validating Game Capture
 
-These commands cover Windows development and packaged application workflows. For the Mac beta, download the matching source archive from the [Mac 0.2.69 Beta 2 release page](https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.2) and follow the build instructions in its `README.txt`. See the [Mac guide](macos-guide.html) for setup. Read [CONTRIBUTING.md](../CONTRIBUTING.md) before contributing.
+The commands below cover Windows development and packaged application workflows. For macOS, download the [0.2.69 Apple Silicon source archive](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-macos-arm64-0.2.69-source.tar.gz) and follow the build instructions in its `README.txt`.
+
+For the original Mac release metadata, add `-DVERSUS_MAC_RELEASE_REVISION=820ab4d0ab71f9b322a0bfb44e36e3f0be55b648` to the archive’s Release configure command and build the `macos-release-bundle` target. That revision identifies the unmodified Mac sources. The Windows tag predates the Mac changes. Signing and notarization are separate steps. See the [Mac guide](macos-guide.html) for setup. Read [CONTRIBUTING.md](../CONTRIBUTING.md) before contributing.
 
 ## Build (Windows)
 

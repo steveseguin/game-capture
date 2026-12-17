@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Game Capture for VDO.Ninja | Windows &amp; macOS Beta</title>
+    <title>Game Capture for VDO.Ninja | Windows &amp; macOS</title>
     <meta
       name="description"
-      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download the stable Windows app or experimental macOS beta for Apple Silicon."
+      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download Game Capture 0.2.69 for Windows or Apple Silicon Macs."
     />
     <meta name="author" content="Steve Seguin" />
     <meta name="robots" content="index,follow,max-image-preview:large" />
@@ -15,10 +15,10 @@
 
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Game Capture" />
-    <meta property="og:title" content="Game Capture for VDO.Ninja | Windows &amp; macOS Beta" />
+    <meta property="og:title" content="Game Capture for VDO.Ninja | Windows &amp; macOS" />
     <meta
       property="og:description"
-      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download the stable Windows app or experimental macOS beta for Apple Silicon."
+      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download Game Capture 0.2.69 for Windows or Apple Silicon Macs."
     />
     <meta property="og:url" content="https://steveseguin.github.io/game-capture/gamecapture.html" />
     <meta property="og:image" content="https://steveseguin.github.io/game-capture/app-screenshot.png" />
@@ -28,10 +28,10 @@
 
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:creator" content="@SteveSeguin" />
-    <meta name="twitter:title" content="Game Capture for VDO.Ninja | Windows &amp; macOS Beta" />
+    <meta name="twitter:title" content="Game Capture for VDO.Ninja | Windows &amp; macOS" />
     <meta
       name="twitter:description"
-      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download the stable Windows app or experimental macOS beta for Apple Silicon."
+      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download Game Capture 0.2.69 for Windows or Apple Silicon Macs."
     />
     <meta name="twitter:image" content="https://steveseguin.github.io/game-capture/app-screenshot.png" />
     <meta name="twitter:image:alt" content="Game Capture Windows app with source selection and streaming controls" />
@@ -43,14 +43,14 @@
         "@type": "SoftwareApplication",
         "name": "Game Capture",
         "applicationCategory": "MultimediaApplication",
-        "operatingSystem": ["Windows", "macOS (Apple Silicon; experimental beta)"],
+        "operatingSystem": ["Windows", "macOS 14.2+ (Apple Silicon)"],
         "isAccessibleForFree": true,
         "license": "https://github.com/steveseguin/game-capture/blob/main/LICENSE",
         "screenshot": "https://steveseguin.github.io/game-capture/app-screenshot.png",
         "offers": { "@type": "Offer", "price": 0, "priceCurrency": "USD" },
-        "description": "Game Capture publishes games, app windows, and webcams to VDO.Ninja and OBS. Available as a stable Windows app and an experimental Apple Silicon macOS beta.",
+        "description": "Game Capture publishes games, app windows, and webcams to VDO.Ninja and OBS. Available for Windows and Apple Silicon Macs.",
         "url": "https://steveseguin.github.io/game-capture/gamecapture.html",
-        "downloadUrl": ["https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe", "https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.69-beta.2/game-capture-macos-arm64-0.2.69-beta.2.zip"],
+        "downloadUrl": ["https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe", "https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-macos-arm64-0.2.69.zip"],
         "publisher": {
           "@type": "Person",
           "name": "Steve Seguin"
@@ -73,7 +73,6 @@
         --muted: #b6c5ea;
         --accent: #32d4ff;
         --accent-2: #79ff9c;
-        --danger: #ff9e73;
       }
 
       * {
@@ -172,7 +171,6 @@
         color: var(--accent-2);
       }
 
-      .beta-label { color: var(--danger); }
       @media (max-width: 760px) { .platform-downloads { grid-template-columns: minmax(0, 1fr); } }
 
       .download-grid {
@@ -298,11 +296,6 @@
         text-decoration: underline;
         text-underline-offset: 2px;
       }
-
-      .warn {
-        color: var(--danger);
-        font-weight: 700;
-      }
     </style>
   </head>
   <body>
@@ -319,11 +312,11 @@
       </nav>
       <section class="hero" id="downloads" aria-labelledby="page-title">
 
-        <span class="kicker">Free &amp; open source &middot; Windows + macOS beta</span>
+        <span class="kicker">Free &amp; open source &middot; Windows + macOS</span>
         <h1 id="page-title">Game Capture for VDO.Ninja</h1>
         <p class="sub">
           Stream games, app windows, and webcams to VDO.Ninja and OBS.
-          Share a viewer link or join a production room, with a stable Windows app and a new Apple Silicon Mac beta.
+          Share a viewer link or join a production room from Windows or macOS.
         </p>
 
         <div class="platform-downloads">
@@ -338,14 +331,13 @@
             <p class="meta"><a href="https://github.com/steveseguin/game-capture/releases/latest">Windows release notes</a></p>
           </section>
           <section class="card" aria-labelledby="macos-download">
-            <h2 id="macos-download">macOS <span class="release-label beta-label">Experimental Beta</span></h2>
-            <p>Apple Silicon only &middot; 0.2.69 Beta 2</p>
+            <h2 id="macos-download">macOS <span class="release-label">Stable</span></h2>
+            <p>Apple Silicon only &middot; 0.2.69</p>
             <div class="download-grid">
-              <a class="btn btn-alt" href="https://github.com/steveseguin/game-capture/releases/download/macos-v0.2.69-beta.2/game-capture-macos-arm64-0.2.69-beta.2.zip">Download macOS Beta (.zip)</a>
+              <a class="btn btn-alt" href="https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-macos-arm64-0.2.69.zip">Download macOS (.zip)</a>
             </div>
             <p class="meta">Requires macOS 14.2+. Signed and notarized.</p>
-            <p class="meta"><span class="warn">Experimental beta.</span> See the Mac guide for setup and known limitations.</p>
-            <p class="meta"><a href="https://steveseguin.github.io/game-capture/macos-guide.html">Mac setup guide</a> &middot; <a href="https://github.com/steveseguin/game-capture/releases/tag/macos-v0.2.69-beta.2">Release notes &amp; checksums</a></p>
+            <p class="meta"><a href="https://steveseguin.github.io/game-capture/macos-guide.html">Mac setup guide</a> &middot; <a href="https://github.com/steveseguin/game-capture/releases/tag/v0.2.69">Release notes &amp; checksums</a></p>
           </section>
         </div>
 
@@ -395,12 +387,12 @@
           <h2 id="alpha">Transparent video (Windows)</h2>
           <p>Keep backgrounds transparent in browsers and OBS Browser Sources, without the VDO.Ninja OBS plugin.</p>
           <p><a href="./transparency-guide/">Follow the illustrated transparency guide &rarr;</a></p>
-          <p>On Apple Silicon, see <a href="./macos-guide.html#native-transparency">window and Syphon transparency in the Mac beta</a>.</p>
+          <p>On Apple Silicon, see <a href="./macos-guide.html#native-transparency">window and Syphon transparency on macOS</a>.</p>
         </article>
         <article class="card">
           <h2>Compatibility &amp; Performance</h2>
           <ul class="list">
-            <li>Windows is stable; the <a href="#macos-download">Apple Silicon Mac version</a> is an experimental beta.</li>
+            <li>Choose <a href="#windows-download">64-bit Windows</a> or <a href="#macos-download">macOS 14.2+ on Apple Silicon</a>.</li>
             <li>Hardware encoding depends on your GPU and driver.</li>
             <li>Lower resolution or frame rate if playback falls behind.</li>
           </ul>
