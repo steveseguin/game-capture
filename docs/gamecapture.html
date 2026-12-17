@@ -3,10 +3,10 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Game Capture for VDO.Ninja | Windows &amp; macOS</title>
+    <title>Game Capture for VDO.Ninja | Windows, macOS &amp; Linux</title>
     <meta
       name="description"
-      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download Game Capture 0.2.69 for Windows or Apple Silicon Macs."
+      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download Game Capture 0.2.69 for Windows, Apple Silicon Macs and Linux."
     />
     <meta name="author" content="Steve Seguin" />
     <meta name="robots" content="index,follow,max-image-preview:large" />
@@ -15,10 +15,10 @@
 
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Game Capture" />
-    <meta property="og:title" content="Game Capture for VDO.Ninja | Windows &amp; macOS" />
+    <meta property="og:title" content="Game Capture for VDO.Ninja | Windows, macOS &amp; Linux" />
     <meta
       property="og:description"
-      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download Game Capture 0.2.69 for Windows or Apple Silicon Macs."
+      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download Game Capture 0.2.69 for Windows, Apple Silicon Macs and Linux."
     />
     <meta property="og:url" content="https://steveseguin.github.io/game-capture/gamecapture.html" />
     <meta property="og:image" content="https://steveseguin.github.io/game-capture/app-screenshot.png" />
@@ -28,10 +28,10 @@
 
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:creator" content="@SteveSeguin" />
-    <meta name="twitter:title" content="Game Capture for VDO.Ninja | Windows &amp; macOS" />
+    <meta name="twitter:title" content="Game Capture for VDO.Ninja | Windows, macOS &amp; Linux" />
     <meta
       name="twitter:description"
-      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download Game Capture 0.2.69 for Windows or Apple Silicon Macs."
+      content="Stream games, app windows, and webcams to VDO.Ninja and OBS. Download Game Capture 0.2.69 for Windows, Apple Silicon Macs and Linux."
     />
     <meta name="twitter:image" content="https://steveseguin.github.io/game-capture/app-screenshot.png" />
     <meta name="twitter:image:alt" content="Game Capture Windows app with source selection and streaming controls" />
@@ -43,14 +43,14 @@
         "@type": "SoftwareApplication",
         "name": "Game Capture",
         "applicationCategory": "MultimediaApplication",
-        "operatingSystem": ["Windows", "macOS 14.2+ (Apple Silicon)"],
+        "operatingSystem": ["Windows", "macOS 14.2+ (Apple Silicon)", "Linux (x86-64, ARM64)"],
         "isAccessibleForFree": true,
         "license": "https://github.com/steveseguin/game-capture/blob/main/LICENSE",
         "screenshot": "https://steveseguin.github.io/game-capture/app-screenshot.png",
         "offers": { "@type": "Offer", "price": 0, "priceCurrency": "USD" },
-        "description": "Game Capture publishes games, app windows, and webcams to VDO.Ninja and OBS. Available for Windows and Apple Silicon Macs.",
+        "description": "Game Capture publishes games, app windows, and webcams to VDO.Ninja and OBS. Available for Windows, Apple Silicon Macs and Linux.",
         "url": "https://steveseguin.github.io/game-capture/gamecapture.html",
-        "downloadUrl": ["https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe", "https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-macos-arm64-0.2.69.zip"],
+        "downloadUrl": ["https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe", "https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-macos-arm64-0.2.69.zip", "https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-amd64-0.2.69-portable.tar.gz", "https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-amd64-0.2.69.deb", "https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-arm64-0.2.69-portable.tar.gz", "https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-arm64-0.2.69.deb"],
         "publisher": {
           "@type": "Person",
           "name": "Steve Seguin"
@@ -161,6 +161,11 @@
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 0.8rem;
         margin-top: 1rem;
+      }
+
+      .linux-downloads { grid-column: 1 / -1; }
+      @media (min-width: 761px) {
+        .linux-downloads .download-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       }
 
       .release-label {
@@ -312,11 +317,11 @@
       </nav>
       <section class="hero" id="downloads" aria-labelledby="page-title">
 
-        <span class="kicker">Free &amp; open source &middot; Windows + macOS</span>
+        <span class="kicker">Free &amp; open source &middot; Windows + macOS + Linux</span>
         <h1 id="page-title">Game Capture for VDO.Ninja</h1>
         <p class="sub">
           Stream games, app windows, and webcams to VDO.Ninja and OBS.
-          Share a viewer link or join a production room from Windows or macOS.
+          Share a viewer link or join a production room from Windows, macOS or Linux.
         </p>
 
         <div class="platform-downloads">
@@ -338,6 +343,18 @@
             </div>
             <p class="meta">Requires macOS 14.2+. Signed and notarized.</p>
             <p class="meta"><a href="https://steveseguin.github.io/game-capture/macos-guide.html">Mac setup guide</a> &middot; <a href="https://github.com/steveseguin/game-capture/releases/tag/v0.2.69">Release notes &amp; checksums</a></p>
+          </section>
+          <section class="card linux-downloads" aria-labelledby="linux-download">
+            <h2 id="linux-download">Linux <span class="release-label">Stable</span></h2>
+            <p>0.2.69 &middot; Choose x86-64 for Intel or AMD, ARM64 for aarch64.</p>
+            <div class="download-grid">
+              <a class="btn btn-alt" href="https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-amd64-0.2.69-portable.tar.gz">x86-64 Portable (.tar.gz)</a>
+              <a class="btn btn-plain" href="https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-amd64-0.2.69.deb">x86-64 Ubuntu 24.04 (.deb)</a>
+              <a class="btn btn-alt" href="https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-arm64-0.2.69-portable.tar.gz">ARM64 Portable (.tar.gz)</a>
+              <a class="btn btn-plain" href="https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-arm64-0.2.69.deb">ARM64 Ubuntu 24.04 (.deb)</a>
+            </div>
+            <p class="meta">Extract the portable archive and run <code>./AppRun</code>, or install the DEB with apt.</p>
+            <p class="meta"><a href="https://github.com/steveseguin/game-capture/blob/main/docs/linux-install.md">Linux setup guide</a> &middot; <a href="https://github.com/steveseguin/game-capture/releases/download/v0.2.69/SHA256SUMS-linux-0.2.69.txt">SHA-256 checksums</a> &middot; <a href="https://github.com/steveseguin/game-capture/releases/tag/v0.2.69">Release notes and source</a></p>
           </section>
         </div>
 
@@ -392,7 +409,7 @@
         <article class="card">
           <h2>Compatibility &amp; Performance</h2>
           <ul class="list">
-            <li>Choose <a href="#windows-download">64-bit Windows</a> or <a href="#macos-download">macOS 14.2+ on Apple Silicon</a>.</li>
+            <li>Choose <a href="#windows-download">64-bit Windows</a>, <a href="#macos-download">macOS 14.2+ on Apple Silicon</a> or <a href="#linux-download">Linux</a>.</li>
             <li>Hardware encoding depends on your GPU and driver.</li>
             <li>Lower resolution or frame rate if playback falls behind.</li>
           </ul>

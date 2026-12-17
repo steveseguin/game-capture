@@ -2,7 +2,7 @@
 
 A free, open-source app for streaming games, app windows, and webcams to **VDO.Ninja and OBS**. Native Qt, hardware encoding, window audio capture, and shareable viewer links.
 
-**Game Capture 0.2.69 is available for Windows and Apple Silicon Macs.**
+**Game Capture 0.2.69 is available for Windows, Apple Silicon Macs and Linux.**
 
 ## Downloads
 
@@ -10,8 +10,12 @@ A free, open-source app for streaming games, app windows, and webcams to **VDO.N
 | --- | --- | --- |
 | **Windows 64-bit** | [Installer](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe) · [Portable](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-portable.exe) · [ZIP](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-win64.zip) | Stable / production |
 | **macOS — Apple Silicon** | [Download Mac ZIP](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-macos-arm64-0.2.69.zip) | Stable / production |
+| **Linux — x86-64** | [Portable tar.gz](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-amd64-0.2.69-portable.tar.gz) · [Ubuntu 24.04 DEB](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-amd64-0.2.69.deb) | Stable / production |
+| **Linux — ARM64** | [Portable tar.gz](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-arm64-0.2.69-portable.tar.gz) · [Ubuntu 24.04 DEB](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-arm64-0.2.69.deb) | Stable / production |
 
 [Windows release notes](https://github.com/steveseguin/game-capture/releases/latest) · [Mac release notes](https://github.com/steveseguin/game-capture/releases/tag/v0.2.69) · [Mac source](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-macos-arm64-0.2.69-source.tar.gz) · [Mac SHA-256](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/SHA256SUMS-macos-arm64-0.2.69.txt)
+
+[Linux SHA-256](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/SHA256SUMS-linux-0.2.69.txt) · [Linux source](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-0.2.69-source.tar.gz) · [Dependency sources](https://github.com/steveseguin/game-capture/releases/download/v0.2.69/game-capture-linux-0.2.69-dependencies-source.tar.gz) · [Linux release verification](docs/linux-0269-validation.md)
 
 [![Game Capture on macOS with a demo window selected and Go Live controls](docs/macos-app-screenshot.png)](https://steveseguin.github.io/game-capture/macos-guide.html)
 
@@ -54,7 +58,7 @@ On Wayland, select **Preview window** and choose a window in the desktop permiss
 
 Keep a captured browser window visible during Wayland capture. In the owned GNOME workflow, fully covering Chrome 143 or Chromium 145 freezes the captured picture; uncovering restores it. Foreground capture passes motion, resize and restart checks, but covered-window capture remains an open parity gap.
 
-For a VDO.Ninja room, show advanced settings and enter **Room** and **Stream password**. Use the same password in the room's director and scene pages. With H.264, **Use 640x360 for room guests/directors/viewers** keeps their previews smaller while scenes receive your configured resolution. Check **Enable director control via data channel** to allow remote changes; **Control Token** accepts an explicit token for authorized control clients. Uncheck the 640x360 option to send your configured resolution to every room role. Room settings, including this preference, persist across a clean app relaunch; capture starts only when you select a source and press **Go live**. Wayland asks you to choose the capture window again after Stop/restart or relaunch.
+For a VDO.Ninja room, show advanced settings and enter **Room** and **Stream password**. Use the same password in the room's director and scene pages. With H.264, **Use 640x360 for room guests/directors/viewers** keeps their previews smaller while scenes receive your configured resolution. Check **Enable director control via data channel** to allow remote changes; **Control Token** accepts an explicit token for authorized control clients. Uncheck the 640x360 option to send your configured resolution to every room role. Room settings, including this preference, persist across a clean app relaunch; capture starts only when you select a source and press **Go live**. On Wayland, enable **Remember Wayland source** to reuse the selection on desktops that support it. The desktop may ask for permission again.
 
 While live, **Copy Link** copies the displayed viewer URL and **Open Link** opens it in your default browser. The URL includes the stream password. For a room, this link opens a solo scene at your configured resolution, matching the Windows app.
 
@@ -62,7 +66,7 @@ If the signaling connection drops, the app shows a reconnecting notice and retri
 
 For application audio, choose **Selected window/app audio**. X11 can use the selected window's process automatically; on Wayland, choose a running **Audio app** explicitly. **Refresh audio apps** updates the list after an app starts playing sound. The selection covers that process and its children, and is cleared when Game Capture is relaunched. If the app closes, select its new instance before restarting the stream. The CLI equivalent is `--audio-source=selected-window --audio-process=<PID>`; omit `--audio-process` for automatic X11 selection. System audio and microphone/input selection remain separate choices.
 
-Application discovery includes native PipeWire playback clients as well as PulseAudio clients. Audio still requires the desktop's PulseAudio service or PipeWire's PulseAudio compatibility service. JACK DSP clients are not yet available for individual application capture; their output can be captured with **System audio (all apps)** when routed through PipeWire to that output. Intermittent native-client output-move silence remains under investigation; see the parity ledger for the exact passing and failing workflows.
+Application discovery includes native PipeWire playback clients as well as PulseAudio clients. Audio still requires the desktop's PulseAudio service or PipeWire's PulseAudio compatibility service. JACK DSP clients are not yet available for individual application capture; their output can be captured with **System audio (all apps)** when routed through PipeWire to that output. If a native client goes silent after an output change, check playback at the new destination and try **Reconnect selected audio**. See the [audio investigation](docs/linux-0269-validation.md#audio-investigation).
 
 **Camera / Webcam** accepts supported V4L2 raw YUV/RGB and MJPEG devices, including virtual V4L2 cameras. The Facecam's MJPEG path, Cam Link's NV12 path and an owned `v4l2loopback` input have bounded packaged workflow coverage. This does not qualify every camera format, physical hot-plug, OBS itself or camera motion fidelity. Camera mode uses **Camera Resolution** for the encoded output as well as the requested capture size.
 
