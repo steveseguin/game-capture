@@ -34,7 +34,7 @@ jobs:
           cmake --build native-qt/build-linux --target game-capture test_update_checker test_main_window test_window_capture -j 2
           ctest --test-dir native-qt/build-linux -R '^(UpdateCheckerTest|MainWindowTest|WindowCaptureTest)$' --output-on-failure
           python3 native-qt/qa/package-linux-gate.py
-          python3 native-qt/qa/package-linux.py --build native-qt/build-linux
+          python3 native-qt/qa/package-linux.py --release --build native-qt/build-linux
       - name: Packaged GUI and independently decoded media
         run: |
           bundle=$(find native-qt/dist -mindepth 1 -maxdepth 1 -type d -name 'game-capture-*')
@@ -51,7 +51,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: linux-development-${{ matrix.runner }}
+          name: linux-deb-${{ matrix.runner }}
           retention-days: 7
           path: |
             native-qt/dist/*.deb

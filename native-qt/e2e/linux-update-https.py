@@ -147,7 +147,7 @@ def main():
         def log_message(self,*args): pass
 
     def release(version='99.0.0', arch=architecture):
-        tag='v'+version; name=f'game-capture-{version}~linux.2-{arch}-0123456789ab-abcdef012345.deb'
+        tag='v'+version; name=f'game-capture-linux-{arch}-{version}.deb'
         asset={'name':name,'state':'uploaded','size':12345,
                'browser_download_url':f'https://github.com/steveseguin/game-capture/releases/download/{tag}/{name}'}
         return {'tag_name':tag,'draft':False,'prerelease':False,'assets':[

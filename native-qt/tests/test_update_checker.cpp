@@ -103,7 +103,7 @@ class UpdateCheckerTest : public QObject {
             ? (architecture == "arm64" ? UpdatePlatform::LinuxPortableAmd64 : UpdatePlatform::LinuxPortableArm64)
             : (architecture == "arm64" ? UpdatePlatform::LinuxAmd64 : UpdatePlatform::LinuxArm64);
         const auto otherArchitecture = architecture == "arm64" ? "amd64" : "arm64";
-        const QString name = "game-capture-0.2.59~linux.2-" + architecture + "-0123456789ab-abcdef012345" +
+        const QString name = "game-capture-linux-" + architecture + "-0.2.59" +
                              (portable ? "-portable.tar.gz" : ".deb");
         const auto url = "https://github.com/steveseguin/game-capture/releases/download/v0.2.59/" + name;
         const QJsonObject asset{{"name", name}, {"state", "uploaded"}, {"size", 1000},
@@ -121,8 +121,8 @@ class UpdateCheckerTest : public QObject {
         const QList<QPair<QString, QJsonValue>> invalid{
             {"name", QString(name).replace(architecture, otherArchitecture)},
             {"name", QString(name).replace("0.2.59", "0.2.58")},
-            {"name", QString(name).replace("linux.2", "linux.0")},
-            {"name", QString(name).replace("0123456789ab", "unknown")},
+            {"name", QString(name).replace("linux-", "macos-")},
+            {"name", QString(name).replace("0.2.59", "0.2.59-rc1")},
             {"name", name + "-source.tar.gz"}, {"name", name + "\n"},
             {"size", 0}, {"size", "1000"}, {"state", "starter"},
             {"browser_download_url", QString(url).replace("https:", "http:")},

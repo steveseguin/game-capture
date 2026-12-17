@@ -87,6 +87,7 @@ def main():
     parser.add_argument('--publisher', required=True, type=Path)
     parser.add_argument('--manifest-sha256', required=True)
     parser.add_argument('--reports', required=True, type=Path)
+    parser.add_argument('--encoder', choices=['software', 'nvenc', 'auto'], default='software')
     parser.add_argument('--resolution', choices=['960x540', '1280x720'], default='960x540')
     parser.add_argument('--source-size', choices=['640x360', '1280x720'], default='640x360')
     parser.add_argument('--performance-seconds', type=int, default=0,
@@ -103,6 +104,9 @@ def main():
     parser.add_argument('--endurance-seconds', type=int, default=0,
                         help='WebRTC continuous reception, statistics every 5 s, decoded content/audio every 60 s')
     args = parser.parse_args()
+    encoder = {'software': 'Software (x264 / VP9 / AV1 / HEVC)', 'nvenc': 'NVIDIA NVENC',
+               'auto': 'Auto (Hardware, then Software)'}[args.encoder]
+    assert not args.unavailable_encoders or args.encoder == 'software'
     assert 0 <= args.endurance_seconds <= 3600
     assert not args.unavailable_encoders or args.desktop_features
     assert not args.desktop_features or (not args.webrtc and not args.failure_recovery)
@@ -129,7 +133,7 @@ def main():
     result = {'scope':__doc__, 'passed':False, 'architecture':manifest['architecture'],
               'kernel':platform.release(), 'packageManifestSha256':sha(manifest_path),
               'executableSha256':sha(exe), 'sourceTreeSha256':manifest['sourceTreeSha256'],
-              'profile':{'resolution':args.resolution, 'sourceSize':args.source_size, 'fps':30, 'bitrateKbps':4000, 'encoder':'software libx264',
+              'profile':{'resolution':args.resolution, 'sourceSize':args.source_size, 'fps':30, 'bitrateKbps':4000, 'encoder':args.encoder,
                          'transport':'loopback UDP/MPEG-TS', 'audio':'system + microphone, AAC stereo'},
               'phases':[], 'harnesses':{}}
     if args.webrtc:
@@ -212,7 +216,7 @@ def main():
             ui('press', 'Show advanced settings')
         if restore:
             controls = rows()
-            for name in ['Software (x264 / VP9 / AV1 / HEVC)', args.resolution, '30',
+            for name in [encoder, args.resolution, '30',
                          'System audio (all apps)', result['microphoneLabel'],
                          'VDO.Ninja (default)' if args.webrtc else 'UDP / MPEG-TS (LAN)']:
                 assert any(r['role']=='combo box' and r['name']==name for r in controls), 'Saved setting missing: '+name
@@ -239,7 +243,7 @@ def main():
             ui('press', 'Audio encoding')
             ui('text', 'Stream ID or VDO.Ninja URL' if args.webrtc else 'Output URL', destination)
             if args.webrtc: ui('text', 'Stream password', 'false')
-            ui('choose', 'Auto (Hardware, then Software)', 'Software (x264 / VP9 / AV1 / HEVC)')
+            if args.encoder != 'auto': ui('choose', 'Auto (Hardware, then Software)', encoder)
             expected_fps = '30' if manifest['architecture'] == 'arm64' else '60'
             assert any(r['role']=='combo box' and r['name']==expected_fps for r in rows()), 'Incorrect first-run frame rate'
             result['initialWindowFps'] = int(expected_fps)
@@ -305,6 +309,9 @@ def main():
         os.kill(pid, sig)
         return pid, d
     def receive(label, microphone=True, cursor=None):
+        active = diagnostics()['video']['active_encoder']
+        if args.encoder == 'nvenc': assert 'nvenc' in active.lower(), active
+        if args.encoder == 'software': assert active == 'libx264', active
         if args.webrtc:
             phase = browser_command('observe', label=label, microphone=microphone)
             phase.update(name=label, microphoneExpected=microphone, diagnostics=diagnostics())

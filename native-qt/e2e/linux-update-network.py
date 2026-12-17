@@ -163,7 +163,7 @@ def main():
         portable = manifest.get('packageFormat') == 'portable-tar'
         suffix = '-portable.tar.gz' if portable else '.deb'
         other_suffix = '.deb' if portable else '-portable.tar.gz'
-        name = f'game-capture-99.0.0~linux.2-{architecture}-0123456789ab-abcdef012345{suffix}'
+        name = f'game-capture-linux-{architecture}-99.0.0{suffix}'
         asset = {'name': name, 'size': 1000, 'state': 'uploaded',
                  'browser_download_url': 'https://github.com/steveseguin/game-capture/releases/download/v99.0.0/'+name}
         release['assets'] = [asset]; seed(release)
@@ -187,14 +187,20 @@ def main():
             result['oracle'] = {'url': response.url, 'etag': response.headers.get('ETag'), 'sha256': hashlib.sha256(body).hexdigest()}
         (report/'public-release.json').write_bytes(body)
         public = json.loads(body)
-        assert not any(a['name'].endswith(suffix) for a in public['assets']), 'Public Linux release changed; update cold-release oracle'
+        latest = public['tag_name'].removeprefix('v')
+        filename = f'game-capture-linux-{architecture}-{latest}{suffix}'
+        matching = [a for a in public['assets'] if a['name'] == filename]
+        installed = manifest['version'].split('~')[0]
+        newer = tuple(map(int, latest.split('.'))) > tuple(map(int, installed.split('.')))
+        expected = MISSING if not matching else ('New version available: v'+latest if newer else 'You’re up to date')
+        available = bool(matching) and newer
         launch('cold-online'); wait(cache.exists, 'No update cache')
         wait(lambda: read_cache(cache)['succeeded'] if 'Release="@ByteArray({' in cache.read_text() else False,
              'No successful release lookup')
-        cold = observe('cold-online', MISSING)
+        cold = observe('cold-online', expected, available)
         assert cold['cache']['release']['tag_name'] == public['tag_name']
-        assert cold['cache']['release']['assets'] == []; stop()
-        launch('warm-online'); warm = observe('warm-online', MISSING, hold=6)
+        assert [a['name'] for a in cold['cache']['release']['assets']] == [a['name'] for a in matching]; stop()
+        launch('warm-online'); warm = observe('warm-online', expected, available, hold=6)
         assert warm['cacheSha256'] == cold['cacheSha256']; stop()
         old = int(time.time())-86410
         stale = re.sub(r'^LastAttempt=\d+$', f'LastAttempt={old}', cache.read_text(), flags=re.M)

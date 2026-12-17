@@ -24,6 +24,14 @@ meson compile -C "$prefix/rist-build" -j "$jobs"
 meson install -C "$prefix/rist-build"
 export PKG_CONFIG_PATH="$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 export LD_LIBRARY_PATH="$prefix/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# Headers only. The NVIDIA driver is supplied by the host at runtime.
+headers=nv-codec-headers-n12.1.14.0
+if [ ! -f "$headers.tar.gz" ]; then
+    curl --fail --location --retry 3 https://codeload.github.com/FFmpeg/nv-codec-headers/tar.gz/refs/tags/n12.1.14.0 -o "$headers.tar.gz"
+fi
+printf '%s  %s\n' 2fefaa227d2a3b4170797796425a59d1dd2ed5fd231db9b4244468ba327acd0b "$headers.tar.gz" | sha256sum --check -
+tar -xf "$headers.tar.gz"
+make -C "$headers" PREFIX="$prefix" install
 archive=ffmpeg-$version.tar.xz
 if [ ! -f "$archive" ]; then
     curl --fail --location --retry 3 "https://ffmpeg.org/releases/$archive" -o "$archive"
@@ -35,6 +43,6 @@ cd "ffmpeg-$version"
     --disable-debug --disable-doc --disable-ffplay --disable-autodetect \
     --enable-gpl --enable-version3 --enable-libx264 --enable-libx265 \
     --enable-libvpx --enable-libaom --enable-libopus --enable-libsrt \
-    --enable-librist --enable-openssl --enable-zlib --enable-vaapi --enable-libdrm --enable-v4l2-m2m
+    --enable-ffnvcodec --enable-nvenc --enable-librist --enable-openssl --enable-zlib --enable-vaapi --enable-libdrm --enable-v4l2-m2m
 make -j "$jobs"
 make install

@@ -34,3 +34,4 @@ libopus-dev
 libsrt-openssl-dev
 libssl-dev
 zlib1g-dev
+nasm

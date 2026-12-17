@@ -1,0 +1,55 @@
+name: Linux portable media
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        type: choice
+        options: [ubuntu-24.04-arm, ubuntu-24.04]
+        default: ubuntu-24.04-arm
+permissions:
+  contents: read
+jobs:
+  portable:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build on the Ubuntu 22.04 baseline
+        run: |
+          mkdir -p native-qt/dist
+          docker run --rm -v "$PWD:/src:ro" -v "$PWD/native-qt/dist:/packages" -w /src \
+            -e DEBIAN_FRONTEND=noninteractive ubuntu:22.04 bash -euc '
+              apt-get update
+              sed "/^#/d; /^$/d" native-qt/tools/linux-portable-build-packages.txt |
+                xargs apt-get install --no-install-recommends -y
+              git config --global --add safe.directory /src
+              python3 -m venv /opt/cmake
+              /opt/cmake/bin/pip install cmake==3.28.4
+              sh native-qt/tools/build-portable-ffmpeg.sh /opt/ffmpeg "$(nproc)"
+              export PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig
+              /opt/cmake/bin/cmake -S native-qt -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release -DVERSUS_LINUX_PORTABLE=ON -DVERSUS_BUILD_TESTS=OFF
+              /opt/cmake/bin/cmake --build /build --target game-capture -j "$(nproc)"
+              python3 native-qt/qa/package-linux-portable.py --release --build /build --ffmpeg-prefix /opt/ffmpeg --output /packages
+            '
+      - name: Exercise the extracted archive with a separate receiver
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y ffmpeg python3-numpy pulseaudio pulseaudio-utils
+          sed '/^#/d; /^$/d' native-qt/qa/linux-installed-desktop-packages.txt | xargs sudo apt-get install -y --no-install-recommends
+          bundle=$(find native-qt/dist -maxdepth 1 -type d -name '*-portable')
+          manifest=$(sha256sum "$bundle/release-artifact-manifest.json" | cut -d ' ' -f 1)
+          xvfb-run -a -s '-screen 0 1600x1000x24' python3 native-qt/e2e/linux-private-desktop.py \
+            --reports=native-qt/qa/reports/ci-desktop --window-manager -- \
+            python3 native-qt/e2e/linux-arm64-bringup.py --publisher="$bundle/usr/bin/game-capture" \
+            --manifest-sha256="$manifest" --reports=native-qt/qa/reports/ci-media --desktop-features
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: linux-portable-${{ inputs.runner }}
+          retention-days: 7
+          path: |
+            native-qt/dist/*.tar.gz
+            native-qt/dist/*/release-artifact-manifest.json
+            native-qt/qa/reports/ci-*/**/results.json

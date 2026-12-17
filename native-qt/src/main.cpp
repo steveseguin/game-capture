@@ -223,7 +223,7 @@ int main(int argc, char *argv[]) {
 #endif
     std::string cameraFilterArg;
     std::string cameraIdArg;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     std::optional<std::string> listSources;
     std::optional<std::string> sourceId;
     std::optional<int> sourcePid;
@@ -285,7 +285,7 @@ int main(int argc, char *argv[]) {
             settingsDirectory = QFileInfo(QString::fromStdString(value)).absoluteFilePath();
         } else if (arg == "--headless") {
             headless = true;
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
         } else if (arg == "--list-sources" || arg.starts_with("--list-sources=")) {
             listSources = arg == "--list-sources" ? "windows" : arg.substr(15);
         } else if (arg == "--source-id" || arg == "--source-pid") {
@@ -381,7 +381,7 @@ int main(int argc, char *argv[]) {
                 videoSourceMode = versus::app::VideoSourceMode::Window;
                 videoSourceArg = "window";
             } else {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
                 invalidSourceMode = true;
 #endif
                 spdlog::warn("[Main] Unknown --source value '{}'; expected window|camera|spout", videoSourceArg);
@@ -607,7 +607,7 @@ int main(int argc, char *argv[]) {
         }
     }
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
     // One-shot discovery must never open a publisher, alter preferences or replace an active log.
     if (listSources) {
         spdlog::set_level(spdlog::level::off);
@@ -1219,7 +1219,7 @@ int main(int argc, char *argv[]) {
              windowFilterArg,
              videoSourceMode,
              spoutSenderArg,
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
              sourceId,
              sourcePid,
 #endif
@@ -1356,7 +1356,7 @@ int main(int argc, char *argv[]) {
                 if (!windows.empty()) {
                     const versus::video::WindowInfo *selected = nullptr;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
                     if (sourceId) {
                         const auto match = std::find_if(windows.begin(), windows.end(), [&](const auto &window) {
                             return window.id == *sourceId && (!sourcePid || window.processId == *sourcePid);

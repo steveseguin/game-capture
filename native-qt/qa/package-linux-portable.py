@@ -46,6 +46,7 @@ def main():
     parser.add_argument('--build', required=True, type=Path)
     parser.add_argument('--ffmpeg-prefix', required=True, type=Path)
     parser.add_argument('--output', type=Path)
+    parser.add_argument('--release', action='store_true', help='Use stable download names and committed source')
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[2]
     native = root/'native-qt'
@@ -64,7 +65,8 @@ def main():
     plugins = system_lib/'qt6/plugins'
     destination = (args.output or native/'dist').resolve()
     destination.mkdir(parents=True, exist_ok=True)
-    version = re.search(r'project\(game-capture-native-qt VERSION ([0-9.]+)', (native/'CMakeLists.txt').read_text())[1]+'~linux.2'
+    version = re.search(r'project\(game-capture-native-qt VERSION ([0-9.]+)', (native/'CMakeLists.txt').read_text())[1]
+    if not args.release: version += '~linux.2'
     source_files = sorted(set(output('git', '-C', str(root), 'ls-files', '-z', '--cached').split('\0')))
     source_files = [p for p in source_files if p and (root/p).is_file()]
     source_revision = output('git', '-C', str(root), 'rev-parse', 'HEAD')
@@ -72,7 +74,7 @@ def main():
     ffmpeg_version = output(str(ffmpeg/'bin/ffmpeg'), '-version', env=environment)
     if '--enable-nonfree' in ffmpeg_version:
         raise SystemExit('Nonfree FFmpeg builds are not supported in portable packages')
-    for feature in ('--enable-libx264', '--enable-libvpx', '--enable-libaom', '--enable-libsrt', '--enable-librist', '--enable-vaapi', '--enable-v4l2-m2m'):
+    for feature in ('--enable-nvenc', '--enable-libx264', '--enable-libvpx', '--enable-libaom', '--enable-libsrt', '--enable-librist', '--enable-vaapi', '--enable-v4l2-m2m'):
         if feature not in ffmpeg_version:
             raise SystemExit('Rebuild the pinned portable FFmpeg: missing '+feature)
     with tempfile.TemporaryDirectory(prefix='gc-portable-') as temporary:
@@ -186,8 +188,7 @@ exec "$base/usr/bin/game-capture" "$@"
 '''.replace('@MACHINE@', machine))
         launcher.chmod(0o755)
         copy(root/'LICENSE', 'usr/share/doc/game-capture/copyright')
-        for ledger in ('linux-parity.json', 'linux-arm64.json', 'linux-portable.json'):
-            copy(native/'qa'/ledger, 'usr/share/doc/game-capture/'+ledger)
+        deb.desktop_files(native, stage)
         static_materials = []
         for dependency in sorted((build/'_deps').glob('*-src')):
             revision = output('git', '-C', str(dependency), 'rev-parse', 'HEAD')
@@ -205,7 +206,7 @@ exec "$base/usr/bin/game-capture" "$@"
             copy(file, 'usr/share/doc/game-capture/licenses/ffmpeg/'+file.name)
         copy(ffmpeg/'source/librist-v0.2.20/COPYING', 'usr/share/doc/game-capture/licenses/librist/COPYING')
         (stage/'README.txt').write_text('Extract the entire archive, then run ./AppRun. No installation or FUSE required.\n'
-            'Experimental Linux '+architecture+'; glibc >= 2.35, GLIBCXX >= 3.4.30.\n'
+            'Game Capture '+version+' for Linux '+architecture+'; glibc >= 2.35, GLIBCXX >= 3.4.30.\n'
             'Requires a working X11 or Wayland desktop, host OpenGL/EGL drivers, and PulseAudio or PipeWire-Pulse for audio.\n'
             'Wayland capture also requires a working ScreenCast portal and PipeWire service.\n'
             'Do not copy usr/bin/game-capture out of this directory. See docs/linux-portable.md in the source archive.\n')
@@ -213,11 +214,15 @@ exec "$base/usr/bin/game-capture" "$@"
                    for p in sorted(stage.rglob('*')) if p.is_file()]
         payload_digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         name = f'game-capture-{version}-{architecture}-{payload_digest[:12]}-{source_identity[:12]}-portable'
+        if args.release: name = f'game-capture-linux-{architecture}-{version}-portable'
         final = destination/name
         archive = destination/(name+'.tar.gz')
         if final.exists() or archive.exists(): raise SystemExit('Refusing to overwrite '+str(final))
-        source_archive = destination/(name+'-source.tar.gz')
-        subprocess.run(['tar', '-czf', str(source_archive), '-C', str(source), '.'], check=True)
+        if args.release:
+            source_archive = deb.release_source(root, destination, version, source_revision)
+        else:
+            source_archive = destination/(name+'-source.tar.gz')
+            subprocess.run(['tar', '-czf', str(source_archive), '-C', str(source), '.'], check=True)
         manifest = {'schema': 1, 'version': version, 'architecture': architecture, 'packageFormat': 'portable-tar',
             'launcher': 'AppRun', 'sourceRevision': source_revision,
             'sourceTreeSha256': source_identity, 'sourceArchive': source_archive.name, 'sourceSha256': sha(source_archive),
@@ -226,7 +231,6 @@ exec "$base/usr/bin/game-capture" "$@"
             'abiRequirements': {k:'.'.join(map(str,v)) for k,v in maxima.items()}, 'hostLibraries': host,
             'materials': list(materials.values()), 'staticMaterials': static_materials,
             'ffmpeg': {'version': ffmpeg_version, 'sourceSha256': sha(ffmpeg_source), 'customSources': custom_sources},
-            'qualification': 'experimental; see Linux ARM64 and portable evidence ledgers',
             'payload': {'files': payload, 'fileCount': len(payload)}}
         (stage/'release-artifact-manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
         stage.rename(work/name)
