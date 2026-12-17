@@ -56,7 +56,39 @@ Both x86-64 package formats passed ten updater cases. The live GitHub lookup
 returned only the matching package in each app's cache and displayed
 “You’re up to date”. The remaining cases covered cache reuse, incompatible
 architectures and formats, untrusted links, a simulated newer version and
-a failed refresh with the previous release retained.
+a failed refresh with the previous release retained. With a newer version
+in the private cache, the DEB's Releases link opened the public GitHub
+page in Chrome from both keyboard and mouse activation.
+
+The public x86-64 portable download also passed three GNOME Wayland
+window captures with 127, 149 and 149 distinct picture identities.
+Cancel, retry, crop, source restoration and relaunch passed.
+
+The native ARM64 [public DEB run](https://github.com/steveseguin/game-capture/actions/runs/50077511400)
+and [public portable run](https://github.com/steveseguin/game-capture/actions/runs/50077516619)
+downloaded the assets and verified them against the published Linux
+checksums and the expected build digests. The DEB was installed with apt
+and its installed executable compared with the extracted payload.
+Each downloaded app streamed software-encoded 960×540 at 30 fps and
+stereo AAC to an independent receiver over loopback MPEG-TS. Mixing,
+mute, unmute and restart passed. Both passed the same ten updater cases
+and selected the correct public ARM64 package for their format.
+
+### Published SHA-256 digests
+
+These values correspond to the original Linux 0.2.69 uploads. GitHub
+also served all 12 original Windows and macOS assets and the three Windows
+latest-download links. Their asset IDs, file sizes and digests matched the
+pre-publication snapshot.
+
+```text
+8e51f4c76c831bdfb6bcc670396a1c2c81cd8244bb24bcb22559de426f5ff595  game-capture-linux-0.2.69-dependencies-source.tar.gz
+083a5fb015bf8a18f8e7884d843ce9c95e536051acda9d7d178ac20d584a69d9  game-capture-linux-0.2.69-source.tar.gz
+4e94b779d94fa693188cb77d439f34f07d41b24c1c1989dc9e02f45f9502b16d  game-capture-linux-amd64-0.2.69-portable.tar.gz
+0038c7d6a36dd6e0233faa0289fa7605884a511d68e4b9403d1914a24d59da5e  game-capture-linux-amd64-0.2.69.deb
+0ff1cfc6d161492dd92bba6a997c7db45f1e3a534201abcbfc20ee50d5ea5dc5  game-capture-linux-arm64-0.2.69-portable.tar.gz
+758c79c1658a47dcefc4f47fe516ae0249907a05fc287b0a53dae69539ebdb02  game-capture-linux-arm64-0.2.69.deb
+```
 
 ## Audio investigation
 
