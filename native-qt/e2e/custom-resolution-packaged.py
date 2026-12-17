@@ -57,7 +57,10 @@ try:
     else:raise AssertionError('Source not reachable')
     item.click_input();ui.wait_for(lambda:named('goLiveButton').is_enabled(),'source ready')
     # Navigate actual controls, including the editable existing resolution box.
-    named('advancedToggle').click_input()
+    advanced=named('advancedToggle')
+    if not advanced.get_toggle_state():
+        advanced.toggle()
+    ui.wait_for(lambda:advanced.get_toggle_state()==1,'advanced settings enabled')
     window.wheel_mouse_input(coords=(window.rectangle().width()-25,150),wheel_dist=-25);time.sleep(.3)
     choose('outputSelect','RTMP / RTMPS');named('outputUrlInput').set_edit_text('rtmp://127.0.0.1:19350/live');named('outputSecretInput').set_edit_text('custom')
     edit_resolution('1921x1080');named('goLiveButton').invoke();time.sleep(.4)
