@@ -51,7 +51,26 @@ The signed ZIP application captured live C920 video in seven short camera sessio
 - **Solo inputs.** Windows exposed two channels at 44.1 kHz. No microphone or instrument was attached. FlexASIO delivered 1,282 callbacks of 441 frames without a dropped block. The desktop preview showed the two driver names, flagged silence below −60 dB and restored routing after restart. The low input noise was consistent with the independently measured endpoint.
 - **Solo digital playback.** Separate 440 Hz left and 660 Hz right signals appeared in the correct channels of the Solo's Windows playback loopback. A further 14-second session used quiet 300 and 500 Hz tones, the Solo playback endpoint, WASAPI loopback through FlexASIO and the six-slot route 2,1,off,off,1,2. The app received 2,169 callbacks with zero dropped blocks. Each Chrome receiver got 1,400 packets and matched all seven reference flashes. Maximum channel skew was 0.062 ms. Video minus audio ranged from −14.9 to +31.0 ms. No clipping, abnormal impulses, gaps, loss or concealment were detected. Short decoded tone excerpts sounded clean.
 
-The timing markers came from a reference window. The camera sessions did not measure physical lip sync. These results cover the Microsoft USB driver and FlexASIO. Native Focusrite ASIO, analog line output, driven analog inputs and six separate physical inputs still require verification.
+The timing markers came from a reference window. The camera sessions did not measure physical lip sync. The observations above cover the Microsoft USB driver and FlexASIO.
+
+### Native Focusrite USB ASIO on a Scarlett Solo 3rd Gen
+
+After installation of driver 4.150.0.432, the signed app listed the USB ASIO driver but could not initialize it. The camera continued streaming while both receivers counted zero audio packets. A separate ASIO host also failed to initialize the driver, which returned `0x54f`. Windows showed the USB driver stopped and a device restart pending. Unplugging and reconnecting the Solo started the driver, cleared the restart flag and allowed both applications to open it without rebooting Windows.
+
+The signed app then opened two native inputs at 48 kHz with 192 frames per buffer. All four runs used live C920 video and exited cleanly.
+
+| Scenario | ASIO callbacks | Audio packets across receiver observations |
+|---|---:|---:|
+| 1080p Auto, six-channel and stereo, map 2,1,off,off,1,2 | 3,687 | 2,002 |
+| 720p Auto, third receiver replaced, map 1,2,off,off,2,1 | 4,320 | 2,400 |
+| 1080p software, stereo, simultaneous Windows playback | 3,586 | 1,000 |
+| 1080p NVIDIA H.264 MFT, map 1,off,2,off,1,2 | 2,935 | 1,400 |
+
+- Across 14,528 callbacks there were zero dropped ASIO blocks. Eleven short receiver observations covered 2,034 decoded video frames and 6,802 audio packets with no reported loss, video freezes, dropped frames, clipped samples or concealment. Packet totals count copies at concurrent receivers. Callback totals include startup and shutdown.
+- Preview showed the two driver names, rejected an unavailable input, identified an all-muted route and restored the saved route after an app restart. The silence warning was absent at the first four-second check and appeared on retry. In a separate seven-second measurement, idle input 1 averaged −73.1 dBFS but one buffer peaked just above −60 dBFS. A peak like that restarts the three-second warning timer. Input 2 averaged −101.8 dBFS.
+- While the app used native ASIO input, Windows playback loopback verified distinct 440 Hz left and 660 Hz right tones on the Focusrite endpoint. Separately, an independent full-duplex ASIO host supplied low-level tones to the two native output buffers while reading both inputs. It received 649 callbacks with alternating buffer indices and no reported resets.
+
+Both analog inputs were unplugged. These results establish driver operation, transport and digital channel mapping. They cannot establish physical output levels, analog bleed, click-free audio with a live instrument, physical lip sync or six independent hardware channels. The Solo has two analog inputs.
 
 ## NVIDIA H.264 (#20 and #21)
 
