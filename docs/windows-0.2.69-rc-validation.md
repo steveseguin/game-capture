@@ -31,6 +31,28 @@ The primary peers stayed connected while a third receiver joined and left every 
 
 **Signed build, 56 complete minutes, December 16.** The session was stopped at the user's request. Only complete snapshots before shutdown are counted. Both receivers received 336,002 packets each and matched all 1,680 flash and tone pairs. Each had zero packet loss, concealed samples, gaps, clips and detected impulses. All 20,160 direct tone and 26,880 stereo mix tone checks passed. Median offsets were 39.5 / 39.1 ms, quarter-to-quarter changes +0.5 / +0.6 ms and worst absolute offsets 117.2 / 115.8 ms. The source reported zero underruns and ASIO reported zero dropped blocks. No other encoder workloads were launched during this interval. This is a partial observation only.
 
+### Logitech C920 and Scarlett Solo USB, December 16
+
+The signed ZIP application captured live C920 video in seven short camera sessions. The publisher and Chrome receivers used a local signaling server, host ICE and muted playback. The receiver sampled decoded frames in memory to check size, cadence and picture changes. It measured decoded audio levels and transport counters. Each observation covered 5–11 seconds after connection.
+
+| Audio device and path | Video | Receiver observations | Decoded fps |
+|---|---|---:|---:|
+| C920 microphone, Windows shared | 720p, software H.264 | 1 | 29.90 |
+| Solo, Windows shared | 1080p, Auto | 2 | 29.99 |
+| C920 microphone, Windows shared | 1080p, FFmpeg NVENC fallback | 2 | 29.99–30.07 |
+| C920 microphone, Windows shared | 1080p, NVIDIA H.264 Encoder MFT | 2 | 29.99–30.05 |
+| C920 microphone, FlexASIO | 720p, Auto | 2 | 29.93–29.99 |
+| Solo, FlexASIO | 720p, Auto | 2 | 29.93–29.99 |
+| C920 microphone, Windows shared, viewer changes | 720p, Auto | 6 | 29.89–29.99 |
+
+- **Receiver output.** Across 17 observations, Chrome delivered 3,836 video frames and received 12,800 audio packets. The counters showed zero lost audio or video packets, dropped video frames, freezes, clipped audio samples or concealed samples during measurement. The longest measured video interval was 51 ms. In the viewer-change session two original receivers remained connected while a third six-channel receiver left and a stereo receiver joined. Measurements before and after the change passed. All publishers exited cleanly.
+- **Encoder selection.** With normal Windows graphics preferences, a request for NVIDIA fell back to FFmpeg NVENC after MFT activation returned `0x8000ffff`. With the high-performance GPU selected temporarily for the signed executable, the NVIDIA H.264 MFT activated. The temporary preference was removed. This distinction matters when reproducing #20 or #21.
+- **Live microphone.** Both C920 microphone channels carried signal at 16 kHz, including through FlexASIO with 160-frame buffers. Chrome decoded at 48 kHz. With the route 2,1,off,off,1,2 the correct four meters moved, the muted slots stayed silent and the route survived an app restart. The receiver also preserved the duplicate and muted positions with 1,2,1,off,off,2.
+- **Solo inputs.** Windows exposed two channels at 44.1 kHz. No microphone or instrument was attached. FlexASIO delivered 1,282 callbacks of 441 frames without a dropped block. The desktop preview showed the two driver names, flagged silence below −60 dB and restored routing after restart. The low input noise was consistent with the independently measured endpoint.
+- **Solo digital playback.** Separate 440 Hz left and 660 Hz right signals appeared in the correct channels of the Solo's Windows playback loopback. A further 14-second session used quiet 300 and 500 Hz tones, the Solo playback endpoint, WASAPI loopback through FlexASIO and the six-slot route 2,1,off,off,1,2. The app received 2,169 callbacks with zero dropped blocks. Each Chrome receiver got 1,400 packets and matched all seven reference flashes. Maximum channel skew was 0.062 ms. Video minus audio ranged from −14.9 to +31.0 ms. No clipping, abnormal impulses, gaps, loss or concealment were detected. Short decoded tone excerpts sounded clean.
+
+The timing markers came from a reference window. The camera sessions did not measure physical lip sync. These results cover the Microsoft USB driver and FlexASIO. Native Focusrite ASIO, analog line output, driven analog inputs and six separate physical inputs still require verification.
+
 ## NVIDIA H.264 (#20 and #21)
 
 The Windows host had a TITAN RTX with driver 610.47. Each session used the NVIDIA H.264 Encoder MFT, covering both Auto and NVIDIA NVENC. A separate process drew a moving WebGL scene with a 1920 × 1080 framebuffer on the same GPU. The target was 1080p60 at 12,000 kbps. The source rendered at about 56–57 fps, so the received frame count includes repeats. The five-minute sessions used separate Chrome receivers.
