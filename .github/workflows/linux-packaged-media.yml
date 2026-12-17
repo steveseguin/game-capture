@@ -31,7 +31,7 @@ jobs:
       - name: Build and packaging gates
         run: |
           cmake -S native-qt -B native-qt/build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DVERSUS_BUILD_TESTS=ON
-          cmake --build native-qt/build-linux --target game-capture test_update_checker test_main_window test_window_capture -j 2
+          cmake --build native-qt/build-linux --target game-capture test_update_checker test_main_window test_window_capture -j 4
           ctest --test-dir native-qt/build-linux -R '^(UpdateCheckerTest|MainWindowTest|WindowCaptureTest)$' --output-on-failure
           python3 native-qt/qa/package-linux-gate.py
           python3 native-qt/qa/package-linux.py --release --build native-qt/build-linux

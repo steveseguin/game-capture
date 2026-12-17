@@ -57,7 +57,7 @@ def release_source(root, destination, version, revision):
 def desktop_files(native, stage):
     desktop = stage / "usr/share/applications/game-capture.desktop"
     desktop.parent.mkdir(parents=True, exist_ok=True)
-    desktop.write_text("[Desktop Entry]\nType=Application\nName=Game Capture\nComment=Publish windows and cameras to VDO.Ninja and OBS\nExec=game-capture\nIcon=game-capture\nTerminal=false\nCategories=AudioVideo;Video;Network;\nStartupWMClass=game-capture\n")
+    desktop.write_text("[Desktop Entry]\nType=Application\nName=Game Capture\nComment=Publish windows and cameras to VDO.Ninja and OBS\nExec=game-capture\nIcon=game-capture\nTerminal=false\nCategories=AudioVideo;Video;\nStartupWMClass=game-capture\n")
     icon = stage / "usr/share/pixmaps/game-capture.png"
     icon.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(native / "resources/vdoninja.png", icon)

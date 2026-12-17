@@ -1,22 +1,34 @@
 # Installing and using Game Capture on Linux
 
-Linux packages are development builds. Use `arm64` for a 64-bit ARM system
-(`uname -m` reports `aarch64`) or `amd64` for an Intel/AMD 64-bit system
-(`x86_64`). An ARM package does not imply hardware encoding support.
+Choose the file for your CPU with `uname -m`. Use **amd64** for
+`x86_64` (Intel or AMD) and **arm64** for `aarch64`. Both are 64-bit.
 
 ## Choose a package
 
-| Package | Intended environment | Installation |
+| Package | Intended environment | Startup |
 | --- | --- | --- |
-| Ubuntu DEB | Ubuntu 24.04, matching architecture and distribution libraries | `sudo apt install ./game-capture-*.deb` using the exact downloaded filename |
-| Portable archive | glibc 2.35 / GLIBCXX 3.4.30 or newer; matching architecture | Extract the complete archive and run its `AppRun` |
+| Portable tar.gz | Desktop Linux with glibc 2.35 and GLIBCXX 3.4.30 or newer | Extract the whole archive and run `./AppRun` inside it |
+| DEB | Ubuntu 24.04 with distribution Qt 6 and FFmpeg 6.1 libraries | Install with apt, then open Game Capture in the application menu |
 
-The portable ARM package has bounded X11 GUI/media evidence on Ubuntu 22.04
-Jetson and Ubuntu 24.04 userland on that same machine. Other distributions,
-physical Wayland desktops, Raspberry Pi and GPU drivers need their own
-qualification. Alpine/musl and 32-bit ARM are outside this package contract.
-See [recorded evidence](linux-arm64.md), rather than assuming that a compatible
-libc means every desktop/device workflow has passed.
+The portable archive includes Qt, FFmpeg and client libraries. It needs the
+host graphics stack. On a minimal Ubuntu desktop install `libopengl0 libegl1
+libglx0 libdrm2` if missing. Use the portable build on compatible Debian
+desktops where apt cannot satisfy the Ubuntu package dependencies. Alpine
+and other musl systems are outside the supported runtime.
+
+Download the package and `SHA256SUMS-linux-0.2.69.txt` into one directory.
+Verify the entry for the file you downloaded before opening it. For example,
+on x86-64 with the portable archive, run
+
+```sh
+file=game-capture-linux-amd64-0.2.69-portable.tar.gz
+grep -F "  $file" SHA256SUMS-linux-0.2.69.txt | sha256sum --check -
+tar -xzf "$file"
+./game-capture-linux-amd64-0.2.69-portable/AppRun
+```
+
+For the Ubuntu package use the matching DEB filename instead, for example
+`sudo apt install ./game-capture-linux-arm64-0.2.69.deb` on ARM64.
 
 For a portable upgrade, quit the app, extract the new archive into a separate
 directory, then run the new `AppRun`. Keep the old directory for rollback.
@@ -52,11 +64,26 @@ Selected-app audio monitors are recreated when that playback stream moves to
 another output. A stalled app or audio service may still require repair outside
 Game Capture; it is reported instead of being treated as healthy capture.
 
+## Audio and OBS
+
+Choose **Selected window/app audio** to isolate an application. On Wayland
+choose **Audio app** explicitly. Use **System audio** to include the whole output.
+Select a microphone separately to mix it in. Linux captures stereo PCM from
+PulseAudio or PipeWire-Pulse. Six-channel output cannot recover discrete inputs
+from a stereo source. The Windows ASIO routing panel is platform specific.
+
+For a VDO.Ninja stream, use **Copy Link** and paste the viewer URL into an
+OBS Browser Source. Keep the password-bearing URL private. For a local feed,
+choose **UDP / MPEG-TS (LAN)**, set `udp://127.0.0.1:47135`, then add an OBS
+Media Source with **Local File** disabled, that same input URL and format
+`mpegts`. Linux desktop capture supplies opaque pixels. Use a source with a
+solid background and an OBS key filter if you need a cutout.
+
 ## Encoders and troubleshooting
 
-Start with Software H.264. VAAPI (Intel/AMD) and V4L2 M2M are experimental,
-explicit selections: a missing driver/device fails instead of silently using
-software. VAAPI supports H.264/HEVC; V4L2 M2M currently supports H.264.
+Start with Software H.264 at 30 fps. Auto can use NVIDIA NVENC or fall
+back to software. Selecting NVENC, VAAPI (Intel/AMD) or V4L2 M2M explicitly
+requires compatible hardware and drivers. VAAPI supports H.264/HEVC; V4L2 M2M currently supports H.264.
 `GAME_CAPTURE_VAAPI_DEVICE=/dev/dri/renderD129` selects a particular render node.
 The CLI accepts `--video-encoder=vaapi` or `--video-encoder=v4l2`.
 An FFmpeg encoder listing or successful initialization is not proof that a GPU

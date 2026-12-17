@@ -2,7 +2,31 @@
 
 Use an MCP client on Windows to find a window, camera or Spout2 sender and publish to VDO.Ninja or Chunkcast. For scripts without MCP, use the [local control API](local-control-api.md).
 
-## Connect your client
+## Connect on Linux
+
+Install Node.js 22 or newer and npm. Extract the Linux source archive. From
+its top directory, run
+
+```sh
+cd native-qt/tools/mcp
+npm ci --ignore-scripts
+realpath server.mjs
+```
+
+Choose stdio in your MCP client. Set the command to `node` and pass the printed
+absolute path as its only argument. The default executable is
+`/usr/bin/game-capture`. For the portable package set
+`GAME_CAPTURE_MCP_EXECUTABLE` to the absolute path of `AppRun`. Start the client
+inside your graphical desktop session so capture and audio are available.
+
+Use `game_capture_sources` with `windows`, `cameras` or `audio-inputs`. Keep
+the exact string ID and omit `sourcePid` when no positive PID is reported.
+Wayland still requires the desktop permission dialog. Use
+`game_capture_test_stream` to decode a short capture locally or plan a
+VDO.Ninja stream with `game_capture_plan`. Spout2, Windows Firewall queries
+and Chunkcast are Windows-only.
+
+## Connect on Windows
 
 Install Node.js 22 or newer with npm. Open PowerShell in the folder containing `game-capture.exe`. For the installer, the default folder is `C:\Program Files\Game Capture`. For the ZIP, extract the whole package first.
 

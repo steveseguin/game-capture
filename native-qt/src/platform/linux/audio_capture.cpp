@@ -333,10 +333,6 @@ struct WindowAudioCaptureCore::LinuxImpl {
         ProcessTimingTrace timingTrace;
         const int64_t epoch = webrtc::mediaTime100ns();
         int64_t outputFrame = 0;
-        // Complete chunks can leave as soon as their sample times are due.
-        // Wait at most two requested 10 ms fragments for incomplete monitor
-        // coverage; preserve the same deadline and original sample timestamps.
-        constexpr int64_t maximumWait100ns = 200000;
         spdlog::info("[LinuxAudio] Capturing app PID {} generation {} and its children", root.pid, root.birth);
         while (running && server.connected()) {
             if (!query && (changes.dirty || Clock::now() >= refresh)) {
@@ -475,6 +471,11 @@ struct WindowAudioCaptureCore::LinuxImpl {
             }
             const auto now = webrtc::mediaTime100ns();
             const auto dueFrame = (now - epoch) * 48000 / 10000000;
+            // Pulse can deliver two 10 ms fragments together after a scheduler
+            // delay. Expiring a partial chunk at 20 ms inserts silence and
+            // forces a second gap when the late monitor reanchors. Give active
+            // taps one more fragment. Complete chunks still leave immediately.
+            const int64_t maximumWait100ns = taps.empty() ? 200000 : 300000;
             const auto deadlineFrame = (now - epoch - maximumWait100ns) * 48000 / 10000000;
             if (deadlineFrame - outputFrame > 12000) { fail("Application audio could not keep up with the capture clock."); return; }
             while (running && outputFrame + 480 <= dueFrame) {

@@ -38,21 +38,21 @@ For transparent windows and Syphon sources, select H.264, choose **Browser / OBS
 
 ### AI assistants and automation
 
-On Windows, an MCP client can find sources, check a stream plan before going live, and monitor or stop capture. See [MCP setup for Codex and other clients](docs/ai-control.md) or use the [local control API](docs/local-control-api.md) directly.
+On Windows and Linux, an MCP client can find sources, check a stream plan before going live, and monitor or stop capture. See [MCP setup for Codex and other clients](docs/ai-control.md) or use the [local control API](docs/local-control-api.md) directly.
 
-### Linux development
+### Linux
 
-The Linux port targets Ubuntu 24.04 on x86-64 and is still under development. It uses the shared application core with Linux window, camera, audio and encoder backends. Local development DEBs and their exact workflow evidence are tracked in the [Linux parity ledger](native-qt/qa/linux-parity.json); there is no qualified Linux release yet. H.264 NVENC has bounded coverage on the GTX 750 Ti. Broader hardware encoding, full output/recovery coverage, clean installation and Windows/macOS regression qualification remain open.
-
-Experimental **ARM64 Linux** support shares these backends with x86-64 on `main`. See the [native ARM64 build/package instructions and workflow scope](docs/linux-arm64.md) and the separate [ARM evidence ledger](native-qt/qa/linux-arm64.json). Raspberry Pi, ARM hardware encoding and full ARM parity remain unqualified.
-
-An additional [portable Linux archive](docs/linux-portable.md) builds against Ubuntu 22.04 and bundles Qt/FFmpeg to reduce distribution dependencies. Extract the archive and run `AppRun`; it requires no installation or FUSE. It retains host desktop/audio services and GPU drivers. This does not change the Ubuntu 24.04 DEB's requirements.
+Game Capture supports **x86-64** (`amd64`) and **ARM64** (`arm64`). Extract the
+portable archive and run `./AppRun`, or use the DEB on Ubuntu 24.04. The archive
+bundles Qt and FFmpeg. Both formats use your desktop, audio services and GPU
+drivers. See the [Linux installation guide](docs/linux-install.md) and
+[ARM64 build instructions](docs/linux-arm64.md).
 
 When your desktop provides a system tray, closing the window keeps streaming. Use the tray’s **Show** action to reopen it, or **Quit** to stop and exit. On Wayland, the tray’s **Copy Share Link** action brings the window forward and completes the copy once it gains focus.
 
 On Wayland, select **Preview window** and choose a window in the desktop permission dialog for a local video preview. Preview does not start audio capture or publishing. **Go live** uses that same capture session to start streaming; **Stop preview** releases it without going live. You can also select **Go live** directly and choose a window when prompted. The preview clears when streaming stops. Window/desktop capture hides the pointer by default; enable **Show cursor** to include it. Advanced settings also provide crop margins and optional **Remember Wayland source**. X11 also shows a selected-window thumbnail before streaming.
 
-Keep a captured browser window visible while using the experimental Wayland port. In the owned GNOME workflow, fully covering Chrome 143 or Chromium 145 freezes the captured picture; uncovering restores it. Foreground capture passes motion, resize and restart checks, but covered-window capture remains an open parity gap.
+Keep a captured browser window visible during Wayland capture. In the owned GNOME workflow, fully covering Chrome 143 or Chromium 145 freezes the captured picture; uncovering restores it. Foreground capture passes motion, resize and restart checks, but covered-window capture remains an open parity gap.
 
 For a VDO.Ninja room, show advanced settings and enter **Room** and **Stream password**. Use the same password in the room's director and scene pages. With H.264, **Use 640x360 for room guests/directors/viewers** keeps their previews smaller while scenes receive your configured resolution. Check **Enable director control via data channel** to allow remote changes; **Control Token** accepts an explicit token for authorized control clients. Uncheck the 640x360 option to send your configured resolution to every room role. Room settings, including this preference, persist across a clean app relaunch; capture starts only when you select a source and press **Go live**. Wayland asks you to choose the capture window again after Stop/restart or relaunch.
 

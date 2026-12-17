@@ -208,6 +208,7 @@ exec "$base/usr/bin/game-capture" "$@"
         (stage/'README.txt').write_text('Extract the entire archive, then run ./AppRun. No installation or FUSE required.\n'
             'Game Capture '+version+' for Linux '+architecture+'; glibc >= 2.35, GLIBCXX >= 3.4.30.\n'
             'Requires a working X11 or Wayland desktop, host OpenGL/EGL drivers, and PulseAudio or PipeWire-Pulse for audio.\n'
+            'On minimal Ubuntu desktops install libopengl0, libegl1, libglx0 and libdrm2.\n'
             'Wayland capture also requires a working ScreenCast portal and PipeWire service.\n'
             'Do not copy usr/bin/game-capture out of this directory. See docs/linux-portable.md in the source archive.\n')
         payload = [{'relativePath': str(p.relative_to(stage)), 'sha256': sha(p), 'size': p.stat().st_size}

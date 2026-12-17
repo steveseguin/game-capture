@@ -1,4 +1,4 @@
-# Experimental portable Linux package
+# Portable Linux package
 
 The portable archive reuses the Linux application and backends. It bundles Qt,
 FFmpeg and their application libraries, builds on the Ubuntu 22.04 / glibc 2.35
@@ -10,52 +10,13 @@ Keep all files together; copying just the executable is not supported.
 [Portable evidence and retained failures](../native-qt/qa/linux-portable.json)
 are recorded separately from the existing Linux and ARM64 DEB ledgers.
 
-The archive is an additional development artifact; the existing Ubuntu 24.04
-DEB remains distribution-dependent. `VERSUS_LINUX_PORTABLE` defaults to `OFF`,
+The Ubuntu 24.04 DEB uses system libraries. `VERSUS_LINUX_PORTABLE` defaults to `OFF`,
 so ordinary Linux, Windows and Mac builds retain their update policy. Portable
 builds accept only matching-architecture portable archives. DEB builds accept
 only matching-architecture DEBs. Neither accepts a source archive as an update.
 The application opens the existing Releases page; it does not install updates.
 
-## Verified ARM64 development archive
-
-The same archive passed packaged GUI/media and update workflows in both rows:
-
-| Environment | Media workflow | Update/cache workflow |
-| --- | --- | --- |
-| Ubuntu 22.04.5 Jetson host, relocated into a path containing spaces | Passed all four phases | Passed all ten cases |
-| Ubuntu 24.04.5 ARM64 userland on the same CPU/kernel | Passed all four phases | Passed all ten cases |
-
-Artifact: `game-capture-0.2.65~linux.2-arm64-fbe38782f547-0f4c374ec4e1-portable.tar.gz`
-in `native-qt/dist/`. Extract the archive and run `./AppRun`.
-
-- Archive SHA-256: `bd067965acb79c73b76a9a0bbdf53d378d2080e340070a688a9554a810dd797c`
-- Manifest SHA-256: `e4b791f35b6fb6746d5d5b7c6e39430589a97c69d6ea09805a812cb66d844ae6`
-- Source commit: `c2c635d1533c885c6487bb29a4d90963d9cf7061`
-- Required host ABI: glibc 2.35 and GLIBCXX 3.4.30 or newer.
-
-The media profile was software H.264, 960x540 at 30 fps / 4000 kbps, with
-128 kbps stereo AAC over loopback UDP/MPEG-TS. An independent system FFmpeg
-decoded moving window video and verified system/microphone mixing,
-mute/unmute, stereo separation and clipping checks across four five-second
-received samples, including Stop/restart. Saved settings, idle relaunch,
-File-menu Quit and helper/audio cleanup passed. The observer also verified
-loaded bundled Qt, media and audio libraries and the bundled FFmpeg helper.
-All 204 ELF files passed separate integrity/linkage gates in both environments.
-
-The update workflows exercised cache migration/relaunch, matching and foreign
-architectures, wrong package format, untrusted URLs, public GitHub HTTPS,
-warm cache, failed refresh and recovery of the cached failure state. Future
-release metadata was seeded only into private settings; no update was installed.
-
-These runs used owned Xvfb/xfwm4 desktops and virtual PulseAudio sources on the
-Jetson. They establish compatibility across these two userlands, not across
-different hardware, kernels or physical desktop/device combinations. The
-ledger links exact reports, decoded-media hashes and preserved preview failures.
-Its final results were committed after packaging; the archive contains the
-earlier ledger snapshot from the source commit above. Production source files
-match the packaged source archive; only this document and the evidence ledger
-were updated afterward.
+For installation and upgrades see the [Linux guide](linux-install.md).
 
 ## Build on Ubuntu 22.04
 
@@ -77,7 +38,7 @@ PKG_CONFIG_PATH="$PWD/.tools/portable-ffmpeg/lib/pkgconfig" \
   --target game-capture test_update_checker test_platform_capabilities \
   test_audio_sample_clock test_posix_ffmpeg -j 2
 python3 native-qt/qa/package-linux-portable.py \
-  --build native-qt/build-linux-portable \
+  --release --build native-qt/build-linux-portable \
   --ffmpeg-prefix "$PWD/.tools/portable-ffmpeg"
 ```
 
@@ -90,8 +51,8 @@ Portable Linux explicitly permits its bundled GPL-enabled FFmpeg/libx264 build;
 nonfree bundled builds are rejected by both packaging and application preflight.
 The existing DEB, Windows and Mac bundle policies are retained.
 The application source archive and bundled static-dependency revision records
-are emitted beside the portable archive. Public release corresponding-source
-assembly remains part of release preparation, as for the existing Linux DEB.
+are emitted beside the portable archive. The Linux dependency source archive accompanies the application source.
+The portable build uses pinned NVIDIA codec headers and the host GPU driver.
 
 The packager checks native ELF architecture, portable build configuration, all
 resolved library dependencies, and symbol-version requirements. It rejects a
@@ -139,7 +100,4 @@ access uses the host Secret Service. Bundling clients does not supply these
 desktop services. Existing backend capability handling and diagnostics remain
 in use; unavailable desktop/device combinations must not be called qualified.
 
-Raspberry Pi OS, Debian, physical Wayland/X11 sessions, hardware encoding,
-WebRTC, endurance and amd64 portable execution require their own packaged
-workflow evidence. A codec or protocol listed by FFmpeg is not proof of working
-streaming. No global streaming defaults or acceptance thresholds are lowered.
+Check the release validation report for measured environments and limitations.

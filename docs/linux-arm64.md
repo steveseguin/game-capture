@@ -1,21 +1,11 @@
-# Experimental Linux ARM64 development
+# Linux on ARM64
 
-Build ARM64 Linux from `main` in the same checkout as the other platforms.
-It reuses the Qt/POSIX core,
-X11/PipeWire capture, Pulse audio, V4L2 camera and FFmpeg encoder implementations.
-There is no separate ARM application. The first target is **Ubuntu 24.04 arm64**
-with software H.264. This is a development package, not a qualified release.
-
-[ARM evidence and remaining work](../native-qt/qa/linux-arm64.json) are recorded
-separately from the unchanged [Linux x86 ledger](../native-qt/qa/linux-parity.json).
-Existing desktop/portal failures and unqualified parity requirements still apply.
-
-The final Jetson bring-up package passed the real Qt GUI workflow under owned Xvfb:
-960x540/30 software H.264, independently decoded moving video and mixed stereo
-AAC, microphone mute/unmute, Stop/restart, saved settings, idle relaunch and two
-clean File-menu Quits. The ARM ledger retains the exact package/source/observer
-hashes and the three earlier observer failures. This bounded result does not
-qualify physical desktops, devices, WebRTC or Raspberry Pi performance.
+Use **arm64** on a 64-bit ARM desktop. The [Linux guide](linux-install.md)
+covers installation and upgrades. Start with software H.264 at 30 fps.
+The application uses the same Qt, X11, PipeWire, V4L2 and FFmpeg paths as
+the x86-64 build. Device-specific camera and hardware encoder support depends
+on your kernel and drivers. See the [ARM workflow history](../native-qt/qa/linux-arm64.json)
+for earlier Jetson observations.
 
 ## Native build and package
 
@@ -31,7 +21,7 @@ cmake -S native-qt -B native-qt/build-linux-arm64 -G Ninja \
 cmake --build native-qt/build-linux-arm64 --target game-capture test_update_checker -j 2
 ctest --test-dir native-qt/build-linux-arm64 -R '^UpdateCheckerTest$' --output-on-failure
 python3 native-qt/qa/package-linux-gate.py
-python3 native-qt/qa/package-linux.py --build native-qt/build-linux-arm64
+python3 native-qt/qa/package-linux.py --release --build native-qt/build-linux-arm64
 ```
 
 The build and isolated checks above are **gates, not application testing**. Start
@@ -50,7 +40,7 @@ For the additional extract-and-run archive built against Ubuntu 22.04, see
 [portable Linux packaging](linux-portable.md). Its separate package-format and
 distribution evidence does not replace or broaden the DEB results below.
 
-The first development host is a Jetson Orin Nano on Ubuntu 22.04. Its CMake
+The original build host was a Jetson Orin Nano on Ubuntu 22.04. Its CMake
 3.22.1 fails the existing 3.24 minimum, Qt development libraries are absent, and
 its FFmpeg 4.4 is older than the package requirement. Bring-up uses a user-owned
 Ubuntu 24.04 ARM64 filesystem through Bubblewrap on the native Jetson CPU.
@@ -161,7 +151,7 @@ parity. Linux implementation evidence and ARM workflow evidence are separate.
 | --- | --- |
 | Window and camera capture | Linux reuses X11/PipeWire and V4L2. ARM has owned-X11 moving-media evidence; physical Wayland and moving HDMI input remain unqualified. |
 | Spout2 and transparency | Spout2 is Windows-only. Linux desktop capture is opaque; a transparent Linux producer and an independently verified OBS alpha receiver remain missing. |
-| Hardware encoding | Windows offers NVENC, Quick Sync and AMF. Linux now adds experimental explicit VAAPI (H.264/HEVC) and V4L2 M2M (H.264) to NVENC/software. QSV/AMF APIs are not implemented. Hardware output still needs driver-specific received-media qualification; amd64 NVENC evidence does not qualify Jetson or Pi encoding. |
+| Hardware encoding | Windows offers NVENC, Quick Sync and AMF. Linux now adds explicit VAAPI (H.264/HEVC) and V4L2 M2M (H.264) to NVENC/software. QSV/AMF APIs are not implemented. Hardware output still needs driver-specific received-media qualification; amd64 NVENC evidence does not qualify Jetson or Pi encoding. |
 | Audio | Shared mixing, mute and codec controls exist. Linux application audio uses playback-stream monitors; native-client route-move stalls, a received PCM continuity failure and physical ARM devices remain open. Per-JACK-client isolation is unqualified. |
 | Rooms and outputs | Shared VDO.Ninja rooms, director controls, WHIP and mux outputs exist. ARM has bounded direct WebRTC and UDP evidence; amd64 evidence for other protocols does not qualify ARM. |
 | Settings and lifecycle | ARM exercises persistence, idle relaunch, Stop/restart and Quit. A reentrant Secret Service save fix has passed ten fresh save/relaunch cycles; the earlier failures remain recorded. See the desktop-feature checkpoint below for final-artifact results. Windows/macOS regression workflows still require those systems. |
@@ -245,7 +235,7 @@ later commits update observers, documentation and evidence only.
 
 ## Linux recovery and diagnostics
 
-The next development package preserves Linux diagnostic logs across restarts:
+The application preserves Linux diagnostic logs across restarts:
 `game-capture-debug.log` rotates on launch or at 5 MiB, with up to three backups
 (`game-capture-debug.1.log` through `.3.log`). The existing per-publisher lock
 still separates concurrent instances. Windows and Mac logging are unchanged.
@@ -275,7 +265,7 @@ Exact package hashes, workflow results and retained failures are recorded in
 X11/private-audio workflows do not qualify physical Wayland, other keyrings,
 live HDMI content, other boards or sustained performance.
 
-The combined development artifact is
+The combined historical artifact is
 `game-capture-0.2.65~linux.2-arm64-f43f75191068-1c549f92f9bf-portable.tar.gz`
 in `native-qt/dist/`; extract it and run `./AppRun`. SHA-256:
 `b7ff6be60824f01840c5873c41d6fd0d5caa425178f58519fdec4dab8b51be0d`.
@@ -339,7 +329,7 @@ qualify every frame's identity or high-motion performance.
 Exact artifact and observer hashes, completed workflows, memory/reception
 measurements and retained fixture failures are recorded in
 [the ARM WebRTC ledger](../native-qt/qa/linux-arm-webrtc.json). The thirty-minute
-run uses the combined development artifact above; later packages have their
+run uses the combined historical artifact above; later packages have their
 own explicitly recorded coverage. Browser
 reconnection here means closing and reopening the receiving page; recovery of
 an existing viewer across publisher restart and actual network outages remain
@@ -355,7 +345,7 @@ These measurements establish this bounded run, not leak-free operation or
 calibrated A/V synchronization. Its Ubuntu 24.04 bounded WebRTC workflow and
 Ubuntu 22.04 UDP regression also passed.
 
-The newer local development archive is
+The later local archive is
 `game-capture-0.2.65~linux.2-arm64-e714e839d693-113aa0211add-portable.tar.gz`
 in `native-qt/dist/`. Extract it and run `./AppRun`. SHA-256:
 `4c75e785b985a7b9ae3993c1c5367ea0ccb76c763dd65c6c36c141129ecadae6`.
@@ -372,14 +362,14 @@ The shared Linux application now supports X11 entire-desktop and RandR-monitor
 capture, Wayland monitor selection, crop margins, cursor inclusion, optional
 portal restore tokens, opt-in global Start/Stop/mute/hold-to-talk shortcuts, and
 explicit audio reconnection while video stays live. New encoder backends remain
-experimental and never replace an explicit selection with software silently.
+device dependent and never replace an explicit selection with software silently.
 The portable FFmpeg build includes VAAPI and V4L2 M2M; availability is not an
 encoding qualification.
 
 [Installation and controls](linux-install.md) describe the supported package
 contract and recovery actions. The Linux packaged-media CI workflow builds
 separate native amd64/arm64 DEBs and runs GUI/received-media workflows on owned
-X11 desktops. It uploads development artifacts without publishing releases.
+X11 desktops. It uploads workflow artifacts without publishing releases.
 [Desktop-feature evidence](../native-qt/qa/linux-desktop-features.json) records
 exact packages, successful workflows, failed attempts and remaining qualification.
 Existing x86 and ARM ledgers remain intact; this checkpoint does not waive
