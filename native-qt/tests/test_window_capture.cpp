@@ -96,9 +96,14 @@ void TestWindowCapture::testGdiThumbnailIsOpaque() {
     });
     QVERIFY(window != nullptr);
     QTest::qWait(250); // Allow the compositor to present the fixture before capture.
-    const auto thumbnail = versus::video::WindowCapture::captureWindowThumbnail(
-        std::to_string(reinterpret_cast<uintptr_t>(window)), 160, 120);
-    QVERIFY(!thumbnail.isNull());
+    // PrintWindow has a 100 ms budget per request and the offscreen Qt plugin
+    // has no screen-grab fallback. Allow the fixture to supply its first frame.
+    const auto id = std::to_string(reinterpret_cast<uintptr_t>(window));
+    QPixmap thumbnail;
+    QVERIFY(QTest::qWaitFor([&]() {
+        thumbnail = versus::video::WindowCapture::captureWindowThumbnail(id, 160, 120);
+        return !thumbnail.isNull();
+    }, 1500));
     const QColor center = thumbnail.toImage().pixelColor(thumbnail.width() / 2, thumbnail.height() / 2);
     QCOMPARE(center.alpha(), 255);
     QCOMPARE(center.red(), 255);
