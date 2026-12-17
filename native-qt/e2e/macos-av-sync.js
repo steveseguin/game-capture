@@ -14,6 +14,7 @@ const width=Number(opts.width||640),height=Number(opts.height||360),fps=Number(o
 if(!Number.isInteger(seconds)||seconds<30||seconds>120||!Number.isInteger(hold)||hold<0||hold>7200||!['videotoolbox','x264'].includes(encoder))throw Error('Invalid A/V observation options');
 if(![width,height,fps,bitrate].every(Number.isInteger)||width<320||width>3840||height<180||height>2160||width%2||height%2||fps<1||fps>120||bitrate<100||bitrate>100000)throw Error('Invalid A/V output configuration');
 const report=path.resolve(opts.reports,crypto.randomUUID());fs.mkdirSync(report,{recursive:true});
+const browserOptions=opts['browser-executable']?{executablePath:path.resolve(opts['browser-executable'])}:{};
 const exe=path.join(path.resolve(opts.app),'Contents/MacOS/game-capture');
 if(!fs.existsSync(path.join(path.resolve(opts.app),'Contents/Frameworks')))throw Error('Use a deployed app bundle');
 const hash=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
@@ -35,7 +36,7 @@ const api=async(route,body)=>{
     const fixture=fs.readFileSync(path.join(__dirname,'macos-av-source.html'));
     server=http.createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/html'});res.end(fixture);});
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
-    const sourceBrowser=await chromium.launch({headless:false,args:['--window-size=1000,700','--window-position=80,80',
+    const sourceBrowser=await chromium.launch({...browserOptions,headless:false,args:['--window-size=1000,700','--window-position=80,80',
       '--autoplay-policy=no-user-gesture-required','--disable-background-timer-throttling','--disable-renderer-backgrounding']});browsers.push(sourceBrowser);
     const source=await sourceBrowser.newPage({viewport:{width:960,height:540}});
     await source.goto('http://127.0.0.1:'+server.address().port);
@@ -44,15 +45,16 @@ const api=async(route,body)=>{
     const cdp=await sourceBrowser.newBrowserCDPSession(),processes=await cdp.send('SystemInfo.getProcessInfo');
     const sourcePid=processes.processInfo.find(p=>p.type==='browser').id;
     const command=execFileSync('/bin/ps',['-p',String(sourcePid),'-o','command='],{encoding:'utf8'}),profile=command.match(/--user-data-dir=(\S+)/)?.[1];
-    const browserExe=chromium.executablePath(),bundleAt=browserExe.indexOf('.app/Contents/MacOS/');
+    const browserExe=browserOptions.executablePath||chromium.executablePath(),bundleAt=browserExe.indexOf('.app/Contents/MacOS/');
     if(!profile?.includes('/playwright_chromiumdev_profile-')||bundleAt<0)throw Error('Cannot bind activation to owned source browser');
     execFileSync('/usr/bin/open',['-a',browserExe.slice(0,bundleAt+4),'--args','--user-data-dir='+profile],{timeout:5000});
     await sleep(500);await source.bringToFront();
     execFileSync(path.resolve(opts['source-ui-helper']),[String(sourcePid),'activate'],{timeout:5000});await cdp.detach();
     result.sourceActivation={pid:sourcePid,helperSha256:hash(path.resolve(opts['source-ui-helper']))};
     await source.screenshot({path:path.join(report,'source.png')});
-    const viewerBrowser=await chromium.launch({headless:true,args:['--autoplay-policy=no-user-gesture-required','--mute-audio']});browsers.push(viewerBrowser);
+    const viewerBrowser=await chromium.launch({...browserOptions,headless:true,args:['--autoplay-policy=no-user-gesture-required','--mute-audio']});browsers.push(viewerBrowser);
     result.browserVersions={source:sourceBrowser.version(),receiver:viewerBrowser.version()};
+    if(browserOptions.executablePath)result.browserExecutableSha256=hash(browserExe);
     const stream='macsync'+crypto.randomBytes(12).toString('hex'),discovery=path.join(report,'control.json');
     const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(QT_|DYLD_|GAME_CAPTURE_|VERSUS_)/.test(k)));
     child=spawn(exe,['--headless','--window='+title,'--stream='+stream,'--password=false','--video-encoder='+encoder,
@@ -128,7 +130,11 @@ const api=async(route,body)=>{
   finally {
     for(const recording of recordings)try{await recording.stop();}catch(error){result.recordingError=String(error);result.passed=false;process.exitCode=1;}
     if(child&&child.exitCode===null)child.kill('SIGTERM');
-    for(const browser of browsers)await browser.close().catch(()=>{});
+    // Close the receiver page and its WebRTC tracks before shutting down Chrome.
+    for(const browser of browsers.reverse()) {
+      for(const context of browser.contexts())await context.close().catch(()=>{});
+      await browser.close().catch(()=>{});
+    }
     if(server)await new Promise(resolve=>server.close(resolve));save();
     console.log(JSON.stringify({report,passed:result.passed}));
   }
