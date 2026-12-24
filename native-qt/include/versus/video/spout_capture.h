@@ -26,6 +26,8 @@ class SpoutCapture {
     void setFrameRate(int fps);
 
     void setFrameCallback(FrameCallback cb);
+    // Called on the capture thread from the frame callback.
+    std::shared_ptr<const CapturedFrame> shareReadback(CapturedFrame frame);
 
   private:
     struct Impl;

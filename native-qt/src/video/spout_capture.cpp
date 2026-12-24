@@ -1,6 +1,7 @@
 #include "versus/video/spout_capture.h"
 #include "versus/video/alpha_conversion.h"
 #include "versus/video/frame_waiter.h"
+#include "versus/video/readback_cache.h"
 
 #include <algorithm>
 #include <array>
@@ -9,6 +10,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -124,6 +126,7 @@ WindowInfo makeSenderInfo(SPOUTLIBRARY *spout, const char *name) {
 }  // namespace
 
 struct SpoutCapture::Impl {
+    detail::ReadbackCache readbackCache;
 #if defined(_WIN32) && defined(VERSUS_USE_SPOUT)
     std::thread captureThread;
     std::mutex initMutex;
@@ -212,7 +215,6 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
     impl_->senderHeight = height;
     impl_->senderFormat = format;
     impl_->targetFps = std::clamp(fps > 0 ? fps : 60, 1, 120);
-    impl_->pixelBuffer.assign(static_cast<size_t>(width) * static_cast<size_t>(height) * 4, 0);
     {
         std::lock_guard<std::mutex> lock(impl_->initMutex);
         impl_->initDone = false;
@@ -260,16 +262,21 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
         auto nextSenderInfoPoll = nextCaptureDue;
         auto lastFreshFrame = nextCaptureDue;
         detail::FrameWaiter frameWaiter;
-        // A buffered OpenGL read maps an earlier frame while reporting the
-        // current sender counter. Read the current texture directly at up to
-        // 1080p60. Restore the SDK's buffering if readback is too expensive.
-        const auto directReadFits = [&] {
-            return uint64_t(impl_->senderWidth) * impl_->senderHeight <= 1920u * 1080u &&
-                   impl_->targetFps.load(std::memory_order_relaxed) <= 60;
+        // Direct readback holds the sender texture. Budget by pixel rate
+        // (1080p120, 1440p60 or 4K30), then defer to actual read times.
+        const bool canBuffer = receiver->GetBufferMode();
+        const auto directReadFits = [&](int fps) {
+            const uint64_t pixels = uint64_t(impl_->senderWidth) * impl_->senderHeight;
+            return pixels <= 3840u * 2160u && pixels * fps <= 1920u * 1080u * 120u;
         };
-        bool directRead = receiver->GetBufferMode() && directReadFits();
-        if (directRead) receiver->SetBufferMode(false);
+        const bool forceCpu = receiver->GetCPUmode();
+        bool cpuShare = false;
+        bool textureReady = false;
+        bool firstRead = true;
         unsigned slowReads = 0;
+        std::chrono::steady_clock::time_point retryDirectAt{};
+        auto retryDelay = std::chrono::seconds(5);
+        std::deque<std::chrono::steady_clock::time_point> bufferedReads;
         SpoutReadTiming readTiming;
         const std::string requestedSenderName = impl_->activeSenderName;
         struct SenderMetadata {
@@ -278,6 +285,11 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             unsigned int height = 0;
             DWORD format = 0;
         };
+        // The opened D3D texture is authoritative for pixel storage. Compare
+        // polls only to advertised metadata: e.g. DX9 formats can be reported
+        // as different DXGI formats after opening the shared texture.
+        SenderMetadata advertised{impl_->activeSenderName, impl_->senderWidth,
+                                  impl_->senderHeight, impl_->senderFormat};
         auto getSenderMetadata = [&](const std::string &name, SenderMetadata &metadata) {
             unsigned int width = 0;
             unsigned int height = 0;
@@ -337,24 +349,22 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             if (!findReconnectTarget(metadata)) {
                 return false;
             }
-            if (!force &&
-                metadata.name == impl_->activeSenderName &&
-                metadata.width == impl_->senderWidth &&
-                metadata.height == impl_->senderHeight &&
-                metadata.format == impl_->senderFormat) {
+            if (!force && impl_->senderWidth && impl_->senderHeight &&
+                metadata.name == advertised.name &&
+                metadata.width == advertised.width &&
+                metadata.height == advertised.height &&
+                metadata.format == advertised.format) {
                 return false;
             }
 
+            textureReady = false;
             receiver->ReleaseReceiver();
             receiver->SetReceiverName(metadata.name.c_str());
+            advertised = metadata;
             impl_->activeSenderName = metadata.name;
             impl_->senderWidth = metadata.width;
             impl_->senderHeight = metadata.height;
             impl_->senderFormat = metadata.format;
-            impl_->pixelBuffer.assign(
-                static_cast<size_t>(impl_->senderWidth) *
-                    static_cast<size_t>(impl_->senderHeight) * 4,
-                0);
             spdlog::info("[SpoutCapture] {} sender='{}' {}x{} format={}",
                          reason,
                          impl_->activeSenderName,
@@ -389,10 +399,38 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 }
             }
 
+            if (impl_->senderWidth == 0 || impl_->senderHeight == 0) {
+                std::this_thread::sleep_for(frameInterval);
+                continue;
+            }
+
+            if (textureReady && canBuffer && !cpuShare) {
+                // Prime even a buffered session with a real image. A counted
+                // sender may pause indefinitely after its first picture.
+                const bool buffer = !firstRead && (!directReadFits(targetFps) ||
+                    std::chrono::steady_clock::now() < retryDirectAt);
+                if (buffer != receiver->GetBufferMode()) {
+                    receiver->SetBufferMode(buffer);
+                    bufferedReads.clear();
+                    slowReads = 0;
+                    readTiming = {};
+                    spdlog::info("[SpoutCapture] Using {} texture readback", buffer ? "buffered" : "direct");
+                }
+            }
+            const auto readStart = std::chrono::steady_clock::now();
+            // A null destination is supported for discovery. Only allow
+            // writes after acknowledging the current texture's dimensions.
+            const bool received = receiver->ReceiveImage(
+                textureReady ? impl_->pixelBuffer.data() : nullptr, GL_BGRA, false);
+            // IsUpdated is meaningful even on failure: CreateInterop can
+            // fail after the SDK resized its texture for CPU fallback.
             if (receiver->IsUpdated()) {
+                cpuShare = forceCpu || (!receiver->IsGLDXready() && receiver->GetAutoShare());
+                textureReady = false;
                 impl_->activeSenderName = receiver->GetSenderName()
                     ? receiver->GetSenderName()
                     : impl_->activeSenderName;
+                getSenderMetadata(impl_->activeSenderName, advertised);
                 impl_->senderWidth = receiver->GetSenderWidth();
                 impl_->senderHeight = receiver->GetSenderHeight();
                 impl_->senderFormat = receiver->GetSenderFormat();
@@ -409,27 +447,22 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                              impl_->senderWidth,
                              impl_->senderHeight,
                              impl_->senderFormat);
-                receiveFailureCount = 0;
-                lastFreshFrame = std::chrono::steady_clock::now();
+                textureReady = received || cpuShare;
+                if (cpuShare) spdlog::info("[SpoutCapture] Using DX11 staging readback");
+                firstRead = true;
+                retryDirectAt = {};
+                retryDelay = std::chrono::seconds(5);
+                bufferedReads.clear();
+                slowReads = 0;
                 lastSenderFrame = -1;
-                std::this_thread::sleep_for(frameInterval);
+                readTiming = {};
+                nextCaptureDue = std::chrono::steady_clock::now();
+                lastFreshFrame = nextCaptureDue;
                 continue;
             }
 
-            if (impl_->senderWidth == 0 || impl_->senderHeight == 0 || impl_->pixelBuffer.empty()) {
-                std::this_thread::sleep_for(frameInterval);
-                continue;
-            }
-
-            if (directRead && (!directReadFits() || slowReads >= 6)) {
-                receiver->SetBufferMode(true);
-                directRead = false;
-                spdlog::info("[SpoutCapture] Restored buffered texture readback");
-            }
-            const auto readStart = std::chrono::steady_clock::now();
-            const bool received = receiver &&
-                receiver->ReceiveImage(impl_->pixelBuffer.data(), GL_BGRA, false);
-            if (!received) {
+            if (!received || !textureReady || !receiver->GetSenderWidth() || !receiver->GetSenderHeight()) {
+                textureReady = false;
                 receiveFailureCount++;
                 if (receiveFailureCount >= reconnectThreshold) {
                     reconnectToActiveSender("Reconnected", true);
@@ -447,12 +480,14 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 // ReceiveImage reports connection success even when no new
                 // sender frame was copied. Retry promptly instead of stamping
                 // old pixels as fresh and sleeping another whole frame period.
-                if (std::chrono::steady_clock::now() - lastFreshFrame >= std::chrono::seconds(2)) {
+                const auto paused = std::chrono::steady_clock::now() - lastFreshFrame;
+                if (paused >= std::chrono::seconds(2)) {
                     reconnectToActiveSender("Reconnected stale sender", true);
                     lastFreshFrame = std::chrono::steady_clock::now();
                     lastSenderFrame = -1;
                 }
-                frameWaiter.waitUntil(std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
+                const auto poll = std::chrono::milliseconds(paused >= std::chrono::milliseconds(250) ? 4 : 1);
+                frameWaiter.waitUntil(std::chrono::steady_clock::now() + poll);
                 continue;
             }
             if (senderFrame <= 0 && lastSenderFrame != senderFrame) {
@@ -461,16 +496,37 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             }
             lastSenderFrame = senderFrame;
             lastFreshFrame = std::chrono::steady_clock::now();
-            if (directRead) {
-                // Direct readback holds the shared texture. Count intermittent
-                // stalls too, but let isolated spikes decay without switching.
+            firstRead = false;
+            auto pictureTime = readStart;
+            if (cpuShare || receiver->GetBufferMode()) {
+                // DX11 staging alternates two textures. OpenGL maps the
+                // next PBO in its configurable ring.
+                // Count only new reads. Ignore unfilled (or pre-switch) slots
+                // and timestamp the pixels returned, even with irregular input.
+                bufferedReads.push_back(readStart);
+                const size_t buffers = cpuShare ? 2u : static_cast<size_t>(std::clamp(receiver->GetBuffers(), 1, 4));
+                if (bufferedReads.size() < buffers) {
+                    nextCaptureDue = std::max(nextCaptureDue + capturePeriod, lastFreshFrame);
+                    continue;
+                }
+                pictureTime = bufferedReads.front();
+                bufferedReads.pop_front();
+            } else if (canBuffer) {
                 if (lastFreshFrame - readStart > capturePeriod / 3) slowReads += 2;
                 else if (slowReads) --slowReads;
+                if (slowReads >= 6) {
+                    // Recover from transient stalls, but back off on devices
+                    // that cannot sustain direct reads at this resolution.
+                    if (lastFreshFrame - retryDirectAt > std::chrono::minutes(1))
+                        retryDelay = std::chrono::seconds(5);
+                    retryDirectAt = lastFreshFrame + retryDelay;
+                    retryDelay = std::min(retryDelay * 2, std::chrono::seconds(60));
+                }
             }
 
-            if (senderFrame <= 0 && directReadFits() && !receiver->GetBufferMode() &&
+            if (senderFrame <= 0 && !cpuShare && directReadFits(targetFps) && !receiver->GetBufferMode() &&
                 readTiming.adjust(impl_->pixelBuffer.data(), impl_->senderWidth, impl_->senderHeight, targetFps)) {
-                nextCaptureDue += std::chrono::milliseconds(2);
+                nextCaptureDue += std::min(capturePeriod / 8, std::chrono::nanoseconds(2000000));
                 spdlog::debug("[SpoutCapture] Adjusted capture phase after repeated texture reads");
             }
 
@@ -480,8 +536,11 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             frame.stride = frame.width * 4;
             // A GPU readback stall is processing time, not a newer picture.
             frame.timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                readStart.time_since_epoch()).count() / 100;
+                pictureTime.time_since_epoch()).count() / 100;
             frame.format = CapturedFrame::Format::BGRA;
+            // The SDK may leave its buffer unchanged. Keep that raw image
+            // intact, including when the published copy is unpremultiplied.
+            frame.data = impl_->readbackCache.take(impl_->pixelBuffer.size());
             frame.data = impl_->pixelBuffer;
             if (premultiplied) detail::unpremultiplyBgra(frame.data.data(), frame.data.size());
 
@@ -537,6 +596,7 @@ void SpoutCapture::stopCapture() {
     if (impl_->captureThread.joinable()) {
         impl_->captureThread.join();
     }
+    impl_->readbackCache.reset();
     impl_->pixelBuffer.clear();
     impl_->activeSenderName.clear();
     impl_->senderWidth = 0;
@@ -556,6 +616,10 @@ void SpoutCapture::setFrameRate(int fps) {
 #else
     (void)fps;
 #endif
+}
+
+std::shared_ptr<const CapturedFrame> SpoutCapture::shareReadback(CapturedFrame frame) {
+    return impl_->readbackCache.share(std::move(frame));
 }
 
 void SpoutCapture::setFrameCallback(FrameCallback cb) {

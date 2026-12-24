@@ -28,16 +28,27 @@ class FrameWaiter {
     FrameWaiter(const FrameWaiter &) = delete;
     FrameWaiter &operator=(const FrameWaiter &) = delete;
 
-    void waitUntil(std::chrono::steady_clock::time_point deadline) {
-        const auto remaining = deadline - std::chrono::steady_clock::now();
-        if (remaining <= std::chrono::steady_clock::duration::zero()) return;
 #ifdef _WIN32
-        if (timer_) {
-            LARGE_INTEGER due;
-            due.QuadPart = -(std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() + 99) / 100;
-            if (SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE) &&
-                WaitForSingleObject(timer_, INFINITE) == WAIT_OBJECT_0) return;
-        }
+    // The event may wake a grace wait, never the regular pacing deadline.
+    bool waitUntilOrSignal(std::chrono::steady_clock::time_point deadline, HANDLE signal) {
+        const auto remaining = deadline - std::chrono::steady_clock::now();
+        if (remaining <= std::chrono::steady_clock::duration::zero()) return true;
+        if (!timer_) return false;
+        LARGE_INTEGER due;
+        due.QuadPart = -(std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count() + 99) / 100;
+        if (!SetWaitableTimer(timer_, &due, 0, nullptr, nullptr, FALSE)) return false;
+        if (!signal) return WaitForSingleObject(timer_, INFINITE) == WAIT_OBJECT_0;
+        const HANDLE handles[] = {timer_, signal};
+        const auto result = WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+        return result == WAIT_OBJECT_0 || result == WAIT_OBJECT_0 + 1;
+    }
+#endif
+
+    void waitUntil(std::chrono::steady_clock::time_point deadline) {
+#ifdef _WIN32
+        if (waitUntilOrSignal(deadline, nullptr)) return;
+#else
+        if (deadline <= std::chrono::steady_clock::now()) return;
 #endif
 #ifdef __APPLE__
         if (macTimer_.waitUntil(deadline)) return;

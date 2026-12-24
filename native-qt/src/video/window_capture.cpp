@@ -1,5 +1,6 @@
 #include "versus/video/window_capture.h"
 #include "versus/video/aspect_fit.h"
+#include "versus/video/readback_cache.h"
 #include "versus/app/frame_trace.h"
 
 #include <algorithm>
@@ -513,8 +514,7 @@ class WindowCapture::Impl {
     }
 
     std::shared_ptr<const CapturedFrame> shareReadback(CapturedFrame frame) {
-        if (!readbackCache_) readbackCache_ = std::make_shared<ReadbackCache>();
-        return std::make_shared<SharedReadback>(std::move(frame), readbackCache_);
+        return readbackCache_.share(std::move(frame));
     }
 
     std::string lastError() const {
@@ -627,22 +627,7 @@ class WindowCapture::Impl {
     bool isCapturing() const { return capturing_.load(std::memory_order_acquire); }
 
   private:
-    // Keep one spare allocation per session. A queued or repeated frame keeps
-    // its own pixels until the final reader releases it, even across a stop.
-    struct ReadbackCache {
-        std::mutex mutex;
-        std::vector<uint8_t> spare;
-    };
-    struct SharedReadback : CapturedFrame {
-        SharedReadback(CapturedFrame frame, std::shared_ptr<ReadbackCache> cache)
-            : CapturedFrame(std::move(frame)), cache(std::move(cache)) {}
-        ~SharedReadback() {
-            std::lock_guard lock(cache->mutex);
-            if (cache->spare.empty()) cache->spare.swap(data);
-        }
-        std::shared_ptr<ReadbackCache> cache;
-    };
-    std::shared_ptr<ReadbackCache> readbackCache_;
+    detail::ReadbackCache readbackCache_;
 
 #ifdef VERSUS_USE_GRAPHICS_CAPTURE
     void requestBorderlessCaptureAccess() {
@@ -1368,13 +1353,7 @@ class WindowCapture::Impl {
         if (!gpuScaled && !directCopy) {
             firstRow += static_cast<size_t>(sourceY) * pitch + static_cast<size_t>(sourceX) * 4;
         }
-        if (readbackCache_) {
-            std::lock_guard lock(readbackCache_->mutex);
-            if (readbackCache_->spare.size() == dataSize) {
-                frame.data.swap(readbackCache_->spare);
-                frame.data.clear();
-            }
-        }
+        frame.data = readbackCache_.take(dataSize);
         // Construct from the mapped rows without first clearing the entire image.
         if (pitch == rowBytes) {
             frame.data.assign(firstRow, firstRow + dataSize);

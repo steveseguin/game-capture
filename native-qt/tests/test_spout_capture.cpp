@@ -10,6 +10,7 @@
 #include <QTemporaryDir>
 
 #include "versus/video/spout_capture.h"
+#include "versus/video/readback_cache.h"
 #include "versus/video/video_encoder.h"
 
 #include <algorithm>
@@ -155,6 +156,7 @@ class TestSpoutCapture : public QObject {
     void testOrdinaryVp9UsesPredictionAndRecoversOnRequest();
     void testProtectedVp9RuntimeContractUsesLivePackets();
     void testExternalFfmpegStallRestartsOnceAndDropsPreRestartIdentity();
+    void testReadbackReuseFollowsLastReader();
     void testReceivesBgraAlphaFrames();
     void testSlowSenderDoesNotProduceFalseFreshFrames();
     void testMovingAlphaGeometryPreserved();
@@ -518,6 +520,39 @@ void TestSpoutCapture::testSlowSenderDoesNotProduceFalseFreshFrames() {
     QVERIFY2(delivered >= 12 && delivered <= 30, qPrintable(QString::number(delivered)));
 }
 
+void TestSpoutCapture::testReadbackReuseFollowsLastReader() {
+    using namespace versus::video;
+    detail::ReadbackCache cache;
+    CapturedFrame frame;
+    frame.data.assign(128, 42);
+    auto first = cache.share(std::move(frame));
+    auto reader = first;
+    const auto *original = first->data.data();
+    first.reset();
+    QVERIFY(cache.take(128).capacity() == 0);
+    QCOMPARE(reader->data[0], uint8_t{42});
+    reader.reset();
+    frame.data = cache.take(128);
+    QVERIFY(frame.data.empty());
+    frame.data.resize(128);
+    QVERIFY(frame.data.data() == original);
+
+    cache.share(std::move(frame)).reset();
+    frame.data = cache.take(64);
+    QVERIFY(frame.data.capacity() == 0);
+    frame.data.resize(64);
+    auto resized = cache.share(std::move(frame));
+    resized.reset();
+    frame.data = cache.take(64);
+    QVERIFY(frame.data.capacity() >= 64);
+    frame.data.assign(64, 7);
+    auto held = cache.share(std::move(frame));
+    cache.reset();
+    QCOMPARE(held->data[0], uint8_t{7});
+    held.reset();
+    QVERIFY(cache.take(64).capacity() == 0);
+}
+
 void TestSpoutCapture::testReceivesBgraAlphaFrames() {
     const std::string senderName =
         "GameCaptureSpoutGate-" +
@@ -534,11 +569,12 @@ void TestSpoutCapture::testReceivesBgraAlphaFrames() {
 
     std::atomic<int> frameCount{0};
     std::mutex frameMutex;
-    versus::video::CapturedFrame latestFrame;
+    versus::video::CapturedFrame firstFrame;
     capture.setFrameCallback([&](const versus::video::CapturedFrame &frame) {
         {
             std::lock_guard<std::mutex> lock(frameMutex);
-            latestFrame = frame;
+            // The SDK's initial metadata-only update must never be published.
+            if (frameCount.load(std::memory_order_relaxed) == 0) firstFrame = frame;
         }
         frameCount.fetch_add(1, std::memory_order_relaxed);
     });
@@ -549,7 +585,7 @@ void TestSpoutCapture::testReceivesBgraAlphaFrames() {
     versus::video::CapturedFrame frame;
     {
         std::lock_guard<std::mutex> lock(frameMutex);
-        frame = latestFrame;
+        frame = firstFrame;
     }
     QVERIFY(!frame.data.empty());
     QCOMPARE(frame.width, kWidth);
@@ -658,16 +694,14 @@ void TestSpoutCapture::testContinuesAfterSenderResize() {
     std::atomic<int> initialFrames{0};
     std::atomic<int> resizedFrames{0};
     std::mutex frameMutex;
-    versus::video::CapturedFrame latestFrame;
+    versus::video::CapturedFrame firstResized;
     capture.setFrameCallback([&](const versus::video::CapturedFrame &frame) {
-        {
-            std::lock_guard<std::mutex> lock(frameMutex);
-            latestFrame = frame;
-        }
         if (frame.width == kWidth && frame.height == kHeight) {
             initialFrames.fetch_add(1, std::memory_order_relaxed);
         }
         if (frame.width == kResizeWidth && frame.height == kResizeHeight) {
+            std::lock_guard<std::mutex> lock(frameMutex);
+            if (!resizedFrames.load(std::memory_order_relaxed)) firstResized = frame;
             resizedFrames.fetch_add(1, std::memory_order_relaxed);
         }
     });
@@ -679,9 +713,10 @@ void TestSpoutCapture::testContinuesAfterSenderResize() {
     versus::video::CapturedFrame frame;
     {
         std::lock_guard<std::mutex> lock(frameMutex);
-        frame = latestFrame;
+        frame = firstResized;
     }
     QVERIFY(!frame.data.empty());
+    QVERIFY(std::any_of(frame.data.begin(), frame.data.end(), [](uint8_t value) { return value != 0; }));
     QCOMPARE(frame.width, kResizeWidth);
     QCOMPARE(frame.height, kResizeHeight);
     QCOMPARE(frame.stride, kResizeWidth * 4);

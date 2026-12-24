@@ -664,6 +664,10 @@ class VersusApp {
     std::atomic<bool> encodeThreadRunning_{false};
     std::mutex encodeNotifyMutex_;
     bool encodeFrameReady_ = false;
+#ifdef _WIN32
+    // Borrowed from the encode worker only during a grace wait, under encodeNotifyMutex_.
+    void *encodeWakeEvent_ = nullptr;
+#endif
     struct AlphaEncodeJob {
         std::vector<uint8_t> gray;
         int width = 0;

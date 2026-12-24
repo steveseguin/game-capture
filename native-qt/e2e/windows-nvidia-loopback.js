@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name [--timestamps]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--fps=30|60]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name [--timestamps]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--fps=30|60] [--profile-cpu]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -22,6 +22,7 @@ const title = 'CaptureLoopback' + randomUUID().slice(0, 8);
 const motion = process.argv.includes('--motion');
 const spout = process.argv.find(arg => arg.startsWith('--spout-sender='));
 const timestamps = process.argv.includes('--timestamps');
+const profileCpu = motion || process.argv.includes('--profile-cpu');
 if (timestamps) assert(spout, 'Timestamps require a local Spout sender with --pattern=timestamp');
 if (spout) assert(!motion && spout.slice('--spout-sender='.length).trim(), 'Use a named Spout source or --motion');
 const requested = process.argv.find(arg => arg.startsWith('--cases='))?.slice(8);
@@ -66,7 +67,7 @@ async function run(browser, index, source, renderer) {
   const closed = new Promise(resolve => app.once('close', resolve));
   const usage = [];
   let monitor;
-  if (motion) {
+  if (profileCpu) {
     monitor = spawn('python', ['-u', '-c', [
       'import psutil, sys', 'proc = psutil.Process(int(sys.argv[1]))', 'try:',
       ' while proc.is_running(): print(proc.cpu_percent(1)/psutil.cpu_count())',
@@ -142,6 +143,11 @@ async function run(browser, index, source, renderer) {
     const packets = new Set(packetPts);
     const freshSubmits = submits.filter((row, i) => Number(row[2]) > 0 && row[2] !== submits[i-1]?.[2]);
     const captureAge = freshSubmits.map(row => (Number(row[1]) - Number(row[2])) / 10000);
+    const captures = rows.filter(row => row[0] === 'capture');
+    const published = new Map(captures.map(row => [row[2], Number(row[1])]));
+    const matched = freshSubmits.filter(row => published.has(row[2]));
+    const toPublish = matched.map(row => (published.get(row[2]) - Number(row[2])) / 10000);
+    const toSubmit = matched.map(row => (Number(row[1]) - published.get(row[2])) / 10000);
     const timestampError = freshSubmits.map(row => Math.abs(Number(row[3]) - Number(row[2])) / 10000);
     let tail = 0;
     while (tail < 3 && tail < submits.length && !packets.has(submits.at(-1-tail)[3])) ++tail;
@@ -162,12 +168,16 @@ async function run(browser, index, source, renderer) {
         repeatedStamps: timing.repeated, reversedStamps: timing.reversed,
         sourceToDisplayP50: quantile(timing.ages, .5), sourceToDisplayP95: quantile(timing.ages, .95) }),
       warmupFrame: Number(logs.match(/Warm-up probe produced encoded data on frame (\d+)/)?.[1]),
+      captureToPublishP50: quantile(toPublish, .5), captureToPublishP95: quantile(toPublish, .95),
+      publishToSubmitP50: quantile(toSubmit, .5), publishToSubmitP95: quantile(toSubmit, .95),
       captureToSubmitP50: quantile(captureAge, .5), captureToSubmitP95: quantile(captureAge, .95),
       captureToPtsAbsP50: quantile(timestampError, .5), captureToPtsAbsP95: quantile(timestampError, .95),
       submitToPacketP50: quantile(delays, .5), submitToPacketP95: quantile(delays, .95),
       submitToPacketP99: quantile(delays, .99), receiverDropped: after.framesDropped - before.framesDropped,
-      ...(motion ? { renderer, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp),
-        cpuMean: usage.reduce((s,v) => s+v,0) / usage.length, ...quality } : {}), width: after.frameWidth, height: after.frameHeight,
+      ...(motion && { renderer, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp), ...quality }),
+      ...(profileCpu && { cpuMean: usage.reduce((s,v) => s+v,0) / usage.length }),
+      ...(spout && { bufferedReadback: /Using (buffered texture|DX11 staging) readback/.test(logs) }),
+      width: after.frameWidth, height: after.frameHeight,
       packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing,
       inputFormat: logs.match(/Input type set: (\w+)/)?.[1],
       drains: (logs.match(/NVIDIA MFT drained/g) || []).length,
@@ -177,15 +187,14 @@ async function run(browser, index, source, renderer) {
     console.log(stats);
     fs.writeFileSync(path.join(directory, 'stats.json'), JSON.stringify(stats, null, 2));
     if (timing) {
+      assert(Number(captures[0]?.[4]) >= 0, 'First capture has no source timestamp');
       assert(captured.length > 30 && submitted.length > submits.length * .9, 'Unreadable publisher timestamps');
       assert(timing.observations > 30 && timing.ages.length > timing.observations * .9, 'Unreadable Spout timestamps');
       assert.equal(timing.reversed, 0, 'Decoded source time moved backwards');
       assert(timing.repeated < timing.ages.length * .1, 'Too many repeated source timestamps');
     }
-    if (motion) {
-      assert(usage.length && Number.isFinite(stats.cpuMean), 'Missing publisher CPU samples');
-      assert(stats.swatchMaxError < 36, 'Check decoded color patches');
-    }
+    if (profileCpu) assert(usage.length && Number.isFinite(stats.cpuMean), 'Missing publisher CPU samples');
+    if (motion) assert(stats.swatchMaxError < 36, 'Check decoded color patches');
     assert.equal(stats.width, 1920);
     assert.equal(stats.height, 1080);
     assert.equal(codec?.toLowerCase(), 'video/' + videoCodec, 'Unexpected receiver codec');

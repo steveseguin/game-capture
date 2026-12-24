@@ -8402,8 +8402,10 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
 
     std::shared_ptr<const video::CapturedFrame> sharedFrame;
 #ifdef _WIN32
-    if (videoState.reusableInput && frame.width == videoState.hqWidth && frame.height == videoState.hqHeight &&
-        windowCapture_.isCapturing() && !windowCapture_.usingCompatibilityCapture()) {
+    if (spoutCapture_.isCapturing()) {
+        sharedFrame = spoutCapture_.shareReadback(std::move(frame));
+    } else if (videoState.reusableInput && frame.width == videoState.hqWidth && frame.height == videoState.hqHeight &&
+               windowCapture_.isCapturing() && !windowCapture_.usingCompatibilityCapture()) {
         if (auto output = externalOutput_.load(); output && output->isChunkcast() && output->wantsVideo()) {
             sharedFrame = windowCapture_.shareReadback(std::move(frame));
         }
@@ -8422,6 +8424,9 @@ void VersusApp::handleVideoFrame(video::CapturedFrame frame) {
         pendingVideoFrames_.push_back(sharedFrame);
         cachedVideoFrame_ = sharedFrame;
         encodeFrameReady_ = true;
+#ifdef _WIN32
+        if (encodeWakeEvent_) SetEvent(encodeWakeEvent_);
+#endif
     }
 
     auto now = std::chrono::steady_clock::now();
@@ -9080,6 +9085,8 @@ void VersusApp::startEncodeThread() {
         // Spout often fills both capture slots while the encoder starts.
         // Follow the sender phase so this delay does not persist for the session.
         const bool followSpout = sourceMode == VideoSourceMode::Spout;
+        std::unique_ptr<void, decltype(&CloseHandle)> freshEvent(
+            followSpout ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr, &CloseHandle);
 #else
         constexpr bool followSpout = false;
 #endif
@@ -9087,6 +9094,7 @@ void VersusApp::startEncodeThread() {
         video::detail::FrameWaiter frameWaiter;
         auto nextFrameDue = Clock::now();
         int earlyFrames = 0;
+        int freshStreak = 0;
         uint64_t sendFailCount = 0;
         while (encodeThreadRunning_.load()) {
             const VideoStateSnapshot videoState = videoStateSnapshot();
@@ -9095,19 +9103,37 @@ void VersusApp::startEncodeThread() {
             auto scheduledFrameDue = nextFrameDue;
             std::chrono::nanoseconds phaseAdvance{};
             std::shared_ptr<const video::CapturedFrame> frame;
-            [[maybe_unused]] bool freshCapture = false;
+            bool freshCapture = false;
             frameWaiter.waitUntil(scheduledFrameDue);
+            const bool directSpout = followSpout && !externalOutput_.load();
             {
                 std::unique_lock<std::mutex> lock(encodeNotifyMutex_);
                 // Independent capture/output clocks can straddle a compositor
                 // update. Briefly wait for that fresh image before replaying the
                 // cached one; static sources still keep the output cadence.
                 if (!encodeFrameReady_ && encodeThreadRunning_.load()) {
-                    const auto grace = std::min(frameInterval / 4,
-                        std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::milliseconds(4)));
-                    const auto graceDeadline = scheduledFrameDue + grace;
+                    // A tight Spout schedule has less slack for an occasional
+                    // slow read. Wait for it on an established full-rate feed,
+                    // but keep the original phase limit and slow-source timing.
+                    const auto grace = std::min<std::chrono::nanoseconds>(
+                        frameInterval / 4, std::chrono::milliseconds(4));
+                    const auto waitBudget = directSpout && freshStreak >= 3
+                        ? std::min<std::chrono::nanoseconds>(frameInterval * 2 / 5, std::chrono::milliseconds(7))
+                        : grace;
+                    const auto graceDeadline = scheduledFrameDue + waitBudget;
                     while (!encodeFrameReady_ && encodeThreadRunning_.load() && Clock::now() < graceDeadline) {
+#ifdef _WIN32
+                        if (freshEvent) {
+                            // Register before unlocking so a racing publication
+                            // wakes us even if the wait has not started yet.
+                            encodeWakeEvent_ = freshEvent.get();
+                            lock.unlock();
+                            const bool waited = frameWaiter.waitUntilOrSignal(graceDeadline, freshEvent.get());
+                            lock.lock();
+                            encodeWakeEvent_ = nullptr;
+                            if (waited) continue;
+                        }
+#endif
                         lock.unlock();
                         frameWaiter.waitUntil(std::min(graceDeadline, Clock::now() + std::chrono::milliseconds(1)));
                         lock.lock();
@@ -9117,7 +9143,8 @@ void VersusApp::startEncodeThread() {
                     // capture arrives. A timeout must not shift the clock:
                     // paused sources still need full-rate cached output.
                     if (encodeFrameReady_ && encodeThreadRunning_.load()) {
-                        scheduledFrameDue = Clock::now();
+                        scheduledFrameDue = directSpout ? std::min(Clock::now(), scheduledFrameDue + grace)
+                                                        : Clock::now();
                     }
                 }
                 if (!encodeThreadRunning_.load()) {
@@ -9134,12 +9161,14 @@ void VersusApp::startEncodeThread() {
                     const auto mode = frameQueueMode_.load();
                     const auto now = outputFrameTimestamp100ns(Clock::now());
                     const auto interval100ns = frameInterval.count() / 100;
-                    const bool directSpout = mode == FrameQueueMode::Normal && followSpout && !externalOutput_.load();
-                    const bool lowDelay = mode == FrameQueueMode::LowDelay || directSpout;
-                    // Allow a pair of closely spaced captures. Skip
-                    // the older one only if it is already well past its slot.
+                    const bool lowDelay = mode == FrameQueueMode::LowDelay ||
+                                          (mode == FrameQueueMode::Normal && directSpout);
+                    // After a repeated slot, a stalled read can leave a full
+                    // interval of Spout backlog. Retire it only when the next
+                    // picture is already available.
+                    const auto maxAge = directSpout ? interval100ns : interval100ns * 3 / 2;
                     if (lowDelay && pendingVideoFrames_.size() > 1 &&
-                        now - pendingVideoFrames_.front()->published100ns > interval100ns * 3 / 2) {
+                        now - pendingVideoFrames_.front()->published100ns > maxAge) {
                         pendingVideoFrames_.pop_front();
                         videoFramesDropped_.fetch_add(1, std::memory_order_relaxed);
                     }
@@ -9153,9 +9182,9 @@ void VersusApp::startEncodeThread() {
                         // Move the next slot toward a regularly arriving source
                         // in small steps. Keep current PTS and cached repeats on
                         // their existing clock, including after encoder stalls.
-                        // Ignore isolated jitter. Leave a small capture margin
-                        // so the next tick does not race the compositor.
-                        const auto margin = directSpout ? interval100ns / 6 : lowDelay ? interval100ns / 3 : 40000;
+                        // Spout publishes on a paced thread. Leave 100 us of
+                        // slack and absorb isolated jitter in the grace wait.
+                        const int64_t margin = directSpout ? 1000 : lowDelay ? interval100ns / 3 : 40000;
                         if ((lowDelay || mode == FrameQueueMode::LatestOnly) &&
                             age > margin && age < interval100ns * (lowDelay ? 2 : 1)) {
                             earlyFrames = std::min(earlyFrames + 1, 3);
@@ -9164,6 +9193,7 @@ void VersusApp::startEncodeThread() {
                         } else earlyFrames = 0;
                     }
                 }
+                freshStreak = freshCapture ? std::min(freshStreak + 1, 3) : 0;
                 encodeFrameReady_ = !pendingVideoFrames_.empty();
             }
 
