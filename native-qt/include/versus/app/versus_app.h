@@ -365,7 +365,7 @@ class VersusApp {
     void updateAudioLevelMeters(const std::vector<float> &samples,
                                 std::atomic<float> &rmsTarget,
                                 std::atomic<float> &peakTarget);
-    void encodeNormalizedAudio(std::vector<float> &normalizedSamples, int64_t captureTime100ns = 0);
+    void encodeNormalizedAudio(std::vector<float> &normalizedSamples, const audio::StreamChunk &source);
     StreamMetrics buildStreamMetricsSnapshot(
         bool updateRecentWindow,
         const PeerCounts *peerCountsOverride = nullptr) const;

@@ -43,10 +43,10 @@ namespace {
 struct Input {
     static inline SRWLOCK lock = SRWLOCK_INIT;
     static inline Input *active = nullptr;
-    static constexpr unsigned capacity = 8;
-    std::array<std::vector<float>, capacity> blocks;
-    std::array<int64_t, capacity> firstSampleTime{};
-    std::array<uint64_t, capacity> callbackSequence{};
+    unsigned capacity = 0;
+    std::array<std::vector<float>, detail::MaxAsioBlocks> blocks;
+    std::array<int64_t, detail::MaxAsioBlocks> firstSampleTime{};
+    std::array<uint64_t, detail::MaxAsioBlocks> callbackSequence{};
     std::vector<cwASIOBufferInfo> buffers;
     std::vector<AudioSampleFormat> formats;
     std::vector<float> plane;
@@ -149,7 +149,8 @@ struct Input {
             names.push_back(QString::fromLocal8Bit(info.name, length).simplified().toStdString());
             buffers.push_back({ASIOTrue, i, {}});
         }
-        for (auto &block : blocks) block.resize(frames * channels);
+        capacity = detail::asioQueueCapacity(rate, frames);
+        for (unsigned i = 0; i < capacity; ++i) blocks[i].resize(frames * channels);
         plane.resize(frames);
         if (api->createBuffers(driver, buffers.data(), channels, frames, &callbacks) != ASE_OK)
             return "ASIO input buffers unavailable";
@@ -174,6 +175,7 @@ struct Input {
         const auto timeout = std::chrono::milliseconds(std::max(2000L, long(3000.0 * frames / rate)));
         using Rate = detail::AsioCallbackRate;
         Rate cadence(rate, frames);
+        uint64_t previousSequence = 0;
         bool stalled = false;
         while (capturing && !invalidated) {
             MsgWaitForMultipleObjects(1, &ready, FALSE, 20, QS_ALLINPUT);
@@ -197,6 +199,11 @@ struct Input {
                                   firstSampleTime[next % capacity]};
                 const auto sequence = callbackSequence[next % capacity];
                 read.store(++next, std::memory_order_release);
+                if (previousSequence && sequence > previousSequence + 1) {
+                    const auto missed = sequence - previousSequence - 1;
+                    chunk.droppedDuration100ns = std::llround(missed * 10000000.0 * frames / rate);
+                }
+                previousSequence = sequence;
                 // A buffer-size disagreement is diagnostic only. Never read
                 // beyond the allocated block or repeatedly reset a live driver.
                 const auto change = cadence.observe(sequence, chunk.captureTime100ns);

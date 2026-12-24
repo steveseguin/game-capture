@@ -5,6 +5,16 @@
 
 namespace versus::audio::detail {
 
+// Keep space for a short scheduling hiccup even with 1 ms ASIO buffers.
+// The worker drains immediately. Powers of two keep indices valid when
+// the unsigned producer and consumer counters wrap.
+inline constexpr unsigned MaxAsioBlocks = 64;
+constexpr unsigned asioQueueCapacity(double sampleRate, long frames) {
+    unsigned blocks = 8;
+    while (blocks < MaxAsioBlocks && blocks * frames < sampleRate * .032) blocks *= 2;
+    return blocks;
+}
+
 // Observe the driver clock, not how quickly the worker drains its queue.
 // The sequence includes callbacks discarded because the queue was full.
 class AsioCallbackRate {

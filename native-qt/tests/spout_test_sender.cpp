@@ -84,6 +84,31 @@ bool readPostEpoch(const std::string &epochFile) {
     return value.rfind("post", 0) == 0;
 }
 
+// The local Chrome receiver reads the low 16 bits of wall time in milliseconds.
+// Mirror vertically for both GL orientations. Complementary rows let the
+// receiver reject undecodable stamps after scaling or lossy compression.
+void drawTimestamp(std::vector<uint8_t> &pixels, int width, int height) {
+    using namespace std::chrono;
+    const auto stamp = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    for (int bit = 0; bit < 16; ++bit) {
+        const int left = width * (8 + bit) / 32;
+        const int right = width * (9 + bit) / 32;
+        for (int row = 0; row < 2; ++row) {
+            const uint8_t level = ((stamp >> bit) & 1) == row ? 255 : 0;
+            const int center = height * (2 + row) / 8;
+            for (int y = center - height / 32; y < center + height / 32; ++y) {
+                for (int line : {y, height - 1 - y}) {
+                    auto *pixel = pixels.data() + (size_t(line) * width + left) * 4;
+                    for (int x = left; x < right; ++x, pixel += 4) {
+                        pixel[0] = pixel[1] = pixel[2] = level;
+                        pixel[3] = 255;
+                    }
+                }
+            }
+        }
+    }
+}
+
 void drawAlphaChecker(std::vector<uint8_t> &pixels, int width, int height, bool postEpoch) {
     std::fill(pixels.begin(), pixels.end(), 0);
 
@@ -208,10 +233,10 @@ int main(int argc, char **argv) {
     resizeAfterMs = std::clamp(resizeAfterMs, 0, durationMs);
     resizeWidth = resizeWidth > 0 ? std::clamp(resizeWidth, 64, 3840) : width;
     resizeHeight = resizeHeight > 0 ? std::clamp(resizeHeight, 64, 2160) : height;
-    if (pattern != "animated" && pattern != "color-bars" && pattern != "static" && pattern != "alpha-checker" &&
+    if (pattern != "animated" && pattern != "timestamp" && pattern != "color-bars" && pattern != "static" && pattern != "alpha-checker" &&
         pattern != "alpha-moving-edge" && pattern != "alpha-opaque" && pattern != "alpha-half" && pattern != "alpha-half-premultiplied") {
         std::cerr << "Unknown --pattern value '" << pattern
-                  << "'; expected animated, color-bars, static, alpha-checker, alpha-moving-edge, alpha-opaque, alpha-half, or alpha-half-premultiplied\n";
+                  << "'; expected animated, timestamp, color-bars, static, alpha-checker, alpha-moving-edge, alpha-opaque, alpha-half, or alpha-half-premultiplied\n";
         return 4;
     }
 
@@ -304,6 +329,7 @@ int main(int argc, char **argv) {
             ++frame;
         } else {
             drawFrame(pixels, width, height, frame++);
+            if (pattern == "timestamp") drawTimestamp(pixels, width, height);
             if (pattern == "color-bars") {
                 const uint8_t colors[8][3] = {{180,60,60},{60,180,60},{60,60,180},{180,180,60},
                                              {60,180,180},{180,60,180},{128,128,128},{240,240,240}};

@@ -8,6 +8,7 @@
 
 #include "versus/audio/audio_format_converter.h"
 #include "versus/video/aspect_fit.h"
+#include "versus/video/capture_clock.h"
 #include "versus/platform/capabilities.h"
 #ifdef __APPLE__
 #include "versus/platform/macos_capture.h"
@@ -15,7 +16,6 @@
 #include "versus/platform/macos_camera.h"
 #include "versus/platform/macos_system_resources.h"
 #include "versus/platform/macos_media_activity.h"
-#include "versus/platform/macos_video_clock.h"
 #endif
 #ifdef __linux__
 #include "versus/platform/linux_system_resources.h"
@@ -3452,7 +3452,7 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
     }
 
     if (!standaloneSamples.empty()) {
-        encodeNormalizedAudio(standaloneSamples, chunk.captureTime100ns);
+        encodeNormalizedAudio(standaloneSamples, chunk);
     }
 }
 
@@ -3487,7 +3487,7 @@ void VersusApp::handlePrimaryAudioChunk(versus::audio::StreamChunk &&chunk) {
     lastPrimaryAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
     mixAdditionalAudioInto(normalizedSamples, 48000, channels);
 
-    encodeNormalizedAudio(normalizedSamples, chunk.captureTime100ns);
+    encodeNormalizedAudio(normalizedSamples, chunk);
 }
 
 void VersusApp::applyAudioGain(std::vector<float> &samples, float gain) const {
@@ -3557,7 +3557,7 @@ void VersusApp::updateAudioLevelMeters(const std::vector<float> &samples,
     peakTarget.store(std::clamp(decayedPeak, 0.0f, 1.0f), std::memory_order_relaxed);
 }
 
-void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, int64_t captureTime100ns) {
+void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, const audio::StreamChunk &source) {
     if (!live_ || normalizedSamples.empty()) {
         return;
     }
@@ -3578,10 +3578,12 @@ void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, int
     // Anchor the sample clock to the capture clock, not stream startup or the
     // time a queued packet happens to be sent. Keep device/callback jitter out
     // of individual packets, but re-anchor after a real capture interruption.
+    int64_t captureTime100ns = source.captureTime100ns;
     if (captureTime100ns <= 0) {
         captureTime100ns = outputFrameTimestamp100ns(std::chrono::steady_clock::now()) - chunkDuration100ns;
     }
-    int64_t pts = audioPts100ns_.load();
+    int64_t pts = audio::advancePastDroppedAudio(audioPts100ns_.load(), captureTime100ns,
+                                                source.droppedDuration100ns);
     if (!pts || std::abs(captureTime100ns - pts) > 500000) {
         pts = captureTime100ns;
         audioPtsFraction_.reset();
@@ -7376,6 +7378,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         requestKeyframe = true;
 
     video::EncodedPacket hqPacket;
+    video::EncodedPacket nextHqPacket;
     video::EncodedPacket lqPacket;
     bool haveHqPacket = false;
     bool awaitingEncoderOutput = false;
@@ -7498,7 +7501,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             hqPacket,
             encoderSourceTimestamp,
             frameOutputTimestamp,
-            externalVideo && external->isChunkcast());
+            externalVideo && external->isChunkcast(),
+            !externalVideo && !alphaWorkflowForFrame && !videoConfig_.packedAlpha &&
+                lqPeers.empty() && !directFallback ? &nextHqPacket : nullptr);
         hqEncodeElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                                  std::chrono::steady_clock::now() - encodeStart)
                                  .count();
@@ -7950,7 +7955,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
     const std::size_t hqPacketBytes = hqPacket.data.size();
     const auto sendStart = std::chrono::steady_clock::now();
 
-    if (haveHqPacket) {
+    while (haveHqPacket) {
         ++primaryPacketSequence_;
         detail::FrameTrace::instance().record("packet", nullptr, hqPacket.sourceTimestamp);
         if (hqPacket.isKeyframe) detail::FrameTrace::instance().record("keyframe", nullptr, hqPacket.sourceTimestamp);
@@ -8038,6 +8043,14 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
                     completedAlphaPairs.push_back(std::move(*pair));
                 }
             }
+        }
+        if (nextHqPacket.data.empty()) break;
+        hqPacket = std::exchange(nextHqPacket, {});
+        if (hqPacket.sourceTimestamp == std::numeric_limits<int64_t>::min()) {
+            videoEncodeFailures_.fetch_add(1, std::memory_order_relaxed);
+            videoEncodeHardFailures_.fetch_add(1, std::memory_order_relaxed);
+            pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+            break;
         }
     }
 
@@ -9055,9 +9068,18 @@ void VersusApp::startEncodeThread() {
         spdlog::info("[EncodeThread] Started");
 #ifdef __APPLE__
         platform::MacMediaActivity mediaActivity;
-        const auto sourceMode = lifecycleStateSnapshot().videoSourceMode;
-        platform::MacVideoClock videoClock;
         bool windowSuspended = false;
+#endif
+#if defined(__APPLE__) || defined(_WIN32)
+        const auto sourceMode = lifecycleStateSnapshot().videoSourceMode;
+        video::CaptureClock videoClock;
+#endif
+#ifdef _WIN32
+        // Spout often fills both capture slots while the encoder starts.
+        // Follow the sender phase so this delay does not persist for the session.
+        const bool followSpout = sourceMode == VideoSourceMode::Spout;
+#else
+        constexpr bool followSpout = false;
 #endif
         using Clock = std::chrono::steady_clock;
         video::detail::FrameWaiter frameWaiter;
@@ -9071,6 +9093,7 @@ void VersusApp::startEncodeThread() {
             auto scheduledFrameDue = nextFrameDue;
             std::chrono::nanoseconds phaseAdvance{};
             std::shared_ptr<const video::CapturedFrame> frame;
+            [[maybe_unused]] bool freshCapture = false;
             frameWaiter.waitUntil(scheduledFrameDue);
             {
                 std::unique_lock<std::mutex> lock(encodeNotifyMutex_);
@@ -9109,15 +9132,18 @@ void VersusApp::startEncodeThread() {
                     const auto mode = frameQueueMode_.load();
                     const auto now = outputFrameTimestamp100ns(Clock::now());
                     const auto interval100ns = frameInterval.count() / 100;
-                    // Chunkcast can absorb a pair of closely spaced captures. Skip
+                    const bool lowDelay = mode == FrameQueueMode::LowDelay ||
+                                          (mode == FrameQueueMode::Normal && followSpout && !externalOutput_.load());
+                    // Allow a pair of closely spaced captures. Skip
                     // the older one only if it is already well past its slot.
-                    if (mode == FrameQueueMode::LowDelay && pendingVideoFrames_.size() > 1 &&
+                    if (lowDelay && pendingVideoFrames_.size() > 1 &&
                         now - pendingVideoFrames_.front()->published100ns > interval100ns * 3 / 2) {
                         pendingVideoFrames_.pop_front();
                         videoFramesDropped_.fetch_add(1, std::memory_order_relaxed);
                     }
                     frame = std::move(pendingVideoFrames_.front());
                     pendingVideoFrames_.pop_front();
+                    freshCapture = true;
                     const auto age = now - frame->published100ns;
                     if (age >= 0 && age < 100000000) {
                         frameWaitUs_ += age / 10;
@@ -9127,9 +9153,9 @@ void VersusApp::startEncodeThread() {
                         // their existing clock, including after encoder stalls.
                         // Ignore isolated jitter. Leave a small capture margin
                         // so the next tick does not race the compositor.
-                        const bool lowDelay = mode == FrameQueueMode::LowDelay;
                         const auto margin = lowDelay ? interval100ns / 3 : 40000;
-                        if (mode != FrameQueueMode::Normal && age > margin && age < interval100ns * (lowDelay ? 2 : 1)) {
+                        if ((lowDelay || mode == FrameQueueMode::LatestOnly) &&
+                            age > margin && age < interval100ns * (lowDelay ? 2 : 1)) {
                             earlyFrames = std::min(earlyFrames + 1, 3);
                             if (earlyFrames == 3) phaseAdvance = std::min({frameInterval / 20,
                                 std::chrono::nanoseconds(1500000), std::chrono::nanoseconds((age - margin) * 100)});
@@ -9183,6 +9209,13 @@ void VersusApp::startEncodeThread() {
 #ifdef __APPLE__
             if (sourceMode == VideoSourceMode::Window || sourceMode == VideoSourceMode::Camera)
                 captureDelay100ns = videoClock.captureDelay100ns(outputTimestamp, frame->timestamp);
+#elif defined(_WIN32)
+            // WGC and Spout use the same monotonic clock as audio capture.
+            // Camera drivers may timestamp samples relative to stream start.
+            // A viewer can join on a cached picture. Its age says nothing
+            // about queue delay, even if the clock hasn't seen it before.
+            if (sourceMode == VideoSourceMode::Window || sourceMode == VideoSourceMode::Spout)
+                captureDelay100ns = videoClock.captureDelay100ns(outputTimestamp, freshCapture ? frame->timestamp : 0);
 #endif
             if (!encodeAndSendVideoFrame(
                     *frame,

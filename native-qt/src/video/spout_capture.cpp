@@ -217,6 +217,16 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
         auto nextSenderInfoPoll = nextCaptureDue;
         auto lastFreshFrame = nextCaptureDue;
         detail::FrameWaiter frameWaiter;
+        // A buffered OpenGL read maps an earlier frame while reporting the
+        // current sender counter. Read the current texture directly at up to
+        // 1080p60. Restore the SDK's buffering if readback is too expensive.
+        const auto directReadFits = [&] {
+            return uint64_t(impl_->senderWidth) * impl_->senderHeight <= 1920u * 1080u &&
+                   impl_->targetFps.load(std::memory_order_relaxed) <= 60;
+        };
+        bool directRead = receiver->GetBufferMode() && directReadFits();
+        if (directRead) receiver->SetBufferMode(false);
+        unsigned slowReads = 0;
         const std::string requestedSenderName = impl_->activeSenderName;
         struct SenderMetadata {
             std::string name;
@@ -366,6 +376,12 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 continue;
             }
 
+            if (directRead && (!directReadFits() || slowReads >= 6)) {
+                receiver->SetBufferMode(true);
+                directRead = false;
+                spdlog::info("[SpoutCapture] Restored buffered texture readback");
+            }
+            const auto readStart = std::chrono::steady_clock::now();
             const bool received = receiver &&
                 receiver->ReceiveImage(impl_->pixelBuffer.data(), GL_BGRA, false);
             if (!received) {
@@ -396,6 +412,12 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             }
             lastSenderFrame = senderFrame;
             lastFreshFrame = std::chrono::steady_clock::now();
+            if (directRead) {
+                // Direct readback holds the shared texture. Count intermittent
+                // stalls too, but let isolated spikes decay without switching.
+                if (lastFreshFrame - readStart > capturePeriod / 3) slowReads += 2;
+                else if (slowReads) --slowReads;
+            }
 
             CapturedFrame frame;
             frame.width = static_cast<int>(impl_->senderWidth);

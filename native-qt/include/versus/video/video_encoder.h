@@ -224,11 +224,14 @@ class VideoEncoder {
     // times. Supply that output clock separately from the opaque source token
     // and the capture timestamp. Mac x264 requires nonnegative, increasing
     // presentation times in 100 ns units. Backends with private CFR clocks retain them.
+    // Single-tier senders can accept a second complete packet when catching
+    // up with a delayed encoder. Send it immediately after the first, in order.
     bool encodeWithSourceTimestamp(const CapturedFrame &frame,
                                    EncodedPacket &packet,
                                    int64_t sourceTimestamp,
                                    int64_t presentationTimestamp,
-                                   bool allowInputBufferReuse = false);
+                                   bool allowInputBufferReuse = false,
+                                   EncodedPacket *nextPacket = nullptr);
     void setBitrate(int kbps);
     bool tryLiveBitrate(int kbps);
     void requestKeyframe();

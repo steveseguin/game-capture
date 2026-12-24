@@ -1890,10 +1890,11 @@ class VideoEncoder::Impl {
     bool encode(const CapturedFrame &input,
                 EncodedPacket &output,
                 int64_t sourceTimestamp,
-                bool allowInputBufferReuse = false) {
+                bool allowInputBufferReuse = false,
+                EncodedPacket *nextPacket = nullptr) {
         lastEncodeFailureKind_.store(EncodeFailureKind::None, std::memory_order_relaxed);
         if (usingExternalFfmpeg_) {
-            return encodeExternalFfmpegNvenc(input, output, sourceTimestamp);
+            return encodeExternalFfmpegNvenc(input, output, sourceTimestamp, nextPacket);
         }
 
         if (!initialized_ || !transform_) {
@@ -2470,6 +2471,8 @@ class VideoEncoder::Impl {
         externalUsingHardware_ = encoderName.find("_nvenc") != std::string::npos ||
                                  encoderName.find("_qsv") != std::string::npos ||
                                  encoderName.find("_amf") != std::string::npos;
+        externalLowDelayNvenc_ = (encoderName == "h264_nvenc" || encoderName == "hevc_nvenc") &&
+                                  config_.lowLatency && bFrames == 0 && config_.ffmpegOptions.empty();
         externalEncoderName_ = "FFmpeg " + encoderName;
         externalIvfHeaderParsed_ = false;
         externalInputIsNv12_ = true;
@@ -3614,7 +3617,9 @@ class VideoEncoder::Impl {
 
     bool encodeExternalFfmpegNvenc(const CapturedFrame &input,
                                    EncodedPacket &output,
-                                   int64_t sourceTimestamp) {
+                                   int64_t sourceTimestamp,
+                                   EncodedPacket *nextPacket) {
+        const auto started = std::chrono::steady_clock::now();
         if (!usingExternalFfmpeg_ || !externalStdInWrite_ || !externalStdOutRead_ || !externalProcess_) {
             lastEncodeFailureKind_.store(EncodeFailureKind::ProcessExited, std::memory_order_relaxed);
             return false;
@@ -3681,6 +3686,42 @@ class VideoEncoder::Impl {
             return false;
         }
         externalFramesSubmitted_++;
+
+        // Each Annex B packet closes at the next AUD. Let the first live
+        // input through immediately, then collect the previous complete
+        // picture as soon as the reader signals it. Include conversion in
+        // the budget and allow at most one extra packet after a late read.
+        // Prepared replacements must discard their priming frames and verify
+        // the first live keyframe before resuming normal packet collection.
+        const bool pipelined = nextPacket && externalLowDelayNvenc_ &&
+                               !externalWarmupInProgress_ && !handoverFirstLivePacket_;
+        if (pipelined && (externalFramesSubmitted_ == 1 || externalFirstPacketLogged_)) {
+            const auto deadline = started + std::chrono::microseconds(
+                std::min(8000, 500000 / std::max(1, config_.frameRate)));
+            std::unique_lock lock(externalIoMutex_);
+            auto collect = [&](EncodedPacket &packet) {
+                while (externalPendingOutputPts_.size() > 1) {
+                    if (popExternalPacket(packet)) return true;
+                    if (externalReaderFailed_ || externalWriterFailed_ || externalIoStopRequested_ ||
+                        std::chrono::steady_clock::now() >= deadline) break;
+                    const auto bytes = externalOutputBuffer_.size();
+                    externalIoCv_.wait_until(lock, deadline, [&] {
+                        return externalOutputBuffer_.size() != bytes || externalReaderFailed_ ||
+                            externalWriterFailed_ || externalIoStopRequested_;
+                    });
+                }
+                return false;
+            };
+            if (collect(output)) {
+                collect(*nextPacket);
+                return true;
+            }
+            if (!externalReaderFailed_ && !externalWriterFailed_ && !externalIoStopRequested_) {
+                lastEncodeFailureKind_.store(EncodeFailureKind::OutputPending, std::memory_order_relaxed);
+                return false;
+            }
+            // Use the existing worker failure and process recovery path below.
+        }
 
         int waitBudgetMs = std::max(10, (3000 / std::max(1, config_.frameRate)));
         // Hardware encoding and pipe IO already run asynchronously. Once the
@@ -3759,7 +3800,14 @@ class VideoEncoder::Impl {
             return false;
         }
 
-        lastEncodeFailureKind_.store(EncodeFailureKind::Timeout, std::memory_order_relaxed);
+        // A prepared replacement intentionally polls without waiting. Its
+        // first input needs another AUD and the second can still be in flight.
+        // Preserve timeout reporting if the promised keyframe never arrives.
+        const bool primingLiveOutput = handoverFirstLivePacket_ &&
+            externalFramesSubmitted_ <= handoverPrimingFrames_ + 2;
+        lastEncodeFailureKind_.store(pipelined || primingLiveOutput
+                                         ? EncodeFailureKind::OutputPending : EncodeFailureKind::Timeout,
+                                     std::memory_order_relaxed);
         return false;
     }
 
@@ -5082,6 +5130,7 @@ class VideoEncoder::Impl {
     bool externalWarmupInProgress_ = false;
     int handoverPrimingFrames_ = 0;
     bool handoverFirstLivePacket_ = false;
+    bool externalLowDelayNvenc_ = false;
     bool handoverPrefixKeyframeSeen_ = false;
     bool externalForceKeyframeRequested_ = false;
     bool externalFirstPacketLogged_ = false;
@@ -5456,7 +5505,9 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
                                              EncodedPacket &packet,
                                              int64_t sourceTimestamp,
                                              int64_t presentationTimestamp,
-                                             bool allowInputBufferReuse) {
+                                             bool allowInputBufferReuse,
+                                             EncodedPacket *nextPacket) {
+    if (nextPacket) *nextPacket = {};
     if (!initialized_) {
         return false;
     }
@@ -5471,7 +5522,7 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
     }
 #if defined(_WIN32) && !defined(VERSUS_HAS_FFMPEG)
     (void)presentationTimestamp;
-    bool ok = impl_->encode(*input, packet, sourceTimestamp, allowInputBufferReuse);
+    bool ok = impl_->encode(*input, packet, sourceTimestamp, allowInputBufferReuse, nextPacket);
 #elif defined(__APPLE__) || defined(__linux__)
     (void)allowInputBufferReuse;
     bool ok = impl_->encode(*input, packet, sourceTimestamp, presentationTimestamp);
@@ -5487,6 +5538,7 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
     }
     if (ok && packetCallback_) {
         packetCallback_(packet);
+        if (nextPacket && !nextPacket->data.empty()) packetCallback_(*nextPacket);
     }
     return ok;
 }

@@ -100,6 +100,42 @@ exports.render = () => {
   return renderer;
 };
 
+// Run in the receiver page with spout_test_sender --pattern=timestamp on
+// the same machine. Browser presentation callbacks can skip decoded frames.
+exports.watchTimestamps = () => {
+  const video = document.querySelector('video');
+  const canvas = document.createElement('canvas');
+  canvas.width = 320;
+  canvas.height = 80;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = false;
+  const result = window.frameTimes = { observations: 0, ages: [], repeated: 0, reversed: 0 };
+  let previous;
+  function read(now, metadata) {
+    video.requestVideoFrameCallback(read);
+    const w = video.videoWidth, h = video.videoHeight;
+    result.observations++;
+    ctx.drawImage(video, w / 4, 3 * h / 16, w / 2, h / 4, 0, 0, 320, 80);
+    const top = ctx.getImageData(0, 20, 320, 1).data;
+    const bottom = ctx.getImageData(0, 60, 320, 1).data;
+    let stamp = 0;
+    for (let bit = 0; bit < 16; ++bit) {
+      const pos = (10 + 20 * bit) * 4;
+      if (Math.abs(top[pos] - bottom[pos]) < 128) return;
+      if (bottom[pos] > top[pos]) stamp |= 1 << bit;
+    }
+    const display = Math.floor(performance.timeOrigin + metadata.expectedDisplayTime);
+    const age = (display - stamp) & 0xffff;
+    if (age >= 3000) return;
+    const source = display - age;
+    if (source === previous) result.repeated++;
+    if (source < previous) result.reversed++;
+    previous = source;
+    result.ages.push(age);
+  }
+  video.requestVideoFrameCallback(read);
+};
+
 exports.quality = async () => {
   const video = document.querySelector('video');
   const view = document.createElement('canvas');

@@ -4,6 +4,14 @@
 
 namespace versus::audio {
 
+// A queue overrun can be shorter than the jitter threshold. Account for
+// missing samples once, without advancing past the capture clock or
+// mistaking a late callback for more missing audio.
+constexpr int64_t advancePastDroppedAudio(int64_t next, int64_t capture, int64_t dropped) {
+    if (!next || dropped <= 0 || capture <= next) return next;
+    return dropped < capture - next ? next + dropped : capture;
+}
+
 // Duration of normalized 48 kHz PCM in 100-ns units. Carry the fractional
 // remainder across callbacks so callback size cannot change the clock rate.
 class SampleClockFraction {

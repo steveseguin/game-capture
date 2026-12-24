@@ -3,12 +3,12 @@
 #include <algorithm>
 #include <cstdint>
 
-namespace versus::platform {
+namespace versus::video {
 
-// ScreenCaptureKit and AVFoundation already timestamp images on the audio
-// capture clock. The output pacer can run a frame or more behind that clock.
+// Use only for sources timestamped on the audio capture clock.
+// The output pacer can run a frame or more behind that clock.
 // Track this delay without passing capture jitter or duplicate PTS to RTP.
-class MacVideoClock {
+class CaptureClock {
   public:
     int64_t captureDelay100ns(int64_t slot, int64_t capture) {
         const bool firstSlot = lastSlot_ == 0;
@@ -35,4 +35,4 @@ class MacVideoClock {
     int64_t lastSlot_ = 0, lastCapture_ = 0, delay_ = 0;
 };
 
-} // namespace versus::platform
+} // namespace versus::video

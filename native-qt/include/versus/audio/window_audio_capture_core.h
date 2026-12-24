@@ -64,6 +64,8 @@ struct StreamChunk {
     // Shared media-clock time of the first sample, in 100-ns units; zero if unavailable.
     // Windows uses QPC; Mac maps the CoreMedia host clock onto the shared clock.
     int64_t captureTime100ns = 0;
+    // Duration of known missing input immediately before this chunk.
+    int64_t droppedDuration100ns = 0;
 };
 
 enum class DefaultAudioEndpoint {

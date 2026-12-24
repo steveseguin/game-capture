@@ -24,6 +24,7 @@ class TestOpusEncoder : public QObject {
     void testPcmNetworkOrderAndChunkContinuity();
     void testPcmResamplingRejectsAliasing();
     void testPcmResumesAtCaptureTimestamp();
+    void testPcmSingleBlockDrops();
     void testRedHeadersAndMtu();
     void testRedBitrateLimitsDecode();
     void testSixChannelSeparation();
@@ -274,6 +275,25 @@ void TestOpusEncoder::testPcmResumesAtCaptureTimestamp() {
         QCOMPARE(packets[1].pts, int64_t(10050000));
         for (const auto &packet : packets) {
             for (uint8_t byte : packet.data) QCOMPARE(byte, uint8_t(0));
+        }
+    }
+}
+
+void TestOpusEncoder::testPcmSingleBlockDrops() {
+    for (int channels : {1, 2}) {
+        versus::audio::PcmEncoder encoder;
+        encoder.reset(channels);
+        std::vector<int64_t> timestamps;
+        auto receive = [&](const auto &packet) { timestamps.push_back(packet.pts); };
+        // Each iteration ends with 1 ms pending, then loses a 1 ms block.
+        // Old partial packets must not join the next continuous run.
+        for (int i = 0; i < 20; ++i) {
+            const int64_t start = 1000000 + i * 120000;
+            for (int j = 0; j < 11; ++j)
+                encoder.encode(std::vector<float>(48 * 2, 0), start + j * 10000, receive);
+            QCOMPARE(timestamps.size(), size_t((i + 1) * 2));
+            QCOMPARE(timestamps[2 * i], start);
+            QCOMPARE(timestamps[2 * i + 1], start + 50000);
         }
     }
 }

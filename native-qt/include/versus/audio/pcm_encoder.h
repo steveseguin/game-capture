@@ -26,7 +26,10 @@ class PcmEncoder {
         // Encoding pauses while there are no audio viewers, but the app's
         // capture clock keeps advancing. Do not bridge an old partial packet
         // or reuse its timestamp when viewers return.
-        if (frames_ && (pts > expectedInputPts_ + 10000 || pts < expectedInputPts_ - 10000)) {
+        // These are sample-clock timestamps. Only rounding can account for
+        // one tick of skew. Ignoring even a 1 ms ASIO gap here would leave
+        // every subsequent packet anchored to the missing samples.
+        if (frames_ && (pts > expectedInputPts_ + 1 || pts < expectedInputPts_ - 1)) {
             reset(channels_);
         }
         if (!frames_) startPts_ = pts;

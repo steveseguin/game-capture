@@ -1,7 +1,20 @@
 #include "versus/audio/sample_clock.h"
+#include "versus/audio/asio_callback_rate.h"
 #include <array>
 #include <cstdint>
 #include <iostream>
+
+using versus::audio::detail::asioQueueCapacity;
+static_assert(asioQueueCapacity(48000, 48) == 32);
+static_assert(asioQueueCapacity(48000, 64) == 32);
+static_assert(asioQueueCapacity(48000, 512) == 8);
+static_assert(asioQueueCapacity(384000, 1) == 64);
+using versus::audio::advancePastDroppedAudio;
+static_assert(advancePastDroppedAudio(1000000, 1270000, 250000) == 1250000);
+static_assert(advancePastDroppedAudio(1000000, 1240000, 250000) == 1240000);
+static_assert(advancePastDroppedAudio(1000000, 1270000, 0) == 1000000);
+static_assert(advancePastDroppedAudio(1000000, 990000, 250000) == 1000000);
+static_assert(advancePastDroppedAudio(0, 1270000, 250000) == 0);
 
 // Pulse startup corrected by 48 ms (below the normal reset threshold).
 using versus::audio::monitorBlockStart;

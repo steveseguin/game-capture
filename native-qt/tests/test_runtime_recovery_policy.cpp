@@ -2,7 +2,7 @@
 
 #include "versus/app/encoder_recovery_policy.h"
 #include "versus/app/remote_control_policy.h"
-#include "versus/platform/macos_video_clock.h"
+#include "versus/video/capture_clock.h"
 
 class TestRuntimeRecoveryPolicy : public QObject {
     Q_OBJECT
@@ -14,13 +14,45 @@ class TestRuntimeRecoveryPolicy : public QObject {
     void testOutputPacerTargetsSixtyFpsWithoutCatchupBursts();
     void testOutputPacerToleratesEncodeJitterButSkipsLongStalls();
     void testExpiredOutputSlotIsSkippedAfterReconfiguration();
-    void testMacCaptureDelayDoesNotAccumulateOnHeldFrames();
+    void testCaptureDelayDoesNotAccumulateOnHeldFrames();
+    void testQueueDrainPreservesVideoCadence();
+    void testSlowCaptureAfterStaleStartup();
     void testAnonymousViewerResolutionHintIsSilent();
     void testExplicitResolutionControlGetsAuthorizationFeedback();
 };
 
-void TestRuntimeRecoveryPolicy::testMacCaptureDelayDoesNotAccumulateOnHeldFrames() {
-    versus::platform::MacVideoClock clock;
+void TestRuntimeRecoveryPolicy::testQueueDrainPreservesVideoCadence() {
+    versus::video::CaptureClock clock;
+    constexpr int64_t start = 100000000, interval = 166667;
+    int64_t last = 0;
+    for (int i = 0; i < 300; ++i) {
+        const auto slot = start + interval * i;
+        const auto capture = slot - (i < 100 ? 320000 : 55000);
+        const auto pts = slot - clock.captureDelay100ns(slot, capture);
+        if (i) QVERIFY(std::abs(pts - last - interval) <= interval / 32);
+        if (i == 0 || i == 299) QVERIFY(std::abs(pts - capture) < 10);
+        last = pts;
+    }
+}
+
+void TestRuntimeRecoveryPolicy::testSlowCaptureAfterStaleStartup() {
+    versus::video::CaptureClock clock;
+    constexpr int64_t start = 100000000, interval = 166667;
+    QCOMPARE(clock.captureDelay100ns(start, start - 5000000), int64_t{0});
+    int64_t previous = 0;
+    for (int i = 1; i <= 400; ++i) {
+        const auto slot = start + interval * i;
+        const auto capture = slot - (i % 4) * interval - 50000;
+        const auto delay = clock.captureDelay100ns(slot, capture);
+        if (i % 4 && i > 1) QCOMPARE(delay, previous);
+        QVERIFY(std::abs(delay - previous) <= interval / 32);
+        previous = delay;
+    }
+    QVERIFY(std::abs(previous - 50000) < 10);
+}
+
+void TestRuntimeRecoveryPolicy::testCaptureDelayDoesNotAccumulateOnHeldFrames() {
+    versus::video::CaptureClock clock;
     constexpr int64_t start = 100000000, delay = 350000, interval = 333333;
     QCOMPARE(clock.captureDelay100ns(start, start - delay), delay);
     for (int i = 1; i <= 60; ++i)
