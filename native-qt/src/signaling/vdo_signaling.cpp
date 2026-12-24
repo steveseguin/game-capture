@@ -81,6 +81,10 @@ std::string sanitizeId(const std::string &value, size_t maxLen) {
     return out;
 }
 
+std::string publisherStreamId(const std::string &value) {
+    return sanitizeId(value, 64);
+}
+
 bool jsonBoolLike(const json &value, bool defaultValue) {
     if (value.is_boolean()) {
         return value.get<bool>();
@@ -1086,7 +1090,7 @@ bool VdoSignaling::joinRoom(const RoomConfig &config) {
 }
 
 bool VdoSignaling::publish(const std::string &streamId, const std::string &label) {
-    impl_->streamId = sanitizeId(streamId.empty() ? generateStreamId() : streamId, 64);
+    impl_->streamId = publisherStreamId(streamId);
     if (impl_->streamId.empty()) {
         impl_->streamId = generateStreamId();
     }
@@ -1122,15 +1126,14 @@ bool VdoSignaling::sendOffer(const SignalOffer &offer) {
     desc["type"] = "offer";
     desc["sdp"] = offer.sdp;
 
-    std::string streamIdToSend = offer.streamId.empty() ? impl_->streamId : offer.streamId;
-    if (!impl_->encryptionDisabled) {
-        streamIdToSend = impl_->hashedStreamId(streamIdToSend);
-    }
+    // Peers can still hold the user's original ID. Match the published
+    // stream and its viewer link before adding any password suffix.
+    const auto requested = publisherStreamId(offer.streamId);
 
     json msg;
     msg["UUID"] = offer.uuid;
     msg["session"] = offer.session;
-    msg["streamID"] = streamIdToSend;
+    msg["streamID"] = impl_->hashedStreamId(requested.empty() ? impl_->streamId : requested);
     if (impl_->encryptionDisabled) {
         spdlog::info("[Signaling] Sending offer WITHOUT encryption");
         msg["description"] = desc;

@@ -49,6 +49,7 @@ try {
   }
   const cold = await call('sources', { kind: 'spout', query: source, limit: 1 });
   assert.equal(cold.sources[0]?.id, source);
+  assert.equal(cold.chunkcast_fresh_frames, true);
   const options = { source: 'spout', sourceId: source, streamId: 'mcp_' + Date.now(),
     encoder: 'software', width: 640, height: 360, fps: 30, durationSeconds: 120 };
   const plan = await call('plan', options);

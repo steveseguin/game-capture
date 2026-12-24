@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import uuid
+import urllib.parse
 import urllib.request
 import winreg
 
@@ -454,8 +455,15 @@ def main():
             capture_event_start = len(events)
             named("goLiveButton").invoke()
             wait_for(lambda: status().startswith("LIVE"), selected_codec + " live", timeout=30)
+            # Use the advertised identity. VDO.Ninja treats a literal hyphen in
+            # a viewer URL differently from the normalized publisher ID.
+            wait_for(lambda: named("shareLinkLabel").window_text().startswith("https://vdo.ninja/"),
+                     "live share link")
+            link = urllib.parse.urlsplit(named("shareLinkLabel").window_text())
+            viewer_id = urllib.parse.parse_qs(link.query).get("view", [""])[0]
+            check(selected_codec + "-share-link-stream-id", viewer_id == stream_id.replace("-", "_"))
             viewer = subprocess.run(["node", str(Path(__file__).with_name("desktop-ui-viewer.js")),
-                                     stream_id, str(run_dir / selected_codec.replace(".", ""))],
+                                     viewer_id, str(run_dir / selected_codec.replace(".", ""))],
                                     capture_output=True, text=True, timeout=85,
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             print(viewer.stdout, flush=True)

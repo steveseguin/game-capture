@@ -308,6 +308,13 @@ std::size_t sentMessageCount() {
     return state->sentMessages.size();
 }
 
+std::string sentMessage(std::size_t index) {
+    const auto state = signaling_lifecycle_detail::latestSocket();
+    if (!state) return {};
+    std::lock_guard<std::mutex> lock(state->sentMutex);
+    return state->sentMessages.at(index);
+}
+
 bool socketIsOpen(std::size_t index) {
     const auto state = signaling_lifecycle_detail::socketAt(index);
     return state && state->open.load(std::memory_order_acquire);

@@ -17,6 +17,7 @@ void closeNextOpen();
 
 [[nodiscard]] std::size_t socketCount();
 [[nodiscard]] std::size_t sentMessageCount();
+[[nodiscard]] std::string sentMessage(std::size_t index);
 [[nodiscard]] bool socketIsOpen(std::size_t index);
 [[nodiscard]] bool latestSocketIsOpen();
 

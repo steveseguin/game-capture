@@ -230,6 +230,7 @@ register('sources', 'Find sources by name or executable without broadcasting. Us
 }, {
   ok: z.boolean(), kind: z.string(), total: z.number(), version: z.string().optional(), exact_source_id: z.boolean().optional(),
   chunkcast: z.boolean().optional(), chunkcast_extended_recovery: z.boolean().optional(),
+  chunkcast_fresh_frames: z.boolean().optional(),
   desktop_control: z.boolean().optional(),
   sources: z.array(z.looseObject({ id: z.string(), name: z.string(), processId: z.number().optional() }))
 });

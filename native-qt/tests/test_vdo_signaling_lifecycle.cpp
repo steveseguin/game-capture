@@ -351,6 +351,11 @@ int runSendSuccessControl() {
     if (rtc::signaling_lifecycle_test::sentMessageCount() != 2) {
         return failScenario(scenario, "successful-send-was-not-recorded");
     }
+    for (std::size_t i = 0; i < 2; ++i) {
+        if (rtc::signaling_lifecycle_test::sentMessage(i).find(R"("streamID":"stream_success")") == std::string::npos) {
+            return failScenario(scenario, "seed-and-offer-must-use-normalized-stream-id");
+        }
+    }
 
     signaling.disconnect();
     rtc::signaling_lifecycle_test::reset();
