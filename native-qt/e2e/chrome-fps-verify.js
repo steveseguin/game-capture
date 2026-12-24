@@ -3,6 +3,7 @@
 
 const fs = require('fs');
 const os = require('os');
+const { configurePublisherQt } = require('./publisher-qt');
 const path = require('path');
 const { spawn } = require('child_process');
 const { chromium } = require('playwright');
@@ -28,23 +29,6 @@ function detectPublisherBinary() {
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return '';
-}
-
-function detectQtPluginPath() {
-  const candidates = [
-    process.env.QT_PLUGIN_PATH,
-    'C:/vcpkg/installed/x64-windows/Qt6/plugins',
-    'C:/Users/Steve/code/obs-studio/.deps/obs-deps-qt6-2025-08-23-x64/plugins'
-  ].filter(Boolean);
-  for (const candidate of candidates) {
-    if (
-      fs.existsSync(path.join(candidate, 'platforms', 'qwindows.dll')) ||
-      fs.existsSync(path.join(candidate, 'platforms', 'qoffscreen.dll'))
-    ) {
       return candidate;
     }
   }
@@ -264,12 +248,7 @@ async function main() {
       `--window=${sourceTitle.toLowerCase()}`
     ];
     const pubEnv = { ...process.env };
-    const qtPluginPath = detectQtPluginPath();
-    if (qtPluginPath) {
-      pubEnv.QT_PLUGIN_PATH = qtPluginPath;
-      pubEnv.QT_QPA_PLATFORM = pubEnv.QT_QPA_PLATFORM ||
-        (fs.existsSync(path.join(qtPluginPath, 'platforms', 'qoffscreen.dll')) ? 'offscreen' : 'windows');
-    }
+    configurePublisherQt(pubEnv, publisherPath);
 
     publisher = spawn(publisherPath, pubArgs, {
       windowsHide: true,

@@ -3,6 +3,7 @@
 
 const fs = require('fs');
 const crypto = require('crypto');
+const { configurePublisherQt } = require('./publisher-qt');
 const path = require('path');
 const { spawn } = require('child_process');
 const { chromium, firefox } = require('playwright');
@@ -407,22 +408,6 @@ function negotiationRegressionState(publisher) {
       outputTail: output.split(/\r?\n/).slice(-100)
     }
   };
-}
-
-function detectQtPluginPath() {
-  const candidates = [
-    process.env.QT_PLUGIN_PATH,
-    'C:/vcpkg/installed/x64-windows/Qt6/plugins',
-    'C:/Users/Steve/code/obs-studio/.deps/obs-deps-qt6-2025-08-23-x64/plugins'
-  ].filter(Boolean);
-
-  for (const candidate of candidates) {
-    if (fs.existsSync(path.join(candidate, 'platforms', 'qwindows.dll')) ||
-        fs.existsSync(path.join(candidate, 'platforms', 'qoffscreen.dll'))) {
-      return candidate;
-    }
-  }
-  return '';
 }
 
 function sha256File(filePath) {
@@ -950,14 +935,7 @@ function spawnPublisher(config, exactArtifact = null) {
   }
 
   const env = { ...process.env };
-  const qtPluginPath = detectQtPluginPath();
-  if (qtPluginPath) {
-    env.QT_PLUGIN_PATH = qtPluginPath;
-  }
-  env.QT_QPA_PLATFORM = env.QT_QPA_PLATFORM ||
-    (qtPluginPath && fs.existsSync(path.join(qtPluginPath, 'platforms', 'qoffscreen.dll'))
-      ? 'offscreen'
-      : 'windows');
+  configurePublisherQt(env, command);
 
   const child = spawn(command, args, {
     cwd: path.dirname(command),
