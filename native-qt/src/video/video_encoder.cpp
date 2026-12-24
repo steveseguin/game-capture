@@ -1730,17 +1730,18 @@ class VideoEncoder::Impl {
                 spdlog::info(
                     "[VideoEncoder] Replacing warmed Media Foundation encoder '{}' before live input",
                     candidate.name);
+                bool warmupReleased = false;
                 const bool freshPipelineReady =
                     detail::prepareFreshMediaFoundationEncoderAfterWarmup({
-                        [this]() {
+                        [this, &warmupReleased]() {
                             initialized_ = false;
-                            resetCurrentTransform();
+                            warmupReleased = resetCurrentTransform();
                         },
                         [&]() {
-                            if (!shutdownCurrentActivation()) {
+                            if (!shutdownCurrentActivation() || !warmupReleased) {
                                 lastHr = E_FAIL;
                                 spdlog::warn(
-                                    "[VideoEncoder] Refusing warmed encoder '{}' because Activate shutdown failed",
+                                    "[VideoEncoder] Cannot start fresh encoder '{}' because warm-up shutdown was incomplete",
                                     candidate.name);
                                 return false;
                             }
@@ -2563,8 +2564,10 @@ class VideoEncoder::Impl {
             args.push_back("-zerolatency");
             args.push_back("1");
             // zeroReorderDelay does not disable FFmpeg's separate asynchronous
-            // output queue. Avoid holding extra frames in low-latency H.264.
-            if (config_.codec == VideoCodec::H264 && config_.lowLatency && bFrames == 0) {
+            // output queue. Both Annex B codecs need the following frame's
+            // delimiter as well. Keep the separate AV1/IVF path unchanged.
+            if ((config_.codec == VideoCodec::H264 || config_.codec == VideoCodec::H265) &&
+                config_.lowLatency && bFrames == 0) {
                 args.insert(args.end(), {"-delay", "0"});
             }
             args.push_back("-rc");
@@ -4606,12 +4609,15 @@ class VideoEncoder::Impl {
         return false;
     }
 
-    void resetCurrentTransform() {
+    bool resetCurrentTransform() {
+        bool released = true;
         if (codecApi_) {
             codecApi_->Release();
             codecApi_ = nullptr;
         }
         const bool wasAsyncMft = asyncMft_;
+        const bool nvidia = wasAsyncMft && config_.codec == VideoCodec::H264 &&
+                            matchesPreferredHardware(activeEncoderName(), HardwareEncoder::NVENC);
         asyncMft_ = false;
         if (transform_) {
             if (streamStarted_) {
@@ -4619,8 +4625,7 @@ class VideoEncoder::Impl {
                 // The last output can consume the final timestamp while a
                 // driver callback is still queued. Wait for DrainComplete
                 // even in that case, including single-input warm-up probes.
-                if (wasAsyncMft && eventGenerator_ &&
-                    config_.codec == VideoCodec::H264 && matchesPreferredHardware(activeEncoderName(), HardwareEncoder::NVENC)) {
+                if (nvidia && eventGenerator_) {
                     if (drainNvidiaOutput()) spdlog::debug("[VideoEncoder] NVIDIA MFT drained");
                     else spdlog::warn("[VideoEncoder] NVIDIA MFT drain incomplete, flushing remaining samples");
                 }
@@ -4636,22 +4641,38 @@ class VideoEncoder::Impl {
                 ComPtr<IMFShutdown> shutdown;
                 const HRESULT queryHr = transform_.As(&shutdown);
                 if (SUCCEEDED(queryHr) && shutdown) {
-                    const HRESULT shutdownHr = shutdown->Shutdown();
+                    // NVIDIA's activation does not implement DetachObject. Let
+                    // it own shutdown once, keeping the transform, events and
+                    // IMFShutdown alive until the driver reports completion.
+                    const bool viaActivation = nvidia && activeActivation_;
+                    const HRESULT shutdownHr = viaActivation
+                        ? activeActivation_->ShutdownObject() : shutdown->Shutdown();
+                    if (viaActivation) activeActivation_.Reset();
                     if (SUCCEEDED(shutdownHr)) {
-                        activeObjectExplicitlyShutdown_ = true;
+                        activeObjectExplicitlyShutdown_ = !viaActivation;
                         MFSHUTDOWN_STATUS status = MFSHUTDOWN_INITIATED;
                         const auto deadline = std::chrono::steady_clock::now() +
-                            std::chrono::milliseconds(250);
-                        while (shutdown->GetShutdownStatus(&status) == S_OK &&
+                            std::chrono::milliseconds(viaActivation ? 2000 : 250);
+                        HRESULT statusHr;
+                        while ((statusHr = shutdown->GetShutdownStatus(&status)) == S_OK &&
                                status != MFSHUTDOWN_COMPLETED &&
                                std::chrono::steady_clock::now() < deadline) {
                             std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         }
-                        if (status != MFSHUTDOWN_COMPLETED) {
-                            spdlog::warn("[VideoEncoder] Async MFT shutdown did not report completion before release");
+                        if (statusHr != S_OK) {
+                            spdlog::warn("[VideoEncoder] IMFShutdown::GetShutdownStatus failed hr=0x{:08x}",
+                                         static_cast<unsigned>(statusHr));
+                            if (viaActivation) released = false;
+                        } else if (status != MFSHUTDOWN_COMPLETED) {
+                            spdlog::warn("[VideoEncoder] Timed out waiting for async MFT shutdown");
+                            if (viaActivation) released = false;
+                        } else if (viaActivation) {
+                            spdlog::debug("[VideoEncoder] NVIDIA MFT activation shutdown complete");
                         }
                     } else {
-                        spdlog::warn("[VideoEncoder] IMFShutdown::Shutdown failed hr=0x{:08x}",
+                        if (viaActivation) released = false;
+                        spdlog::warn("[VideoEncoder] {} failed hr=0x{:08x}",
+                                     viaActivation ? "IMFActivate::ShutdownObject" : "IMFShutdown::Shutdown",
                                      static_cast<unsigned>(shutdownHr));
                     }
                 } else {
@@ -4670,6 +4691,7 @@ class VideoEncoder::Impl {
         resetRgbBuffers();
         mfPendingSourceTimestamps_.clear();
         streamStarted_ = false;
+        return released;
     }
 
     bool shutdownCurrentActivation() {
@@ -4682,10 +4704,7 @@ class VideoEncoder::Impl {
             ? activeActivation_->DetachObject()
             : activeActivation_->ShutdownObject();
         if (detachExplicitlyShutdownObject && hr == E_NOTIMPL) {
-            // DetachObject is optional. NVIDIA's H.264 activation object can
-            // return E_NOTIMPL even though its encoder initialized and encoded
-            // correctly. ShutdownObject still releases the activation object's
-            // retained reference before we request a clean live instance.
+            // Other async transforms may also omit the optional DetachObject.
             spdlog::info(
                 "[VideoEncoder] IMFActivate::DetachObject is not implemented; falling back to ShutdownObject");
             hr = activeActivation_->ShutdownObject();

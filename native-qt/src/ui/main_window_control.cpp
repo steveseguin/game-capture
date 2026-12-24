@@ -80,7 +80,7 @@ QJsonObject MainWindow::controlUi(const QJsonObject &action) {
     const auto value = action.value("value");
     if (key == "screenshot") {
         // Render only Game Capture, including its scrollable settings when offscreen.
-        auto *scroll = qobject_cast<QScrollArea *>(centralWidget());
+        auto *scroll = findChild<QScrollArea *>("mainScrollArea");
         auto *content = scroll ? scroll->widget() : centralWidget();
         auto image = content->grab();
         if (image.isNull()) return rejected("Game Capture could not render its window.");

@@ -58,6 +58,8 @@ For headless use, find the device ID with `--list-sources=audio-inputs`. Add `--
 
 ASIO input is experimental. It uses the [cwASIO](https://github.com/s13n/cwASIO/tree/a7f1080f3b38df6cd750ffc042f883a24d17ad5d) interface headers and supports little-endian 16-, 24- and 32-bit integer or 32-bit float inputs. Drivers registered for the computer or the current Windows user appear once per driver ID. A registered driver may be listed while its hardware is unplugged. If the meters stay dark, check the selected inputs in the driver's control panel. For example, ASIO4ALL can be listening to an unused Line In while Windows audio plays through Digital Output. When a running driver requests a reset or changes its rate or buffer size, Game Capture tries to reopen that same driver. Expect a brief audio interruption. If the driver stops delivering buffers without a reset, you’ll see a warning. Check the interface and restart capture if needed. An unavailable selected device stays off. The app does not substitute the default microphone.
 
+**ASIO rate warning in the next Windows build.** A driver can keep the meters moving while delivering too few audio samples. If preview or the live audio banner reports an unexpected rate, stop capture and close other apps using the interface. Set the buffer size and sample rate in the driver's control panel, then reopen preview and check the sound. The warning clears when the rate stabilizes. Game Capture leaves the driver's settings alone.
+
 **Scarlett Solo after driver installation.** If **ASIO - Focusrite USB ASIO** appears but reports `ASIO initialization failed`, stop any active recording and close apps using the interface. Unplug the Solo's USB cable, wait five seconds and reconnect it. Reselect the USB driver and start preview. On the Solo 3rd Gen, this brought up **Input 1** and **Input 2** at 48 kHz. If Windows still requests a restart, save your work before restarting. A quiet preamp can sometimes cross the −60 dB warning threshold. Use a known signal on each input to verify routing.
 
 ## Additional output destinations
@@ -159,6 +161,8 @@ Follow the [illustrated transparency guide](https://steveseguin.github.io/game-c
 Browser transparency requires **Game Capture 0.2.68+** and **VDO.Ninja v31.5+**. The guide includes screenshots, OBS settings, and troubleshooting. The OBS plugin's native mode remains available as an alternative.
 
 ### Codec compatibility and performance
+
+If **Go Live** crashes with H.264 and Auto or NVIDIA, open **Show advanced settings** and change **Encoder** to **FFmpeg NVENC (Advanced)**. This uses the NVIDIA GPU through FFmpeg and bypasses the Windows Media Foundation encoder. Include your GPU model and driver version in the issue. Share logs and crash dumps privately.
 
 The OBS plugin v1.1.68 native receiver supports H.264 and VP9. HEVC/AV1 encoding availability does not imply that this receiver can play them. Hardware codec support depends on the GPU and driver; check the selected encoder and runtime log instead of assuming a hardware path is active.
 

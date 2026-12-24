@@ -258,6 +258,8 @@ class MainWindow : public QMainWindow {
     QWidget *invalidField_ = nullptr;
 #ifdef __linux__
     bool statusIsError_ = false;
+#endif
+#if defined(__linux__) || defined(_WIN32)
     QLabel *audioCaptureWarningLabel_ = nullptr;
     void refreshAudioCaptureWarning();
 #endif

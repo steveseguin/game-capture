@@ -20,7 +20,7 @@ Auto is vendor neutral. Explicit NVIDIA, AMD, Intel or software selections remai
 | Backend | Default policy |
 |---|---|
 | Windows Media Foundation H.264 | Baseline, CBR, low-latency mode, explicit request for zero B-frames; software complexity 0 and 1-4 workers, at most half the logical CPUs |
-| FFmpeg NVIDIA | P4, low-latency tune, CBR, single pass, lookahead and adaptive quantization off; H.264 output queue delay 0 |
+| FFmpeg NVIDIA | P4, low-latency tune, CBR, single pass, lookahead and adaptive quantization off. Low-latency H.264 and H.265 with zero B-frames use `-delay 0` on Windows. |
 | FFmpeg AMD | Balanced quality, low-latency usage, CBR/HRD, async depth 1; H.264 zero B-frames, repeating headers and forced IDRs |
 | FFmpeg Intel | Veryfast, async depth 1, zero B-frames; H.264 lookahead off; retain dynamic D3D11 upload to avoid the previously observed memory growth |
 | User-supplied x264 | Veryfast + zerolatency, zero B-frames, 1-4 workers; filter workers 1 |

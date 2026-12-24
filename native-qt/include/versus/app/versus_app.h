@@ -221,10 +221,12 @@ class VersusApp {
 
     void setVideoConfig(const versus::video::EncoderConfig &config);
     void setAudioSourceMode(AudioSourceMode mode);
+#if defined(__linux__) || defined(_WIN32)
+    std::string audioCaptureWarning() const;
+#endif
 #ifdef __linux__
     void setAudioProcess(uint32_t processId, uint64_t processStartTime = 0);
     void setCommunicationsOutputDeviceId(const std::string &deviceId);
-    std::string audioCaptureWarning() const;
     bool microphoneIsPrimary() const;
     std::vector<versus::audio::AudioDeviceInfo> listAudioOutputDevices();
 #endif
@@ -973,10 +975,13 @@ class VersusApp {
     bool includeMicrophone_ = false;
     std::string microphoneDeviceId_;
     std::optional<audio::InputMap> microphoneMap_;
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     // Protected by lifecycleStateMutex_; retain each failed input independently
-    // until its capture generation stops or a new one starts.
-    std::string primaryAudioWarning_, microphoneAudioWarning_;
+    // until recovery or the end of the capture session.
+    std::string microphoneAudioWarning_;
+#endif
+#ifdef __linux__
+    std::string primaryAudioWarning_;
     bool microphoneIsPrimary_ = false;
     void setAudioCaptureWarning(const std::string &message, bool microphone);
     std::string communicationsOutputDeviceId_;

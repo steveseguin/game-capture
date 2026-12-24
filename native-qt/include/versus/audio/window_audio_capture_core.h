@@ -49,7 +49,10 @@ struct CaptureResult {
     std::vector<std::string> inputNames;
 };
 
-enum class InputState { Reopening, Reopened, Stalled, Resumed, Failed };
+enum class InputState { Reopening, Reopened, Stalled, Resumed, Failed, RateMismatch, RateRecovered };
+inline constexpr char AsioRateWarning[] =
+    "ASIO is delivering audio at an unexpected rate. Audio may break up. "
+    "Close other audio apps, check the buffer size and restart capture.";
 // Sent on the capture worker, outside the driver's real-time callback.
 // Reopened carries the new format and hardware input labels.
 using InputStatusCallback = std::function<void(InputState, const CaptureResult &)>;

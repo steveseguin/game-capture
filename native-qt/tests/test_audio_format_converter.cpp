@@ -10,11 +10,54 @@
 #include <vector>
 
 #include "versus/audio/audio_format_converter.h"
+#include "versus/audio/asio_callback_rate.h"
 
 class TestAudioFormatConverter : public QObject {
     Q_OBJECT
 
   private slots:
+    void testAsioCallbackRate() {
+        using Rate = versus::audio::detail::AsioCallbackRate;
+        using Change = Rate::Change;
+        Rate clock(48000, 48);
+        // Sequence gaps model a full worker queue. The driver itself is on time.
+        QCOMPARE(clock.observe(1, 0), Change::None);
+        QCOMPARE(clock.observe(2001, 20'000'000), Change::None);
+        // An isolated late batch followed by catch-up must not warn.
+        QCOMPARE(clock.observe(3501, 40'000'000), Change::None);
+        QCOMPARE(clock.observe(6001, 60'000'000), Change::None);
+        // A 64-frame clock with 48-frame buffers supplies just 75% of the audio.
+        QCOMPARE(clock.observe(7501, 80'000'000), Change::None);
+        QCOMPARE(clock.observe(9001, 100'000'000), Change::Mismatch);
+        QCOMPARE(clock.measured(), 750.);
+        QCOMPARE(clock.expected(), 1000.);
+        QCOMPARE(clock.observe(10501, 120'000'000), Change::None);
+        QCOMPARE(clock.observe(12351, 140'000'000), Change::None);
+        QCOMPARE(clock.observe(14351, 160'000'000), Change::Recovered);
+        QCOMPARE(clock.observe(16351, 180'000'000), Change::None);
+        // Reopening starts a fresh observation, including the opposite mismatch.
+        clock = Rate(48000, 64);
+        QCOMPARE(clock.observe(1, 0), Change::None);
+        QCOMPARE(clock.observe(2001, 20'000'000), Change::None);
+        QCOMPARE(clock.observe(4001, 40'000'000), Change::Mismatch);
+        QCOMPARE(clock.observe(5501, 60'000'000), Change::Recovered);
+    }
+    void testAsioSampleRateDisagreement() {
+        using Rate = versus::audio::detail::AsioCallbackRate;
+        using Change = Rate::Change;
+        for (int reported : {44100, 48000}) {
+            const int actual = reported == 44100 ? 48000 : 44100;
+            Rate clock(reported, 100);
+            QCOMPARE(clock.observe(1, 0), Change::None);
+            QCOMPARE(clock.observe(1 + actual / 50, 20'000'000), Change::None);
+            QCOMPARE(clock.observe(1 + actual / 25, 40'000'000), Change::Mismatch);
+            // A partial recovery (4% slow) stays inside the hysteresis band.
+            const auto sequence = 1 + actual / 25 + reported * 96 / 5000;
+            QCOMPARE(clock.observe(sequence, 60'000'000), Change::None);
+            QCOMPARE(clock.observe(sequence + reported / 50, 80'000'000), Change::Recovered);
+        }
+    }
+
     void testPcm16Conversion();
     void testPackedPcm24Conversion();
     void testPcm24In32BitContainerConversion();

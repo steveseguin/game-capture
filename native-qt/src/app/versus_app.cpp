@@ -1350,8 +1350,11 @@ void VersusApp::stopCapture() {
     {
         std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
         activeMicrophoneSourceName_ = "none";
+#if defined(__linux__) || defined(_WIN32)
+        microphoneAudioWarning_.clear();
+#endif
 #ifdef __linux__
-        primaryAudioWarning_.clear(); microphoneAudioWarning_.clear(); microphoneIsPrimary_ = false;
+        primaryAudioWarning_.clear(); microphoneIsPrimary_ = false;
 #endif
     }
     primaryAudioResampler_ = {};
@@ -1444,16 +1447,22 @@ void VersusApp::setAudioSourceMode(AudioSourceMode mode) {
     audioSourceMode_ = mode;
 }
 
+#if defined(__linux__) || defined(_WIN32)
+std::string VersusApp::audioCaptureWarning() const {
+    std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+#ifdef __linux__
+    if (!primaryAudioWarning_.empty()) {
+        if (microphoneAudioWarning_.empty() || microphoneAudioWarning_ == primaryAudioWarning_) return primaryAudioWarning_;
+        return primaryAudioWarning_ + "\n" + microphoneAudioWarning_;
+    }
+#endif
+    return microphoneAudioWarning_;
+}
+#endif
 #ifdef __linux__
 bool VersusApp::microphoneIsPrimary() const {
     std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
     return microphoneIsPrimary_;
-}
-std::string VersusApp::audioCaptureWarning() const {
-    std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
-    if (primaryAudioWarning_.empty()) return microphoneAudioWarning_;
-    if (microphoneAudioWarning_.empty() || microphoneAudioWarning_ == primaryAudioWarning_) return primaryAudioWarning_;
-    return primaryAudioWarning_ + "\n" + microphoneAudioWarning_;
 }
 void VersusApp::setAudioCaptureWarning(const std::string &message, bool microphone) {
     {
@@ -2632,9 +2641,11 @@ std::string VersusApp::buildDiagnosticsJson() const {
     }
     root["audio"] = {
         {"source_mode", audioSourceModeName(diagnosticsAudioSourceMode)},
+#if defined(__linux__) || defined(_WIN32)
+        {"capture_warning", audioCaptureWarning()},
+#endif
 #ifdef __linux__
         {"communications_output_device", lifecycleStateSnapshot().communicationsOutputDeviceId},
-        {"capture_warning", audioCaptureWarning()},
         {"microphone_is_primary", microphoneIsPrimary()},
 #endif
         {"include_microphone", diagnosticsIncludeMicrophone},
@@ -3114,10 +3125,13 @@ int VersusApp::refreshPeerTransportsForLocalControl() {
 }
 
 void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     {
         std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
-        primaryAudioWarning_.clear(); microphoneAudioWarning_.clear(); microphoneIsPrimary_ = false;
+        microphoneAudioWarning_.clear();
+#ifdef __linux__
+        primaryAudioWarning_.clear(); microphoneIsPrimary_ = false;
+#endif
     }
 #endif
     const LifecycleStateSnapshot lifecycleState = lifecycleStateSnapshot();
@@ -3180,6 +3194,15 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         return std::string("selected-microphone");
     };
 
+    const auto reportInputWarning = [this](const std::string &message) {
+#ifdef _WIN32
+        // Keep input warnings separate from LIVE, reconnect notices and output errors.
+        std::lock_guard<std::mutex> lock(lifecycleStateMutex_);
+        microphoneAudioWarning_ = message;
+#else
+        emitRuntimeEvent(message, false);
+#endif
+    };
     const auto startMicrophone = [&](const audio::WindowAudioCaptureCore::StreamCallback &callback,
                                      const char *role) {
         // Gate the microphone before either primary or additional routing, so
@@ -3194,8 +3217,8 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         const std::string requestedLabel = resolveMicrophoneLabel();
         audio::CaptureResult micResult;
         if (!microphoneDeviceId.empty()) {
-            auto onStatus = [this, map, setActiveMicrophoneSource](audio::InputState state,
-                                                                  const audio::CaptureResult &format) {
+            auto onStatus = [map, setActiveMicrophoneSource, reportInputWarning](
+                                audio::InputState state, const audio::CaptureResult &format) {
                 std::string message;
                 switch (state) {
                     case audio::InputState::Reopening:
@@ -3213,13 +3236,31 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                     case audio::InputState::Resumed:
                         message = "ASIO audio resumed.";
                         break;
+                    case audio::InputState::RateMismatch:
+                        message = audio::AsioRateWarning;
+                        break;
+                    case audio::InputState::RateRecovered:
+                        message = "ASIO callback rate recovered.";
+                        break;
                     case audio::InputState::Failed:
                         setActiveMicrophoneSource("none");
-                        message = "ASIO input could not reopen. Microphone audio is off. Reconnect and restart capture.";
+                        message = "ASIO input stopped. Microphone audio is off. Reconnect and restart capture.";
                         break;
                 }
-                spdlog::info("[Audio] {}", message);
-                emitRuntimeEvent(message, false);
+                const bool recovered = state == audio::InputState::Reopened ||
+                    state == audio::InputState::Resumed || state == audio::InputState::RateRecovered;
+                // Rate transitions are logged with measurements by the ASIO worker.
+                if (state != audio::InputState::RateMismatch && state != audio::InputState::RateRecovered) {
+                    if (recovered) spdlog::info("[Audio] {}", message);
+                    else spdlog::warn("[Audio] {}", message);
+                }
+#ifdef _WIN32
+                if (recovered) {
+                    message = map && *std::max_element(map->begin(), map->end()) > format.channels
+                        ? "Some routed inputs are unavailable. Their output channels will be silent." : "";
+                }
+#endif
+                reportInputWarning(message);
             };
             micResult = microphoneAudioCapture_.StartInputDeviceStreamCapture(
                 microphoneDeviceId, gatedCallback, std::move(onStatus));
@@ -3231,7 +3272,7 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                 // A saved device disappearing is not consent to capture another
                 // microphone. Keep video and other audio running, but never
                 // substitute the Windows default for an explicit selection.
-                emitRuntimeEvent("Selected microphone/input is unavailable. Microphone audio is off; reconnect it or select another input.", false);
+                reportInputWarning("Selected audio input is unavailable. Reconnect it or select another input.");
             } else {
                 setActiveMicrophoneSource(requestedLabel);
             }
@@ -3250,7 +3291,7 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                          micResult.channels,
                          micResult.usingProcessLoopback);
             if (map && *std::max_element(map->begin(), map->end()) > micResult.channels) {
-                emitRuntimeEvent("Some routed inputs are unavailable. Their output channels will be silent.", false);
+                reportInputWarning("Some routed inputs are unavailable. Their output channels will be silent.");
                 spdlog::warn("[Audio] Requested inputs beyond device channel count {} are silent", micResult.channels);
             }
             warnIfConverted(activeSource, micResult);
@@ -3260,7 +3301,9 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         spdlog::warn("[Audio] {} microphone capture failed: {}",
                      role,
                      micResult.error.empty() ? "unknown error" : micResult.error);
-#ifdef __linux__
+#ifdef _WIN32
+        if (microphoneDeviceId.empty()) reportInputWarning("Default microphone is unavailable. Microphone audio is off.");
+#elif defined(__linux__)
         setAudioCaptureWarning(micResult.error.empty() ? "Microphone capture failed." : micResult.error, true);
 #elif defined(__APPLE__)
         emitRuntimeEvent(micResult.error.empty() ? "Microphone capture failed." : micResult.error, false);

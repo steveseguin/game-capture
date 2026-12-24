@@ -1,4 +1,5 @@
 #include "asio_input.h"
+#include "versus/audio/asio_callback_rate.h"
 #include "versus/audio/audio_format_converter.h"
 
 #include <Windows.h>
@@ -45,6 +46,7 @@ struct Input {
     static constexpr unsigned capacity = 8;
     std::array<std::vector<float>, capacity> blocks;
     std::array<int64_t, capacity> firstSampleTime{};
+    std::array<uint64_t, capacity> callbackSequence{};
     std::vector<cwASIOBufferInfo> buffers;
     std::vector<AudioSampleFormat> formats;
     std::vector<float> plane;
@@ -79,6 +81,7 @@ struct Input {
         // Use the callback clock, so queueing behind the encoder does not
         // shift the A/V anchor. The driver's buffer contains past samples.
         const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        callbackSequence[next % capacity] = received;
         firstSampleTime[next % capacity] = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() / 100
             - int64_t(frames * 10000000.0 / rate);
         auto &samples = blocks[next % capacity];
@@ -169,6 +172,8 @@ struct Input {
         using Clock = std::chrono::steady_clock;
         auto lastBlock = Clock::now();
         const auto timeout = std::chrono::milliseconds(std::max(2000L, long(3000.0 * frames / rate)));
+        using Rate = detail::AsioCallbackRate;
+        Rate cadence(rate, frames);
         bool stalled = false;
         while (capturing && !invalidated) {
             MsgWaitForMultipleObjects(1, &ready, FALSE, 20, QS_ALLINPUT);
@@ -180,16 +185,29 @@ struct Input {
             unsigned next = read.load(std::memory_order_relaxed);
             if (next != written.load(std::memory_order_acquire)) {
                 lastBlock = Clock::now();
-                if (stalled && status) status(InputState::Resumed, {});
+                if (stalled && status) status(InputState::Resumed, format());
                 stalled = false;
             } else if (!stalled && Clock::now() - lastBlock > timeout && capturing && !invalidated) {
                 stalled = true;
+                cadence = Rate(rate, frames);
                 if (status) status(InputState::Stalled, {});
             }
             while (capturing && !invalidated && next != written.load(std::memory_order_acquire)) {
                 StreamChunk chunk{blocks[next % capacity], uint32_t(std::lround(rate)), uint32_t(buffers.size()),
                                   firstSampleTime[next % capacity]};
+                const auto sequence = callbackSequence[next % capacity];
                 read.store(++next, std::memory_order_release);
+                // A buffer-size disagreement is diagnostic only. Never read
+                // beyond the allocated block or repeatedly reset a live driver.
+                const auto change = cadence.observe(sequence, chunk.captureTime100ns);
+                if (change == Rate::Change::Mismatch) {
+                    spdlog::warn("[Audio] ASIO measured {:.1f} callbacks/s, expected {:.1f} ({} Hz, {} frames). {}",
+                                 cadence.measured(), cadence.expected(), rate, frames, AsioRateWarning);
+                    if (status) status(InputState::RateMismatch, {});
+                } else if (change == Rate::Change::Recovered) {
+                    spdlog::info("[Audio] ASIO callback rate recovered at {:.1f} callbacks/s", cadence.measured());
+                    if (status) status(InputState::RateRecovered, format());
+                }
                 callback(std::move(chunk));
             }
         }
@@ -270,7 +288,16 @@ CaptureResult startAsioInput(const std::string &id, WindowAudioCaptureCore::Stre
             }
         } catch (const std::exception &e) {
             if (!reported) started.set_value({.error = e.what()});
-            else spdlog::error("[Audio] ASIO capture stopped: {}", e.what());
+            else {
+                spdlog::error("[Audio] ASIO capture stopped: {}", e.what());
+                if (capturing && status) {
+                    try {
+                        status(InputState::Failed, {});
+                    } catch (...) {
+                        spdlog::error("[Audio] Could not report ASIO input failure");
+                    }
+                }
+            }
         }
         capturing = false;
         CoUninitialize();

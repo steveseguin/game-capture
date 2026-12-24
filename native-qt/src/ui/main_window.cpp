@@ -877,7 +877,7 @@ MainWindow::MainWindow(
                     core_->stopCapture();
                 }
                 isLive_ = false;
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
                 // Fatal cleanup clears the core's audio warnings after the
                 // status update above. Refresh before stopping the stats timer.
                 refreshAudioCaptureWarning();
@@ -2729,7 +2729,7 @@ void MainWindow::setupUI() {
     statusLabel_->setWordWrap(true);
     statusLabel_->setStyleSheet(QString("color: %1;").arg(COLOR_TEXT_DIM));
     layout->addWidget(statusLabel_);
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     audioCaptureWarningLabel_ = new QLabel(this);
     audioCaptureWarningLabel_->setObjectName("audioCaptureWarningLabel");
     audioCaptureWarningLabel_->setTextFormat(Qt::PlainText);
@@ -2986,7 +2986,7 @@ void MainWindow::setupUI() {
     scrollArea->setWidgetResizable(true);
     scrollArea->setFrameShape(QFrame::NoFrame);
     scrollArea->setWidget(content);
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     // Keep audio failures visible even while the operator scrolls settings or
     // connection status changes independently of capture health.
     auto *central = new QWidget(this);
@@ -4177,7 +4177,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                     QPointer<QWidget> target(blockerControl);
                     QTimer::singleShot(0, this, [this, target]() {
                         if (!target) return;
-                        if (auto *scroll = qobject_cast<QScrollArea *>(centralWidget())) scroll->ensureWidgetVisible(target);
+                        if (auto *scroll = findChild<QScrollArea *>("mainScrollArea")) scroll->ensureWidgetVisible(target);
                         target->setFocus(Qt::OtherFocusReason);
                     });
                 }
@@ -4801,13 +4801,15 @@ void MainWindow::updateGoLiveButton() {
     }
 }
 
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
 void MainWindow::refreshAudioCaptureWarning() {
+#ifdef __linux__
     if (retryAudioButton_) {
         const bool reconnecting = core_ && core_->audioReconnecting();
         retryAudioButton_->setEnabled(isLive_ && !startInProgress_ && !stopInProgress_ && !reconnecting);
         retryAudioButton_->setText(reconnecting ? "Reconnecting selected audio…" : "Reconnect selected audio");
     }
+#endif
     if (!audioCaptureWarningLabel_) return;
     const auto warning = core_ ? QString::fromStdString(core_->audioCaptureWarning()) : QString();
     const auto text = warning.isEmpty() ? QString() : "Audio: " + warning;
@@ -4834,7 +4836,7 @@ void MainWindow::showInputError(QWidget *field, const QString &message) {
 
 void MainWindow::updateStatus(const QString &text, const QString &statusClass) {
     invalidField_ = nullptr;
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     refreshAudioCaptureWarning();
 #endif
     if (!statusLabel_) {
@@ -4895,7 +4897,7 @@ void MainWindow::onTrayIconActivated(QSystemTrayIcon::ActivationReason reason) {
 }
 
 void MainWindow::onStatsTimer() {
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     refreshAudioCaptureWarning();
 #endif
 #ifdef __APPLE__
@@ -5225,7 +5227,9 @@ void MainWindow::editInputRouting() {
     QString format;
     QElapsedTimer lastSignal;
     bool waiting = false;
+    bool rateMismatch = false;
     auto applyFormat = [&](const audio::CaptureResult &result) {
+        rateMismatch = false;
         inputNames = result.inputNames;
         for (size_t i = 0; i < inputs.size(); ++i) showName(i);
         format = QString("%1 inputs at %2 Hz. Unavailable inputs are silent.")
@@ -5247,10 +5251,10 @@ void MainWindow::editInputRouting() {
             std::lock_guard lock(statusMutex);
             if (pending) {
                 const auto &[state, result] = *pending;
-                if (state == audio::InputState::Reopened) applyFormat(result);
-                else if (state == audio::InputState::Resumed) {
-                    waiting = false;
-                    lastSignal.restart();
+                if (state == audio::InputState::Reopened || state == audio::InputState::Resumed) {
+                    applyFormat(result);
+                } else if (state == audio::InputState::RateMismatch || state == audio::InputState::RateRecovered) {
+                    rateMismatch = state == audio::InputState::RateMismatch;
                 } else {
                     waiting = true;
                     status->setText(state == audio::InputState::Reopening
@@ -5271,7 +5275,8 @@ void MainWindow::editInputRouting() {
             levels[i]->setValue(int(60 + 20 * std::log10(std::clamp(peak, .001f, 1.f))));
         }
         if (asio && !waiting) {
-            status->setText(!selected ? tr("All output slots are set to None.")
+            status->setText(rateMismatch ? QString::fromUtf8(audio::AsioRateWarning)
+                : !selected ? tr("All output slots are set to None.")
                 : lastSignal.elapsed() >= 3000
                     ? tr("No signal above −60 dB on the selected inputs. Check driver routing, cables and gain.")
                     : format);

@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name] [--hevc]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -20,11 +20,14 @@ console.log(output);
 const title = 'CaptureLoopback' + randomUUID().slice(0, 8);
 
 const motion = process.argv.includes('--motion');
+const spout = process.argv.find(arg => arg.startsWith('--spout-sender='));
+if (spout) assert(!motion && spout.slice('--spout-sender='.length).trim(), 'Use a named Spout source or --motion');
+const hevc = process.argv.includes('--hevc');
 const scene = require('./windows-nvidia-motion');
 const quantile = (a, f) => a.slice().sort((a,b) => a-b)[Math.floor((a.length - 1) * f)];
 
 async function run(browser, index, source, renderer) {
-  const encoder = index % 2 ? 'nvenc' : 'auto';
+  const encoder = hevc ? 'ffmpeg_nvenc' : index % 2 ? 'nvenc' : 'auto';
   const directory = path.join(output, String(index));
   fs.mkdirSync(directory);
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -40,9 +43,10 @@ async function run(browser, index, source, renderer) {
   const uuid = 'localreceiver';
   const log = fs.openSync(path.join(directory, 'publisher.log'), 'w');
   const trace = path.join(directory, 'frames.csv');
-  const app = spawn(publisher, ['--headless', '--window=' + title, '--source=window', '--audio-source=none',
+  const input = spout ? [spout, '--source=spout'] : ['--window=' + title, '--source=window'];
+  const app = spawn(publisher, ['--headless', ...input, '--audio-source=none',
     '--resolution=1920x1080', '--fps=60', '--bitrate-kbps=12000', '--video-encoder=' + encoder,
-    '--video-codec=h264', '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
+    '--video-codec=' + (hevc ? 'h265' : 'h264'), '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
     '--password=false', '--ice-mode=host', '--duration-ms=' + (+seconds * 1000 + 5500)],
     { cwd: path.dirname(publisher), windowsHide: true, stdio: ['ignore', log, log],
       env: { ...process.env, LOCALAPPDATA: directory, VERSUS_FRAME_TRACE: trace, GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING: '1' } });
@@ -103,29 +107,39 @@ async function run(browser, index, source, renderer) {
       return page.evaluate(async () => (await readStats())?.framesDecoded > 30);
     });
     const quality = motion ? await page.evaluate(scene.quality) : {};
-    const start = await source.evaluate(() => window.presentations);
+    const start = motion && await source.evaluate(() => window.presentations);
     const before = await page.evaluate(() => readStats());
     await wait(+seconds * 1000);
     const after = await page.evaluate(() => readStats());
-    const end = await source.evaluate(() => window.presentations);
+    const end = motion && await source.evaluate(() => window.presentations);
+    const codec = await page.evaluate(async id => (await pc.getStats()).get(id)?.mimeType, after.codecId);
     const fps = (after.framesDecoded - before.framesDecoded) * 1000 / (after.timestamp - before.timestamp);
     assert.equal(await closed, 0, 'Publisher failed during streaming or shutdown');
     const logs = fs.readFileSync(path.join(directory, 'publisher.log'), 'utf8');
     const active = logs.match(/Video encoder selected .*active='([^']+)'/)?.[1];
     const rows = fs.readFileSync(trace, 'utf8').trim().split(/\r?\n/).map(line => line.split(','));
     const submits = rows.filter(row => row[0] === 'submit');
+    // A constant-rate output can repeat the last captured image indefinitely.
+    // Count input timestamps independently of the browser's decode rate.
+    const fresh = new Set(submits.map(row => row[2]).filter(t => Number(t) > 0));
+    const duration = (Number(submits.at(-1)?.[1]) - Number(submits[0]?.[1])) / 1e7;
+    const freshFps = duration > 0 ? Math.max(0, fresh.size - 1) / duration : 0;
     const packets = new Set(rows.filter(row => row[0] === 'packet').map(row => row[3]));
-    const missing = submits.slice(0, -3).filter(row => !packets.has(row[3])).length;
+    let tail = 0;
+    while (tail < 3 && tail < submits.length && !packets.has(submits.at(-1-tail)[3])) ++tail;
+    const missing = submits.filter(row => !packets.has(row[3])).length - tail;
     const starts = new Map(submits.map(row => [row[3], Number(row[1])]));
     const delays = rows.filter(r => r[0] === 'packet' && starts.has(r[3]))
       .map(r => (Number(r[1]) - starts.get(r[3])) / 10000);
-    const stats = { index, encoder, active, fps,
+    const stats = { index, encoder, active, codec, source: spout ? 'spout' : 'window', fps, freshFps, tail,
+      warmupFrame: Number(logs.match(/Warm-up probe produced encoded data on frame (\d+)/)?.[1]),
       submitToPacketP50: quantile(delays, .5), submitToPacketP95: quantile(delays, .95),
       ...(motion ? { renderer, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp),
         cpuMean: usage.reduce((s,v) => s+v,0) / usage.length, ...quality } : {}), width: after.frameWidth, height: after.frameHeight,
       packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing,
       inputFormat: logs.match(/Input type set: (\w+)/)?.[1],
       drains: (logs.match(/NVIDIA MFT drained/g) || []).length,
+      shutdowns: (logs.match(/NVIDIA MFT activation shutdown complete/g) || []).length,
       incompleteDrains: (logs.match(/NVIDIA MFT drain incomplete/g) || []).length,
       backpressure: logs.includes('[MFEncoder] Async input backpressure') };
     console.log(stats);
@@ -133,18 +147,27 @@ async function run(browser, index, source, renderer) {
     if (motion) {
       assert(usage.length && Number.isFinite(stats.cpuMean), 'Missing publisher CPU samples');
       assert(stats.swatchMaxError < 36, 'Check decoded color patches');
-      assert(stats.sourceFps >= 50, 'Source too slow');
     }
     assert.equal(stats.width, 1920);
     assert.equal(stats.height, 1080);
-    assert(active === 'NVIDIA H.264 Encoder MFT' && logs.includes("Async MFT mode enabled for 'NVIDIA H.264 Encoder MFT'"),
-      'NVIDIA MFT unavailable or fell back to another encoder');
+    assert.equal(codec?.toLowerCase(), hevc ? 'video/h265' : 'video/h264', 'Unexpected receiver codec');
+    if (hevc) {
+      assert.equal(active, 'FFmpeg hevc_nvenc');
+      assert(stats.warmupFrame <= 3, 'HEVC warm-up queued extra frames');
+      assert(stats.submitToPacketP50 < 50, 'HEVC median delay reached three frames at 60 fps');
+    } else {
+      assert(active === 'NVIDIA H.264 Encoder MFT' && logs.includes("Async MFT mode enabled for 'NVIDIA H.264 Encoder MFT'"),
+        'NVIDIA MFT unavailable or fell back to another encoder');
+      assert.equal(stats.incompleteDrains, 0, 'NVIDIA drain timed out');
+      assert.equal(stats.drains, 2, 'Expected complete drains at warm-up and shutdown');
+      assert.equal(stats.shutdowns, 2, 'Expected two completed NVIDIA activation shutdowns');
+    }
     assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
-    assert.equal(stats.incompleteDrains, 0, 'NVIDIA drain timed out');
-    assert.equal(stats.drains, 2, 'Expected complete drains at warm-up and shutdown');
     assert.equal(stats.backpressure, false, 'Encoder refused input');
     assert.equal(missing, 0, 'Unmatched video submission before teardown');
     assert(submits.length > 60 && fps >= 58, 'Check frame cadence');
+    if (motion) assert(stats.sourceFps >= 50, 'Source too slow');
+    if (motion || spout) assert(freshFps >= 50, 'Too few distinct captures for the motion benchmark');
   } finally {
     clearTimeout(timeout);
     monitor?.kill();
@@ -157,15 +180,15 @@ async function run(browser, index, source, renderer) {
 }
 
 (async () => {
-  const source = await chromium.launch({ channel: motion ? 'chromium' : 'chrome', headless: false,
+  const source = spout ? null : await chromium.launch({ channel: motion ? 'chromium' : 'chrome', headless: false,
     args: ['--window-size=960,600', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
       '--disable-backgrounding-occluded-windows'] });
   let browser;
   try {
-    const page = await source.newPage({ viewport: motion ? { width: 1280, height: 720 } : { width: 960, height: 540 } });
-    await page.setContent('<title>' + title + '</title><canvas width="960" height="540"></canvas>');
+    const page = await source?.newPage({ viewport: motion ? { width: 1280, height: 720 } : { width: 960, height: 540 } });
+    await page?.setContent('<title>' + title + '</title><canvas width="960" height="540"></canvas>');
     const renderer = motion ? await page.evaluate(scene.render) : null;
-    if (!motion) await page.evaluate(() => {
+    if (!motion) await page?.evaluate(() => {
       const ctx = document.querySelector('canvas').getContext('2d');
       function draw(t) {
         ctx.fillStyle = '#142846'; ctx.fillRect(0, 0, 960, 540);
@@ -182,6 +205,6 @@ async function run(browser, index, source, renderer) {
     }
   } finally {
     await browser?.close();
-    await source.close();
+    await source?.close();
   }
 })().catch(e => { console.error(e); process.exitCode = 1; });
