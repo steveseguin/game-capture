@@ -136,7 +136,10 @@ exports.watchTimestamps = () => {
   video.requestVideoFrameCallback(read);
 };
 
-exports.quality = async () => {
+exports.quality = async (colorBars = false) => {
+  // spout_test_sender draws eight RGB bars across the top eighth.
+  const bars = [[180,60,60], [60,180,60], [60,60,180], [180,180,60],
+    [60,180,180], [180,60,180], [128,128,128], [240,240,240]];
   const video = document.querySelector('video');
   const view = document.createElement('canvas');
   view.width = 1920;
@@ -147,9 +150,11 @@ exports.quality = async () => {
     await new Promise(r => setTimeout(r, 120));
     ctx.drawImage(video, 0, 0);
     for (let i = 0; i < 8; ++i) {
-      const data = ctx.getImageData(540 + i * 120, 544, 1, 1).data;
+      const data = colorBars ? ctx.getImageData(120 + i * 240, 67, 1, 1).data
+        : ctx.getImageData(540 + i * 120, 544, 1, 1).data;
       for (let ch = 0; ch < 3; ++ch) {
-        const delta = Math.abs(data[ch] - (i & (1 << ch) ? 229.5 : 25.5));
+        const expected = colorBars ? bars[i][ch] : (i & (1 << ch) ? 229.5 : 25.5);
+        const delta = Math.abs(data[ch] - expected);
         total += delta;
         worst = Math.max(worst, delta);
       }

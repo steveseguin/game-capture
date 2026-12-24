@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name [--timestamps]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--fps=30|60] [--profile-cpu]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--fps=30|60] [--profile-cpu]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -22,6 +22,8 @@ const title = 'CaptureLoopback' + randomUUID().slice(0, 8);
 const motion = process.argv.includes('--motion');
 const spout = process.argv.find(arg => arg.startsWith('--spout-sender='));
 const timestamps = process.argv.includes('--timestamps');
+const colorBars = process.argv.includes('--color-bars');
+if (colorBars) assert(spout && !timestamps, 'Color bars require a local Spout sender with --pattern=color-bars');
 const profileCpu = motion || process.argv.includes('--profile-cpu');
 if (timestamps) assert(spout, 'Timestamps require a local Spout sender with --pattern=timestamp');
 if (spout) assert(!motion && spout.slice('--spout-sender='.length).trim(), 'Use a named Spout source or --motion');
@@ -119,7 +121,7 @@ async function run(browser, index, source, renderer) {
       while (sent < local.length) send({ candidate: local[sent++] });
       return page.evaluate(async () => (await readStats())?.framesDecoded > 30);
     });
-    const quality = motion ? await page.evaluate(scene.quality) : {};
+    const quality = motion || colorBars ? await page.evaluate(scene.quality, colorBars) : {};
     if (timestamps) await page.evaluate(scene.watchTimestamps);
     const start = motion && await source.evaluate(() => window.presentations);
     const before = await page.evaluate(() => readStats());
@@ -153,8 +155,22 @@ async function run(browser, index, source, renderer) {
     while (tail < 3 && tail < submits.length && !packets.has(submits.at(-1-tail)[3])) ++tail;
     const missing = submits.filter(row => !packets.has(row[3])).length - tail;
     const starts = new Map(submits.map(row => [row[3], Number(row[1])]));
-    const delays = rows.filter(r => r[0] === 'packet' && starts.has(r[3]))
-      .map(r => (Number(r[1]) - starts.get(r[3])) / 10000);
+    // A slow keyframe can leave later pictures one submission behind
+    // even when the receiver continues to report full frame rate.
+    const keyframes = new Set(rows.filter(r => r[0] === 'keyframe').map(r => r[3]));
+    const delays = [], keyDelays = [], interDelays = [];
+    // Include the current input. A depth of one means no earlier
+    // picture is outstanding at submission.
+    const pendingAtSubmit = [];
+    let pending = 0;
+    for (const [stage, now, , pts] of rows) {
+      if (stage === 'submit') pendingAtSubmit.push(++pending);
+      if (stage !== 'packet' || !starts.has(pts)) continue;
+      --pending;
+      const elapsed = (Number(now) - starts.get(pts)) / 10000;
+      delays.push(elapsed);
+      (keyframes.has(pts) ? keyDelays : interDelays).push(elapsed);
+    }
     // Distinguish repeated textures from cached submissions and repeats
     // first observed downstream. The local 16-bit wall clock wraps every 65 s.
     const stamps = stage => rows.filter(row => row[0] === stage && Number(row[4]) >= 0).map(row => row[4]);
@@ -172,9 +188,14 @@ async function run(browser, index, source, renderer) {
       publishToSubmitP50: quantile(toSubmit, .5), publishToSubmitP95: quantile(toSubmit, .95),
       captureToSubmitP50: quantile(captureAge, .5), captureToSubmitP95: quantile(captureAge, .95),
       captureToPtsAbsP50: quantile(timestampError, .5), captureToPtsAbsP95: quantile(timestampError, .95),
+      maxPending: quantile(pendingAtSubmit, 1), pendingAtSubmitP95: quantile(pendingAtSubmit, .95),
+      keyframes: keyDelays.length, keyframeToPacketP50: quantile(keyDelays, .5),
+      keyframeToPacketMax: quantile(keyDelays, 1),
+      interFrameToPacketP50: quantile(interDelays, .5),
       submitToPacketP50: quantile(delays, .5), submitToPacketP95: quantile(delays, .95),
       submitToPacketP99: quantile(delays, .99), receiverDropped: after.framesDropped - before.framesDropped,
-      ...(motion && { renderer, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp), ...quality }),
+      ...quality,
+      ...(motion && { renderer, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp) }),
       ...(profileCpu && { cpuMean: usage.reduce((s,v) => s+v,0) / usage.length }),
       ...(spout && { bufferedReadback: /Using (buffered texture|DX11 staging) readback/.test(logs) }),
       width: after.frameWidth, height: after.frameHeight,
@@ -194,7 +215,7 @@ async function run(browser, index, source, renderer) {
       assert(timing.repeated < timing.ages.length * .1, 'Too many repeated source timestamps');
     }
     if (profileCpu) assert(usage.length && Number.isFinite(stats.cpuMean), 'Missing publisher CPU samples');
-    if (motion) assert(stats.swatchMaxError < 36, 'Check decoded color patches');
+    if (motion || colorBars) assert(stats.swatchMaxError < 36, 'Check decoded color patches');
     assert.equal(stats.width, 1920);
     assert.equal(stats.height, 1080);
     assert.equal(codec?.toLowerCase(), 'video/' + videoCodec, 'Unexpected receiver codec');

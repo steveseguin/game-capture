@@ -1,10 +1,12 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -90,7 +92,6 @@ void writeVp9Keyframe(std::ostream &output, uint64_t timestamp) {
     output.write(
         reinterpret_cast<const char *>(payload.data()),
         static_cast<std::streamsize>(payload.size()));
-    output.flush();
 }
 
 }  // namespace
@@ -111,7 +112,8 @@ int main(int argc, char **argv) {
         return 20;
     }
     const int launchCount = incrementLaunchCount(stateEnvironment);
-    const bool parkOutput = launchCount == 2;
+    const bool holdOne = launchCount == 2 && std::getenv("VERSUS_FFMPEG_STALL_ONE_FRAME");
+    const bool parkOutput = launchCount == 2 && !holdOne;
 
     int width = 64;
     int height = 64;
@@ -136,6 +138,7 @@ int main(int argc, char **argv) {
 
     std::vector<char> frame(frameBytes);
     bool headerWritten = false;
+    bool held = false;
     uint64_t timestamp = 0;
     while (std::cin.read(frame.data(), static_cast<std::streamsize>(frame.size()))) {
         if (parkOutput) {
@@ -145,7 +148,20 @@ int main(int argc, char **argv) {
             writeIvfHeader(std::cout, width, height);
             headerWritten = true;
         }
+        if (holdOne && timestamp == 1) {
+            // Keep the second picture until the third arrives. This makes
+            // a delayed packet deterministic without relying on sleep timing.
+            if (!held) {
+                held = true;
+                continue;
+            }
+            // Model a CPU that misses one 60 Hz slot but is within the
+            // normal VP9 wait. Deliver the pair together.
+            std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            writeVp9Keyframe(std::cout, timestamp++);
+        }
         writeVp9Keyframe(std::cout, timestamp++);
+        std::cout.flush();
     }
     return 0;
 }

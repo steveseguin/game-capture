@@ -155,6 +155,7 @@ class TestSpoutCapture : public QObject {
     void testBundledFfmpegHelpSurfaceIsCoveredByProtectedPolicy();
     void testOrdinaryVp9UsesPredictionAndRecoversOnRequest();
     void testProtectedVp9RuntimeContractUsesLivePackets();
+    void testSoftwareIvfDrainsDelayedPictureInOrder();
     void testExternalFfmpegStallRestartsOnceAndDropsPreRestartIdentity();
     void testReadbackReuseFollowsLastReader();
     void testReceivesBgraAlphaFrames();
@@ -419,6 +420,50 @@ void TestSpoutCapture::testProtectedVp9RuntimeContractUsesLivePackets() {
     QVERIFY(!encoder.guaranteesEveryFrameKeyframe());
 }
 
+void TestSpoutCapture::testSoftwareIvfDrainsDelayedPictureInOrder() {
+    using namespace versus::video;
+    QTemporaryDir directory;
+    QVERIFY(directory.isValid());
+    ScopedEnvironmentValue state("VERSUS_FFMPEG_STALL_STATE_PATH",
+                                directory.filePath("launch-count.txt").toUtf8());
+    ScopedEnvironmentValue hold("VERSUS_FFMPEG_STALL_ONE_FRAME", QByteArray("1"));
+
+    EncoderConfig config;
+    config.width = config.height = 64;
+    config.frameRate = 60;
+    config.codec = VideoCodec::VP9;
+    config.preferredHardware = HardwareEncoder::None;
+    config.ffmpegPath = QDir(QCoreApplication::applicationDirPath())
+                            .filePath("ffmpeg_encoder_stall_helper.exe").toStdString();
+    VideoEncoder encoder;
+    QVERIFY(encoder.initialize(config));
+    QVERIFY(encoder.activeInputFormatName() == "I420");
+
+    CapturedFrame frame;
+    frame.width = frame.height = 64;
+    frame.stride = frame.width * 4;
+    frame.format = CapturedFrame::Format::BGRA;
+    frame.data.assign(frame.stride * frame.height, 0xff);
+    EncodedPacket first, next;
+    auto submit = [&](int64_t id) {
+        frame.timestamp = 10000000 + id * 166667;
+        first = {};
+        return encoder.encodeWithSourceTimestamp(frame, first, id, frame.timestamp, false, &next);
+    };
+    QVERIFY(submit(1));
+    QCOMPARE(first.sourceTimestamp, int64_t{1});
+    QVERIFY(next.data.empty());
+    QVERIFY(!submit(2));
+    QCOMPARE(encoder.lastEncodeFailureKind(), EncodeFailureKind::OutputPending);
+    QVERIFY(submit(3));
+    QCOMPARE(first.sourceTimestamp, int64_t{2});
+    QCOMPARE(next.sourceTimestamp, int64_t{3});
+    QVERIFY(!next.data.empty());
+    QVERIFY(submit(4));
+    QCOMPARE(first.sourceTimestamp, int64_t{4});
+    QVERIFY(next.data.empty());
+}
+
 void TestSpoutCapture::testExternalFfmpegStallRestartsOnceAndDropsPreRestartIdentity() {
     const QString helperPath =
         QDir(QCoreApplication::applicationDirPath()).filePath("ffmpeg_encoder_stall_helper.exe");
@@ -445,6 +490,7 @@ void TestSpoutCapture::testExternalFfmpegStallRestartsOnceAndDropsPreRestartIden
     config.ffmpegOptions = "-threads 1";
     QVERIFY2(encoder.initialize(config),
              "Deterministic FFmpeg boundary helper failed production initialization");
+    QVERIFY(encoder.activeInputFormatName() == "NV12");
     QCOMPARE(readLaunchCount(statePath), 2);  // probe pipeline + clean live pipeline
 
     versus::video::CapturedFrame frame;

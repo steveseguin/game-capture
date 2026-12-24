@@ -1565,10 +1565,11 @@ class VideoEncoder::Impl {
     std::string activeCodecName() const { return videoCodecName(activeCodec()); }
     std::string activeInputFormatName() const {
         if (usingExternalFfmpeg_) {
-            if (externalInputIsGray_) {
+            if (externalInputFormat_ == CapturedFrame::Format::Gray) {
                 return "gray";
             }
-            return externalInputIsNv12_ ? "NV12" : "BGRA";
+            if (externalInputFormat_ == CapturedFrame::Format::I420) return "I420";
+            return externalInputFormat_ == CapturedFrame::Format::NV12 ? "NV12" : "BGRA";
         }
         return subtypeName(inputSubtype_);
     }
@@ -2476,7 +2477,8 @@ class VideoEncoder::Impl {
             : std::max(1, config_.gopSize);
         const int bFrames = std::max(0, config_.bFrames);
         const int bufferSize = std::max(maxBitrate, bitrate) * 2;
-        const auto softwareWorkers = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 4u);
+        const auto workerBudget = std::max(std::thread::hardware_concurrency() / 2, 1u);
+        const auto softwareWorkers = std::min(workerBudget, 4u);
 
         std::string encoderName;
         auto chooseEncoder = [&](const char *nvenc,
@@ -2525,28 +2527,33 @@ class VideoEncoder::Impl {
         externalUsingHardware_ = encoderName.find("_nvenc") != std::string::npos ||
                                  encoderName.find("_qsv") != std::string::npos ||
                                  encoderName.find("_amf") != std::string::npos;
-        externalLowDelay_ = (externalUsingHardware_ || encoderName == "libkvazaar") &&
+        const bool softwareIvf = (encoderName == "libaom-av1" || encoderName == "libvpx-vp9") &&
+                                 !config_.requireEveryFrameKeyframe;
+        externalLowDelay_ = (externalUsingHardware_ || encoderName == "libkvazaar" || softwareIvf) &&
                             config_.lowLatency && bFrames == 0 && config_.ffmpegOptions.empty() &&
                             !config_.enableAlpha && !config_.packedAlpha;
         // The bundled muxer preserves Annex B and records each picture's
         // exact length. A raw elementary pipe needs the next frame's AUD.
         if (externalLowDelay_ && ffmpegInfo.bundled && externalOutputFormat_ == ExternalOutputFormat::AnnexB)
             externalOutputFormat_ = ExternalOutputFormat::Avi;
-        externalAmfUpload_ = externalLowDelay_ && ffmpegInfo.bundled && !disableAmfUpload_ &&
-                             config_.preferredHardware == HardwareEncoder::AMF;
+        externalAmfUpload_ = externalUsingHardware_ && externalLowDelay_ && ffmpegInfo.bundled &&
+                             !disableAmfUpload_ && config_.preferredHardware == HardwareEncoder::AMF;
         externalEncoderName_ = "FFmpeg " + encoderName;
         externalIvfHeaderParsed_ = false;
-        externalInputIsNv12_ = true;
-        externalInputIsGray_ = false;
+        // Feed planar codecs the layout they consume. Converting BGRA
+        // directly to I420 avoids an extra NV12 deinterleave in FFmpeg.
+        externalInputFormat_ = CapturedFrame::Format::NV12;
+        const char *inputPixelFormat = "nv12";
         if (config_.codec == VideoCodec::AV1 && config_.enableAlpha && !externalUsingHardware_) {
-            // Keep BGRA input for software AV1 alpha workflows.
-            externalInputIsNv12_ = false;
+            externalInputFormat_ = CapturedFrame::Format::BGRA;
+            inputPixelFormat = "bgra";
         } else if (config_.codec == VideoCodec::VP9 && config_.enableAlpha) {
-            // VP9 alpha encoder receives gray (Y-plane only) input representing the alpha channel.
-            externalInputIsNv12_ = false;
-            externalInputIsGray_ = true;
+            externalInputFormat_ = CapturedFrame::Format::Gray;
+            inputPixelFormat = "gray";
+        } else if (externalLowDelay_ && !externalUsingHardware_ && !(width & 1) && !(height & 1)) {
+            externalInputFormat_ = CapturedFrame::Format::I420;
+            inputPixelFormat = "yuv420p";
         }
-        const char *inputPixelFormat = externalInputIsGray_ ? "gray" : (externalInputIsNv12_ ? "nv12" : "bgra");
         const auto extraArgs = splitCommandArgs(config_.ffmpegOptions);
         const bool customVideoPipeline = std::any_of(extraArgs.begin(), extraArgs.end(), [](const std::string &arg) {
             const auto option = detail::normalizeFfmpegOption(arg);
@@ -2705,7 +2712,19 @@ class VideoEncoder::Impl {
             args.push_back("-tune");
             args.push_back("zerolatency");
         } else if (encoderName == "libaom-av1") {
-            args.insert(args.end(), {"-usage", "realtime", "-threads", std::to_string(softwareWorkers)});
+            // Row threading alone leaves libaom's keyframes on the critical
+            // path. Split large pictures into independent tiles, keeping the
+            // same speed preset, GOP and rate control.
+            const bool tiled = ffmpegInfo.bundled && externalLowDelay_ && softwareWorkers >= 4 &&
+                               std::min(width, height) >= 720 && std::max(width, height) >= 1280;
+            const auto workers = tiled ? std::min(workerBudget, 8u) : softwareWorkers;
+            args.insert(args.end(), {"-usage", "realtime", "-threads", std::to_string(workers)});
+            if (tiled) {
+                const char *tiles = std::min(width, height) >= 1080 && std::max(width, height) >= 1920
+                    ? "4x4" : "2x2";
+                args.insert(args.end(), {"-tiles", tiles});
+                spdlog::info("[FFmpegEncoder] libaom realtime threads={} tiles={}", workers, tiles);
+            }
             args.push_back("-cpu-used");
             args.push_back("8");
             args.push_back("-row-mt");
@@ -2783,8 +2802,9 @@ class VideoEncoder::Impl {
             args.push_back(qsvHardwareUpload ? "qsv" : encoderName == "libkvazaar" ? "yuv420p" : "nv12");
         }
 
-        if (externalInputIsNv12_) {
-            // convertBGRAtoNV12 produces limited-range BT.601 from SDR sRGB.
+        if (externalInputFormat_ == CapturedFrame::Format::NV12 ||
+            externalInputFormat_ == CapturedFrame::Format::I420) {
+            // Both packed BGRA conversions produce limited-range BT.601 from SDR sRGB.
             // Untagged HD streams may be decoded as BT.709, shifting colors.
             args.insert(args.end(), {"-colorspace", "smpte170m",
                                      "-color_primaries", "bt709",
@@ -2959,13 +2979,11 @@ class VideoEncoder::Impl {
             return false;
         }
 
-        const char *loggedInputPixelFormat =
-            externalInputIsGray_ ? "gray" : (externalInputIsNv12_ ? "nv12" : "bgra");
         spdlog::info("[FFmpegEncoder] Started FFmpeg pipeline: {} codec={} encoder={} input={}",
                      externalFfmpegPath_.string(),
                      videoCodecName(config_.codec),
                      encoderName,
-                     loggedInputPixelFormat);
+                     inputPixelFormat);
         return true;
     }
 
@@ -3042,8 +3060,7 @@ class VideoEncoder::Impl {
         externalFirstPacketLogged_ = false;
         externalForceKeyframeRequested_ = false;
         externalIvfHeaderParsed_ = false;
-        externalInputIsNv12_ = true;
-        externalInputIsGray_ = false;
+        externalInputFormat_ = CapturedFrame::Format::NV12;
         externalIoStopRequested_ = false;
         externalWriterFailed_ = false;
         externalReaderFailed_ = false;
@@ -3349,7 +3366,7 @@ class VideoEncoder::Impl {
         const int dstW = std::max(1, config_.width);
         const int dstH = std::max(1, config_.height);
 
-        if (externalInputIsGray_) {
+        if (externalInputFormat_ == CapturedFrame::Format::Gray) {
             // Gray (Y-plane only) for VP9 alpha encoder.
             if (input.format != CapturedFrame::Format::Gray) {
                 spdlog::warn("[FFmpegEncoder] Expected Gray input for VP9 alpha encoder, got format {}",
@@ -3390,16 +3407,18 @@ class VideoEncoder::Impl {
             return false;
         }
 
-        if (externalInputIsNv12_) {
-            const size_t frameSize = static_cast<size_t>(dstW) * static_cast<size_t>(dstH) * 3 / 2;
-            resizeExternalInputBuffer(frameSize);
-            convertBGRAtoNV12(input.data.data(),
-                              input.width,
-                              input.height,
-                              input.stride,
-                              externalInputBuffer_.data(),
-                              dstW,
-                              dstH);
+        if (externalInputFormat_ == CapturedFrame::Format::NV12 ||
+            externalInputFormat_ == CapturedFrame::Format::I420) {
+            const size_t pixels = static_cast<size_t>(dstW) * dstH;
+            resizeExternalInputBuffer(pixels * 3 / 2);
+            auto *y = externalInputBuffer_.data();
+            if (externalInputFormat_ == CapturedFrame::Format::I420) {
+                convertBGRAtoI420(input.data.data(), input.width, input.height, input.stride,
+                                  y, y + pixels, y + pixels + pixels / 4, dstW, dstH);
+            } else {
+                convertBGRAtoNV12(input.data.data(), input.width, input.height, input.stride,
+                                  y, dstW, dstH);
+            }
             return true;
         }
 
@@ -3743,17 +3762,26 @@ class VideoEncoder::Impl {
         externalFramesSubmitted_++;
 
         // Collect complete pictures as soon as the reader signals them.
-        // Include conversion in the budget and allow one extra packet to
-        // drain startup backlog. Only raw Annex B needs a subsequent AUD.
+        // Allow one extra packet to drain a backlog. Only raw Annex B
+        // needs a subsequent AUD.
         // Prepared replacements must discard their priming frames and verify
         // the first live keyframe before resuming normal packet collection.
         const bool pipelined = (nextPacket || externalOutputFormat_ == ExternalOutputFormat::Avi) &&
                                externalLowDelay_ &&
                                !externalWarmupInProgress_ && !handoverFirstLivePacket_;
         const bool raw = externalOutputFormat_ == ExternalOutputFormat::AnnexB;
+        const int fps = std::max(1, config_.frameRate);
+        const int regularWaitMs = config_.codec == VideoCodec::VP9
+            ? std::max(100, 6000 / fps) : std::max(10, 3000 / fps);
         if (pipelined && ((raw && externalFramesSubmitted_ == 1) || externalFirstPacketLogged_)) {
-            const auto deadline = started + std::chrono::microseconds(
-                std::min(12000, 750000 / std::max(1, config_.frameRate)));
+            // Software IVF can take longer than one frame, especially on
+            // keyframes. Keep its normal wait so a slow CPU paces input.
+            // After a timeout, collect both pictures under the same deadline
+            // to avoid carrying a frame of latency for the rest of the stream.
+            const bool softwareIvf = !externalUsingHardware_ && externalOutputFormat_ == ExternalOutputFormat::Ivf;
+            const auto deadline = softwareIvf
+                ? std::chrono::steady_clock::now() + std::chrono::milliseconds(regularWaitMs)
+                : started + std::chrono::microseconds(std::min(12000, 750000 / fps));
             std::unique_lock lock(externalIoMutex_);
             auto collect = [&](EncodedPacket &packet, bool wait) {
                 while (externalPendingOutputPts_.size() > (raw ? 1u : 0u)) {
@@ -3773,7 +3801,8 @@ class VideoEncoder::Impl {
                 // additionally needs the next AUD to close a picture.
                 if (nextPacket) {
                     const unsigned retained = (raw ? 1u : 0u) +
-                        (config_.preferredHardware == HardwareEncoder::AMF && !externalAmfUpload_ ? 1u : 0u);
+                        (externalUsingHardware_ && config_.preferredHardware == HardwareEncoder::AMF &&
+                         !externalAmfUpload_ ? 1u : 0u);
                     collect(*nextPacket, externalPendingOutputPts_.size() > retained);
                 }
                 return true;
@@ -3785,7 +3814,7 @@ class VideoEncoder::Impl {
             // Use the existing worker failure and process recovery path below.
         }
 
-        int waitBudgetMs = std::max(10, (3000 / std::max(1, config_.frameRate)));
+        int waitBudgetMs = regularWaitMs;
         // Cold Intel driver startup may take hundreds of milliseconds.
         // Give it time before filling the three-slot writer queue. Subsequent
         // packets use the short, per-frame deadline above.
@@ -3805,10 +3834,7 @@ class VideoEncoder::Impl {
         // live keyframe without blocking subsequent fresh inputs.
         if (handoverFirstLivePacket_) waitBudgetMs = 0;
         if (config_.codec == VideoCodec::VP9) {
-            waitBudgetMs = std::max(waitBudgetMs, std::max(100, (6000 / std::max(1, config_.frameRate))));
-            if (!externalFirstPacketLogged_) {
-                waitBudgetMs = std::max(waitBudgetMs, 500);
-            }
+            waitBudgetMs = std::max(waitBudgetMs, externalFirstPacketLogged_ ? regularWaitMs : 500);
         }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(waitBudgetMs);
         while (std::chrono::steady_clock::now() < deadline) {
@@ -4395,7 +4421,7 @@ class VideoEncoder::Impl {
         probeFrame.width = std::max(1, config_.width);
         probeFrame.height = std::max(1, config_.height);
         probeFrame.timestamp = 0;
-        if (externalInputIsGray_) {
+        if (externalInputFormat_ == CapturedFrame::Format::Gray) {
             probeFrame.stride = probeFrame.width;
             probeFrame.format = CapturedFrame::Format::Gray;
             probeFrame.data.assign(static_cast<size_t>(probeFrame.stride) * static_cast<size_t>(probeFrame.height), 0xFF);
@@ -5165,8 +5191,7 @@ class VideoEncoder::Impl {
     bool externalForceKeyframeRequested_ = false;
     bool externalFirstPacketLogged_ = false;
     bool externalIvfHeaderParsed_ = false;
-    bool externalInputIsNv12_ = true;
-    bool externalInputIsGray_ = false;
+    CapturedFrame::Format externalInputFormat_ = CapturedFrame::Format::NV12;
     detail::FrameWaiter inputWaiter_;
     uint64_t asyncInputFailures_ = 0;
     int pendingNeedInputEvents_ = 0;
