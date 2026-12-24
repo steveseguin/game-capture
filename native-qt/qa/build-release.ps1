@@ -351,8 +351,10 @@ function Assert-FfmpegBundle([string]$BundleRoot) {
     if (Test-TextContains -Text $versionOutput -Needle "--enable-nonfree") {
         throw "Bundled FFmpeg runtime reports --enable-nonfree; refusing release package."
     }
-    if (-not (Test-TextContains -Text $encoderOutput -Needle "libvpx-vp9")) {
-        throw "Bundled FFmpeg runtime does not expose libvpx-vp9 encoder."
+    foreach ($encoder in 'libvpx-vp9', 'libaom-av1', 'libkvazaar') {
+        if (-not (Test-TextContains -Text $encoderOutput -Needle $encoder)) {
+            throw "Bundled FFmpeg runtime does not expose $encoder encoder."
+        }
     }
     return $manifest
 }
