@@ -16,6 +16,14 @@ The [build and signing workflow](https://github.com/steveseguin/game-capture/act
 
 [Checksums for versioned downloads and their stable aliases](https://github.com/steveseguin/game-capture/releases/download/v0.2.70/SHA256SUMS.txt) also cover the FFmpeg source information archive. The [upload workflow](https://github.com/steveseguin/game-capture/actions/runs/51534208191) used the signed artifacts directly.
 
+## Public downloads and updates
+
+After publication, all nine files downloaded from GitHub matched the reviewed SHA-256 hashes. Windows validated the timestamped signatures on both installer names, both portable executable names and the application extracted from the public ZIP. That application streamed to the public VDO.Ninja viewer in Chrome, which decoded 301 frames in about ten seconds.
+
+The public 0.2.69 application showed the 0.2.70 update and opened the project’s Releases page in the default browser. The public 0.2.70 application reported that it was current with the previous version’s cached response, after a live check and after a restart. Both checks restored the previous user settings.
+
+The [download page](https://steveseguin.github.io/game-capture/gamecapture.html) exposed all eight application downloads by keyboard at 375 and 1440 pixels wide. The five macOS and Linux download URLs and Linux checksum link returned HTTP 200.
+
 ## Installation and playback
 
 The [Windows installation and playback run](https://github.com/steveseguin/game-capture/actions/runs/51534204622) exercised a fresh installation and an upgrade from 0.2.69. It checked the installed executable against the ZIP, the registered version and publisher, the signed uninstaller, launch, diagnostics export, shutdown, removal and firewall cleanup.
