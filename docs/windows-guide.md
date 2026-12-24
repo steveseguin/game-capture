@@ -7,7 +7,7 @@ Detailed setup and troubleshooting for the stable Windows app. For downloads and
 1. [Download the Windows installer](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe), or choose the portable version from the release page.
 2. Launch Game Capture and pick a game window, camera/webcam, or Spout2 sender.
 3. Enter a stream ID (or paste a full VDO.Ninja URL) and go live.
-4. Open a generated viewer link in a browser or OBS. For transparent playback, follow the [alpha workflow](#alpha-workflow).
+4. Click **Copy Link** and open the full link in a browser or OBS. Game Capture replaces hyphens in a VDO.Ninja stream ID with underscores, so `my-game` appears as `my_game` in the viewer link. For transparent playback, follow the [alpha workflow](#alpha-workflow).
 
 Use **Test stream** to check your source privately for eight seconds. It decodes video and Opus on this PC and reports frame rate, encoding time, local delay and audio activity. The suggested settings reflect local performance. Turn off transparency for this check. To check the connection too, open the viewer link after going live.
 
@@ -47,7 +47,7 @@ Use the app's generated share link to preserve the selected channel mode in brow
 
 ### Route a Windows audio interface to six channels
 
-In the Windows candidate, select one **Microphone / Input** device. Shared Windows inputs use the channel count shown in Windows Sound settings. **ASIO** entries open the installed driver directly at its current rate and preferred buffer size. Listing the devices leaves them closed. To send only the interface, choose **Selected microphone/input** under **Audio Source**.
+Select one **Microphone / Input** device. Shared Windows inputs use the channel count shown in Windows Sound settings. **ASIO** entries open the installed driver directly at its current rate and preferred buffer size. Listing the devices leaves them closed. To send only the interface, choose **Selected microphone/input** under **Audio Source**.
 
 1. Open **Show advanced settings → Audio encoding** and select **6 channels (experimental)**.
 2. Open **Route inputs and check levels**. Each row sends one device input to one output. Select zero (**None**) for silence. You can use the same input on more than one row.
@@ -58,7 +58,7 @@ For headless use, find the device ID with `--list-sources=audio-inputs`. Add `--
 
 ASIO input is experimental. It uses the [cwASIO](https://github.com/s13n/cwASIO/tree/a7f1080f3b38df6cd750ffc042f883a24d17ad5d) interface headers and supports little-endian 16-, 24- and 32-bit integer or 32-bit float inputs. Drivers registered for the computer or the current Windows user appear once per driver ID. A registered driver may be listed while its hardware is unplugged. If the meters stay dark, check the selected inputs in the driver's control panel. For example, ASIO4ALL can be listening to an unused Line In while Windows audio plays through Digital Output. When a running driver requests a reset or changes its rate or buffer size, Game Capture tries to reopen that same driver. Expect a brief audio interruption. If the driver stops delivering buffers without a reset, you’ll see a warning. Check the interface and restart capture if needed. An unavailable selected device stays off. The app does not substitute the default microphone.
 
-**ASIO rate warning in the next Windows build.** A driver can keep the meters moving while delivering too few audio samples. If preview or the live audio banner reports an unexpected rate, stop capture and close other apps using the interface. Set the buffer size and sample rate in the driver's control panel, then reopen preview and check the sound. The warning clears when the rate stabilizes. Game Capture leaves the driver's settings alone.
+**ASIO rate warning in 0.2.70.** A driver can keep the meters moving while delivering too few audio samples. If preview or the live audio banner reports an unexpected rate, stop capture and close other apps using the interface. Set the buffer size and sample rate in the driver's control panel, then reopen preview and check the sound. The warning clears when the rate stabilizes. Game Capture leaves the driver's settings alone.
 
 **Scarlett Solo after driver installation.** If **ASIO - Focusrite USB ASIO** appears but reports `ASIO initialization failed`, stop any active recording and close apps using the interface. Unplug the Solo's USB cable, wait five seconds and reconnect it. Reselect the USB driver and start preview. On the Solo 3rd Gen, this brought up **Input 1** and **Input 2** at 48 kHz. If Windows still requests a restart, save your work before restarting. A quiet preamp can sometimes cross the −60 dB warning threshold. Use a known signal on each input to verify routing.
 
@@ -118,7 +118,7 @@ Game Capture can publish a local Spout2 sender from VTube Studio, Warudo, VSeeFa
 
 Spout2 carries video only. Game Capture defaults Spout2 sources to no audio, so choose an output mix or microphone separately when needed. If the sender is missing, enable its Spout output and refresh the list. If it appears but renders black, configure Game Capture and the sender app to use the same GPU in Windows Graphics settings.
 
-**Checking sync in the next Windows build.** If you added `-delay 0` as a workaround for FFmpeg NVENC, remove that override. The low-latency H.264 and HEVC defaults already set it. Leave **FFmpeg Options** empty to use the [low-delay defaults for NVIDIA, Intel and AMD](windows-encoder-followup-2026-12-23.md). Check a short recording at the receiver using a visible event with a matching sound. If the picture still lags, try **Prefer newest frame** and check motion as well. The source app and receiver can each add delay.
+**Checking sync in 0.2.70.** If you added `-delay 0` as a workaround for FFmpeg NVENC, remove that override. The low-latency H.264 and HEVC defaults already set it. Leave **FFmpeg Options** empty to use the [low-delay defaults for NVIDIA, Intel and AMD](windows-encoder-followup-2026-12-23.md). Check a short recording at the receiver using a visible event with a matching sound. If the picture still lags, try **Prefer newest frame** and check motion as well. The source app and receiver can each add delay.
 
 See the [Game Capture and Spout2 setup guide](https://docs.vdo.ninja/guides/using-game-capture-with-vdo.ninja) for the receiver choices and troubleshooting steps.
 
@@ -156,7 +156,7 @@ This video path passed end-to-end on the review build with DVB Dream 3.7.2 Trial
 
 ## Alpha Workflow
 
-In the 0.2.69 Windows release candidate, enable **Sender uses premultiplied alpha** in advanced settings if your Spout sender outputs premultiplied color. In headless mode, use `--spout-premultiplied` with `--source=spout`. Straight alpha is the default. For stable 0.2.68, select straight alpha in the sending app when available.
+In Game Capture 0.2.69 or newer, enable **Sender uses premultiplied alpha** in advanced settings if your Spout sender outputs premultiplied color. In headless mode, use `--spout-premultiplied` with `--source=spout`. Straight alpha is the default. With 0.2.68, select straight alpha in the sending app when available.
 
 Follow the [illustrated transparency guide](https://steveseguin.github.io/game-capture/transparency-guide/) for Spout2, browser playback, and OBS Browser Source setup.
 
@@ -168,9 +168,9 @@ If **Go Live** crashes with H.264 and Auto or NVIDIA, open **Show advanced setti
 
 The OBS plugin v1.1.68 native receiver supports H.264 and VP9. HEVC/AV1 encoding availability does not imply that this receiver can play them. Hardware codec support depends on the GPU and driver; check the selected encoder and runtime log instead of assuming a hardware path is active.
 
-For **Software** with **HEVC**, the next Windows build uses Kvazaar when available in the bundled FFmpeg. A custom FFmpeg installation still needs libx265. Verify that your intended receiver can decode HEVC before going live.
+For **Software** with **HEVC**, Game Capture 0.2.70 uses the Kvazaar encoder in the bundled FFmpeg. A custom FFmpeg installation still needs libx265. Verify that your intended receiver can decode HEVC before going live.
 
-Explicit NVENC/QSV can fall below 30 FPS at 4K on the reviewed host. Auto/H.264 passed 4K30 there, but that result is not a guarantee for other hardware. See the [encoder/settings review](obs-encoder-settings-validation-0.2.56-2026-09-07.md) for measured results and the [v0.2.60 packaged validation](release-0.2.60-windows-validation.md) for the latest release coverage.
+Explicit NVENC/QSV can fall below 30 FPS at 4K on the reviewed host. Auto/H.264 passed 4K30 there, but that result is not a guarantee for other hardware. See the [encoder/settings review](obs-encoder-settings-validation-0.2.56-2026-09-07.md) for measured results and the [0.2.70 Windows verification report](release-0.2.70-windows-validation.md) for coverage of this release.
 
 VP9 alpha is CPU-encoded and software-heavy because Game Capture encodes both the color video and a second alpha video track. The default VP9 settings already use libvpx realtime mode with the fastest `-cpu-used 8` setting. If the encoder overloads, lower output resolution/FPS first; `1080p30` or `720p60` are safer starting points than `1080p60`. Advanced users can use `FFmpeg Options` to override output options; for example, `-g 30 -keyint_min 30` can reduce all-keyframe cost, but recovery after packet loss or late joins may be slower.
 

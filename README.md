@@ -2,7 +2,7 @@
 
 A free, open-source app for streaming games, app windows, and webcams to **VDO.Ninja and OBS**. Native Qt, hardware encoding, window audio capture, and shareable viewer links.
 
-**Game Capture 0.2.69 is available for Windows, Apple Silicon Macs and Linux.**
+**Current stable releases are 0.2.70 for Windows and 0.2.69 for Apple Silicon Macs and Linux.**
 
 ## Downloads
 
