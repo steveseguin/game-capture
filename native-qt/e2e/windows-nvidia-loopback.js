@@ -60,7 +60,8 @@ async function run(browser, index, source, renderer) {
     '--video-codec=' + videoCodec, '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
     '--password=false', '--ice-mode=host', '--duration-ms=' + (+seconds * 1000 + 5500)],
     { cwd: path.dirname(publisher), windowsHide: true, stdio: ['ignore', log, log],
-      env: { ...process.env, LOCALAPPDATA: directory, VERSUS_FRAME_TRACE: trace, GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING: '1' } });
+      env: { ...process.env, LOCALAPPDATA: directory, VERSUS_FRAME_TRACE: trace,
+        ...(timestamps && { VERSUS_FRAME_TRACE_PATTERN: 'timestamp' }), GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING: '1' } });
   fs.closeSync(log);
   const closed = new Promise(resolve => app.once('close', resolve));
   const usage = [];
@@ -148,8 +149,16 @@ async function run(browser, index, source, renderer) {
     const starts = new Map(submits.map(row => [row[3], Number(row[1])]));
     const delays = rows.filter(r => r[0] === 'packet' && starts.has(r[3]))
       .map(r => (Number(r[1]) - starts.get(r[3])) / 10000);
+    // Distinguish repeated textures from cached submissions and repeats
+    // first observed downstream. The local 16-bit wall clock wraps every 65 s.
+    const stamps = stage => rows.filter(row => row[0] === stage && Number(row[4]) >= 0).map(row => row[4]);
+    const repeats = ids => ids.filter((id, i) => i && id === ids[i - 1]).length;
+    const captured = timing && stamps('capture');
+    const submitted = timing && stamps('submit');
     const stats = { index, encoder, active, codec, rate, source: spout ? 'spout' : 'window', fps, freshFps, tail,
-      ...(timing && { observations: timing.observations, decodedStamps: timing.ages.length,
+      ...(timing && { captureStamps: captured.length, repeatedCaptures: repeats(captured),
+        submitStamps: submitted.length, repeatedSubmissions: repeats(submitted),
+        observations: timing.observations, decodedStamps: timing.ages.length,
         repeatedStamps: timing.repeated, reversedStamps: timing.reversed,
         sourceToDisplayP50: quantile(timing.ages, .5), sourceToDisplayP95: quantile(timing.ages, .95) }),
       warmupFrame: Number(logs.match(/Warm-up probe produced encoded data on frame (\d+)/)?.[1]),
@@ -168,6 +177,7 @@ async function run(browser, index, source, renderer) {
     console.log(stats);
     fs.writeFileSync(path.join(directory, 'stats.json'), JSON.stringify(stats, null, 2));
     if (timing) {
+      assert(captured.length > 30 && submitted.length > submits.length * .9, 'Unreadable publisher timestamps');
       assert(timing.observations > 30 && timing.ages.length > timing.observations * .9, 'Unreadable Spout timestamps');
       assert.equal(timing.reversed, 0, 'Decoded source time moved backwards');
       assert(timing.repeated < timing.ages.length * .1, 'Too many repeated source timestamps');

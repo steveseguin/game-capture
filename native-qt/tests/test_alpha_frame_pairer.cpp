@@ -3,6 +3,7 @@
 #include "versus/app/alpha_frame_pairer.h"
 #include "versus/video/h264_color_metadata.h"
 #include "versus/video/async_mft.h"
+#include "versus/video/bgra_420.h"
 #include "versus/video/ffmpeg_avi_pipe.h"
 
 #include <algorithm>
@@ -16,6 +17,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -62,6 +64,38 @@ class TestAlphaFramePairer : public QObject {
     Q_OBJECT
 
   private slots:
+    void testBgraConversionMatchesScalar() {
+        using versus::video::detail::convertPackedBgra420;
+        uint32_t state = 0x13487ab2u;
+        for (int w : {1, 2, 7, 8, 9, 14, 16, 31, 32, 63, 256, 1918, 1920}) {
+            for (int h : {1, 2, 3, 8, 41}) {
+                const size_t n = static_cast<size_t>(w) * h;
+                std::vector<uint8_t> pixels(4 * n + 1);
+                for (auto &c : pixels) {
+                    state = 1664525u * state + 1013904223u;
+                    c = static_cast<uint8_t>(state >> 24);
+                }
+                for (bool nv12 : {true, false}) {
+                    std::vector<uint8_t> reference(n + n / 2 + 17, 0x78);
+                    auto actual = reference;
+                    auto run = [&](auto &dst, auto simd) {
+                        auto *y = dst.data() + 1;
+                        auto *u = y + n;
+                        if (nv12) {
+                            convertPackedBgra420<true, decltype(simd)::value>(
+                                pixels.data() + 1, w, h, y, u, u + 1);
+                        } else {
+                            convertPackedBgra420<false, decltype(simd)::value>(
+                                pixels.data() + 1, w, h, y, u, u + n / 4);
+                        }
+                    };
+                    run(reference, std::false_type{});
+                    run(actual, std::true_type{});
+                    QVERIFY(actual == reference);
+                }
+            }
+        }
+    }
     void testExactSourcePtsPairsWithoutRetimestamping();
     void testEncoderPtsCannotImpersonateSourceIdentity();
     void testUnknownSourceIdentityIsRejected();

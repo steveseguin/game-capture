@@ -1,5 +1,7 @@
 # Windows encoder delay and A/V sync, 2026-12-23
 
+The [follow-up measurements](windows-encoder-followup-2026-12-23.md) cover the subsequent AMD, pixel conversion and Spout timing changes.
+
 Across the 13 configurations that worked in both Windows packages, the median of their median submission-to-packet times fell from **25.3 to 9.2 ms**. Median source-to-display time fell from **95 to 73 ms**. Intel HEVC and AV1 had the largest improvements. Software HEVC also became usable with the bundled FFmpeg.
 
 ## WebRTC results

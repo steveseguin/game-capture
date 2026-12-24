@@ -3,6 +3,8 @@
 #include "versus/video/frame_waiter.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -23,6 +25,54 @@ namespace versus::video {
 namespace {
 
 #if defined(_WIN32) && defined(VERSUS_USE_SPOUT)
+// Without a sender counter, two free-running clocks can repeatedly race
+// the same texture update. A sparse sample is only a scheduling hint. It
+// never decides whether to publish, reconnect or reuse a frame.
+class SpoutReadTiming {
+  public:
+    bool adjust(const uint8_t *pixels, unsigned width, unsigned height, int fps) {
+        if (cooldown_ > 0) {
+            --cooldown_;
+            return false;
+        }
+        bool changed = false;
+        // Stagger the grid so that narrow moving edges and horizontal
+        // stripes aren't always between the same sample rows or columns.
+        size_t i = 0;
+        for (unsigned y = 0; y < 16; ++y) {
+            for (unsigned x = 0; x < 32; ++x) {
+                const size_t sy = (32 * y + (11 * x) % 32) * height / 512;
+                const size_t sx = (16 * x + (7 * y) % 16) * width / 512;
+                uint32_t sample;
+                std::memcpy(&sample, pixels + 4 * (sy * width + sx), 4);
+                changed |= sample != previous_[i];
+                previous_[i++] = sample;
+            }
+        }
+
+        // Require a second repeat amid motion. Static content and
+        // steady half-rate sources stay below the threshold. Shift once per
+        // second, then start a fresh observation window.
+        history_ = static_cast<uint16_t>((history_ << 1) | (changed ? 1 : 0));
+        if (observed_ < 16) {
+            ++observed_;
+            return false;
+        }
+        if ((history_ & 3) != 2) return false;
+        const int changes = std::popcount(history_);
+        if (changes < 10 || changes > 14) return false;
+        observed_ = 0;
+        cooldown_ = fps;
+        return true;
+    }
+
+  private:
+    std::array<uint32_t, 32 * 16> previous_{};
+    uint16_t history_ = 0;
+    int observed_ = 0;
+    int cooldown_ = 0;
+};
+
 bool parseSpoutDuplicateSuffix(
     const std::string &name,
     const std::string &baseName,
@@ -220,6 +270,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
         bool directRead = receiver->GetBufferMode() && directReadFits();
         if (directRead) receiver->SetBufferMode(false);
         unsigned slowReads = 0;
+        SpoutReadTiming readTiming;
         const std::string requestedSenderName = impl_->activeSenderName;
         struct SenderMetadata {
             std::string name;
@@ -323,6 +374,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 nextCaptureDue = std::chrono::steady_clock::now();
                 lastFreshFrame = nextCaptureDue;
                 previousFps = targetFps;
+                readTiming = {};
             }
             frameWaiter.waitUntil(nextCaptureDue);
             if (!capturing_.load(std::memory_order_acquire)) break;
@@ -403,6 +455,10 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 frameWaiter.waitUntil(std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
                 continue;
             }
+            if (senderFrame <= 0 && lastSenderFrame != senderFrame) {
+                readTiming = {};
+                spdlog::debug("[SpoutCapture] No frame counter, buffered={}", receiver->GetBufferMode());
+            }
             lastSenderFrame = senderFrame;
             lastFreshFrame = std::chrono::steady_clock::now();
             if (directRead) {
@@ -410,6 +466,12 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 // stalls too, but let isolated spikes decay without switching.
                 if (lastFreshFrame - readStart > capturePeriod / 3) slowReads += 2;
                 else if (slowReads) --slowReads;
+            }
+
+            if (senderFrame <= 0 && directReadFits() && !receiver->GetBufferMode() &&
+                readTiming.adjust(impl_->pixelBuffer.data(), impl_->senderWidth, impl_->senderHeight, targetFps)) {
+                nextCaptureDue += std::chrono::milliseconds(2);
+                spdlog::debug("[SpoutCapture] Adjusted capture phase after repeated texture reads");
             }
 
             CapturedFrame frame;

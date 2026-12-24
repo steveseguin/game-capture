@@ -49,7 +49,9 @@ class FrameTrace {
 
     FrameTrace() {
         rejectedFrames_ = qEnvironmentVariableIntValue("VERSUS_TRACE_REJECTED_CAPTURE") == 1;
-        movingEdge_ = qEnvironmentVariable("VERSUS_FRAME_TRACE_PATTERN") == "alpha-moving-edge";
+        const auto pattern = qEnvironmentVariable("VERSUS_FRAME_TRACE_PATTERN");
+        movingEdge_ = pattern == "alpha-moving-edge";
+        timestamp_ = pattern == "timestamp";
         const auto path = qEnvironmentVariable("VERSUS_FRAME_TRACE");
         if (!path.isEmpty()) {
             file_.open(std::filesystem::path(path.toStdWString()));
@@ -97,6 +99,20 @@ class FrameTrace {
         if (f.format != video::CapturedFrame::Format::BGRA || f.width < 1 ||
             f.height < 1 || f.stride < f.width * 4 ||
             f.data.size() < static_cast<size_t>(f.stride) * f.height) return -1;
+        if (timestamp_) {
+            // Same complementary stripes as spout_test_sender and the
+            // browser reader. Trace before compression to localize repeats.
+            if (f.width < 64 || f.height < 32) return -1;
+            const auto *a = f.data.data() + static_cast<size_t>(f.height / 4) * f.stride;
+            const auto *b = f.data.data() + static_cast<size_t>(f.height * 3 / 8) * f.stride;
+            int stamp = 0;
+            for (int bit = 0; bit < 16; ++bit) {
+                const int x = (17 + bit * 2) * f.width / 64 * 4;
+                if (std::abs(int(a[x]) - b[x]) < 128) return -1;
+                if (b[x] > a[x]) stamp |= 1 << bit;
+            }
+            return stamp;
+        }
         if (movingEdge_) {
             // Fixture identity is its blue rectangle's left edge (9 px/step).
             // Sample one row; avoid the browser-marker search on this fixture.
@@ -163,6 +179,7 @@ class FrameTrace {
     bool enabled_ = false;
     bool rejectedFrames_ = false;
     bool movingEdge_ = false;
+    bool timestamp_ = false;
     std::ofstream file_;
     std::mutex mutex_;
     std::condition_variable ready_;

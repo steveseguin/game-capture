@@ -25,6 +25,7 @@
 #include <cwctype>
 #include <deque>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -48,6 +49,7 @@ extern "C" {
 // Windows Media Foundation H264 encoder fallback
 #ifdef _WIN32
 #include "versus/video/async_mft.h"
+#include "versus/video/bgra_420.h"
 #include "versus/video/ffmpeg_avi_pipe.h"
 #include "versus/video/frame_waiter.h"
 #include <mfapi.h>
@@ -1617,6 +1619,7 @@ class VideoEncoder::Impl {
 
     bool initialize(const EncoderConfig &config, bool prepareHandover = false) {
         config_ = config;
+        disableAmfUpload_ = false;
         handoverPrimingFrames_ = prepareHandover ? 8 : 0;
         handoverPrefixKeyframeSeen_ = false;
         handoverFirstLivePacket_ = false;
@@ -2425,7 +2428,20 @@ class VideoEncoder::Impl {
     }
 
     bool initializeExternalFfmpegNvenc() {
+        if (startExternalFfmpeg()) return true;
+        return retryAmfWithoutUpload();
+    }
+
+    bool retryAmfWithoutUpload() {
+        if (!externalAmfUpload_) return false;
+        spdlog::warn("[FFmpegEncoder] AMD D3D11 upload failed, retrying AMF with host input");
+        disableAmfUpload_ = true;
+        return startExternalFfmpeg();
+    }
+
+    bool startExternalFfmpeg() {
         shutdownExternalFfmpegNvenc();
+        externalAmfUpload_ = false;
         externalFfmpegPath_ = resolveExternalFfmpegPath();
         if (externalFfmpegPath_.empty()) {
             spdlog::warn("[FFmpegEncoder] ffmpeg.exe not found (use bundled FFmpeg, --ffmpeg-path, or VERSUS_FFMPEG_PATH for development)");
@@ -2516,6 +2532,8 @@ class VideoEncoder::Impl {
         // exact length. A raw elementary pipe needs the next frame's AUD.
         if (externalLowDelay_ && ffmpegInfo.bundled && externalOutputFormat_ == ExternalOutputFormat::AnnexB)
             externalOutputFormat_ = ExternalOutputFormat::Avi;
+        externalAmfUpload_ = externalLowDelay_ && ffmpegInfo.bundled && !disableAmfUpload_ &&
+                             config_.preferredHardware == HardwareEncoder::AMF;
         externalEncoderName_ = "FFmpeg " + encoderName;
         externalIvfHeaderParsed_ = false;
         externalInputIsNv12_ = true;
@@ -2574,9 +2592,17 @@ class VideoEncoder::Impl {
             args.insert(args.begin(), {"-init_hw_device", "d3d11va=gcIntel:,vendor_id=0x8086",
                                       "-init_hw_device", "qsv=gcQsv@gcIntel",
                                       "-filter_hw_device", "gcQsv"});
+            spdlog::info("[FFmpegEncoder] QSV H.264 uses dynamic D3D11 hardware upload");
+        } else if (externalAmfUpload_) {
+            // AMF enforces async_depth on hardware surfaces. Host frames
+            // can fall a picture behind after a single delayed query.
+            args.insert(args.begin(), {"-init_hw_device", "d3d11va=gcAMD:,vendor_id=0x1002",
+                                      "-filter_hw_device", "gcAMD"});
+            spdlog::info("[FFmpegEncoder] AMF uses D3D11 hardware upload");
+        }
+        if (qsvHardwareUpload || externalAmfUpload_) {
             args.insert(args.end(), {"-vf",
                 "copy,setparams=range=limited:color_primaries=bt709:color_trc=iec61966-2-1:colorspace=smpte170m,hwupload"});
-            spdlog::info("[FFmpegEncoder] QSV H.264 uses dynamic D3D11 hardware upload");
         }
         // VP9 configures its GOP below; protected alpha retains independent frames.
         if (config_.codec != VideoCodec::VP9) {
@@ -2646,6 +2672,13 @@ class VideoEncoder::Impl {
             // forced I frames do not reset a receiver's prediction chain.
             args.insert(args.end(), {"-usage", "lowlatency", "-quality", "balanced",
                 "-rc", "cbr", "-enforce_hrd", "1", "-async_depth", "1"});
+            // AMF's usage preset alone still leaves one picture queued in
+            // FFmpeg. Request synchronous output too. AV1 uses an enum for
+            // latency (2 = real_time), while AVC and HEVC take a boolean.
+            if (externalAmfUpload_) {
+                args.insert(args.end(), {"-flags:v", "+low_delay", "-latency",
+                    config_.codec == VideoCodec::AV1 ? "2" : "1"});
+            }
             if (config_.codec == VideoCodec::H264) {
                 args.insert(args.end(), {"-bf", "0", "-forced_idr", "1", "-aud", "1",
                     "-header_spacing", "1"});
@@ -2723,7 +2756,9 @@ class VideoEncoder::Impl {
             }
         }
 
-        if (config_.codec == VideoCodec::AV1) {
+        if (externalAmfUpload_) {
+            args.insert(args.end(), {"-pix_fmt", "d3d11"});
+        } else if (config_.codec == VideoCodec::AV1) {
             if (config_.enableAlpha && !externalUsingHardware_) {
                 args.push_back("-pix_fmt");
                 args.push_back("yuva420p");
@@ -2895,7 +2930,6 @@ class VideoEncoder::Impl {
             return false;
         }
 
-        externalStdInWrite_ = childStdInWrite;
         externalStdOutRead_ = childStdOutRead;
         externalStdErrRead_ = childStdErrRead;
         externalProcess_ = processInfo.hProcess;
@@ -2910,7 +2944,7 @@ class VideoEncoder::Impl {
         externalIvfHeaderParsed_ = false;
         usingExternalFfmpeg_ = true;
 
-        if (!startExternalIoWorkers()) {
+        if (!startExternalIoWorkers(childStdInWrite)) {
             spdlog::warn("[FFmpegEncoder] Failed to start FFmpeg IO workers");
             shutdownExternalFfmpegNvenc();
             return false;
@@ -2942,15 +2976,14 @@ class VideoEncoder::Impl {
         }
         externalIoCv_.notify_all();
 
-        HANDLE stdInWrite = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(externalIoMutex_);
-            stdInWrite = externalStdInWrite_;
-            externalStdInWrite_ = nullptr;
+#ifdef _MSC_VER
+        // The writer owns stdin and closes it on exit. Cancellation only
+        // expedites a pending write. If a write starts after cancellation,
+        // the process timeout below still bounds a stalled child.
+        if (externalWriterThread_.joinable()) {
+            CancelSynchronousIo(externalWriterThread_.native_handle());
         }
-        if (stdInWrite) {
-            CloseHandle(stdInWrite);
-        }
+#endif
 
         if (externalProcess_) {
             DWORD waitResult = WaitForSingleObject(externalProcess_, 1200);
@@ -3054,7 +3087,7 @@ class VideoEncoder::Impl {
         return restartExternalFfmpegNvenc(true);
     }
 
-    bool startExternalIoWorkers() {
+    bool startExternalIoWorkers(HANDLE stdInWrite) {
         {
             std::lock_guard<std::mutex> lock(externalIoMutex_);
             externalIoStopRequested_ = false;
@@ -3069,47 +3102,26 @@ class VideoEncoder::Impl {
         }
 
         try {
-            externalWriterThread_ = std::thread([this]() { externalWriterLoop(); });
+            // A close from the control thread can race between a stop
+            // check and WriteFile. Transfer the handle to the worker, even
+            // when construction of one of the remaining threads fails.
+            using Pipe = std::unique_ptr<void, decltype(&CloseHandle)>;
+            externalWriterThread_ = std::thread([this, input = Pipe(stdInWrite, &CloseHandle)] {
+                externalWriterLoop(input.get());
+            });
             externalReaderThread_ = std::thread([this]() { externalReaderLoop(); });
             if (externalStdErrRead_) {
                 externalStderrThread_ = std::thread([this]() { externalStderrLoop(); });
             }
+            return true;
         } catch (const std::exception &e) {
             spdlog::warn("[FFmpegEncoder] Failed to start IO worker thread: {}", e.what());
-            {
-                std::lock_guard<std::mutex> lock(externalIoMutex_);
-                externalIoStopRequested_ = true;
-            }
-            externalIoCv_.notify_all();
-            if (externalWriterThread_.joinable()) {
-                externalWriterThread_.join();
-            }
-            if (externalReaderThread_.joinable()) {
-                externalReaderThread_.join();
-            }
-            if (externalStderrThread_.joinable()) {
-                externalStderrThread_.join();
-            }
-            return false;
         } catch (...) {
             spdlog::warn("[FFmpegEncoder] Failed to start IO worker thread (unknown exception)");
-            {
-                std::lock_guard<std::mutex> lock(externalIoMutex_);
-                externalIoStopRequested_ = true;
-            }
-            externalIoCv_.notify_all();
-            if (externalWriterThread_.joinable()) {
-                externalWriterThread_.join();
-            }
-            if (externalReaderThread_.joinable()) {
-                externalReaderThread_.join();
-            }
-            if (externalStderrThread_.joinable()) {
-                externalStderrThread_.join();
-            }
-            return false;
         }
-        return true;
+        // The caller shuts down the process and joins any workers that
+        // started. Joining a blocked reader here could prevent that shutdown.
+        return false;
     }
 
     static void logFfmpegStderrLine(std::string line) {
@@ -3121,7 +3133,7 @@ class VideoEncoder::Impl {
         }
     }
 
-    void externalWriterLoop() {
+    void externalWriterLoop(HANDLE stdInHandle) {
         for (;;) {
             std::vector<uint8_t> frame;
             {
@@ -3147,24 +3159,14 @@ class VideoEncoder::Impl {
 
             size_t offset = 0;
             while (offset < frame.size()) {
-                HANDLE stdInHandle = nullptr;
                 {
                     std::lock_guard<std::mutex> lock(externalIoMutex_);
-                    if (externalIoStopRequested_) {
-                        return;
-                    }
-                    stdInHandle = externalStdInWrite_;
+                    if (externalIoStopRequested_) return;
                 }
 
-                if (!stdInHandle) {
-                    std::lock_guard<std::mutex> lock(externalIoMutex_);
-                    externalWriterFailed_ = true;
-                    externalIoStopRequested_ = true;
-                    externalIoCv_.notify_all();
-                    return;
-                }
-
-                const DWORD chunkBytes = static_cast<DWORD>(std::min<size_t>(64 * 1024, frame.size() - offset));
+                // A 1080p NV12 frame fits in one write. Keep the pipe's
+                // original quota and bound larger writes for UHD sources.
+                const DWORD chunkBytes = static_cast<DWORD>(std::min<size_t>(4 * 1024 * 1024, frame.size() - offset));
                 DWORD bytesWritten = 0;
                 const BOOL writeOk = WriteFile(stdInHandle,
                                                frame.data() + offset,
@@ -3173,7 +3175,8 @@ class VideoEncoder::Impl {
                                                nullptr);
                 if (!writeOk || bytesWritten == 0) {
                     const DWORD err = GetLastError();
-                    if (err != ERROR_BROKEN_PIPE && err != ERROR_NO_DATA && err != ERROR_INVALID_HANDLE) {
+                    if (err != ERROR_BROKEN_PIPE && err != ERROR_NO_DATA && err != ERROR_INVALID_HANDLE &&
+                        err != ERROR_OPERATION_ABORTED) {
                         spdlog::warn("[FFmpegEncoder] FFmpeg writer thread failed to write frame chunk (err={})", err);
                     }
                     std::lock_guard<std::mutex> lock(externalIoMutex_);
@@ -3189,7 +3192,8 @@ class VideoEncoder::Impl {
                 std::lock_guard<std::mutex> lock(externalIoMutex_);
                 externalFramesWritten_++;
                 if (!externalIoStopRequested_ && externalReusableInputBuffers_.size() < 4) {
-                    frame.clear();
+                    // The converter overwrites the whole frame. Preserve
+                    // its size to avoid a redundant zero-fill on reuse.
                     externalReusableInputBuffers_.push_back(std::move(frame));
                 }
             }
@@ -3671,7 +3675,7 @@ class VideoEncoder::Impl {
                                    int64_t sourceTimestamp,
                                    EncodedPacket *nextPacket) {
         const auto started = std::chrono::steady_clock::now();
-        if (!usingExternalFfmpeg_ || !externalStdInWrite_ || !externalStdOutRead_ || !externalProcess_) {
+        if (!usingExternalFfmpeg_ || !externalWriterThread_.joinable() || !externalStdOutRead_ || !externalProcess_) {
             lastEncodeFailureKind_.store(EncodeFailureKind::ProcessExited, std::memory_order_relaxed);
             return false;
         }
@@ -3765,12 +3769,11 @@ class VideoEncoder::Impl {
                 return false;
             };
             if (collect(output, true)) {
-                // AMF normally retains one input, and a raw pipe needs
-                // another AUD. Wait only for backlog beyond that floor or
-                // one late read can leave us a frame behind indefinitely.
+                // AMF with host input retains an input. A raw Annex B pipe
+                // additionally needs the next AUD to close a picture.
                 if (nextPacket) {
                     const unsigned retained = (raw ? 1u : 0u) +
-                        (config_.preferredHardware == HardwareEncoder::AMF ? 1u : 0u);
+                        (config_.preferredHardware == HardwareEncoder::AMF && !externalAmfUpload_ ? 1u : 0u);
                     collect(*nextPacket, externalPendingOutputPts_.size() > retained);
                 }
                 return true;
@@ -4429,7 +4432,10 @@ class VideoEncoder::Impl {
     bool runWarmupProbeAndPrepareLivePipeline() {
         const bool previousWarmupState = externalWarmupInProgress_;
         externalWarmupInProgress_ = true;
-        const bool probeSucceeded = runWarmupProbe();
+        bool probeSucceeded = runWarmupProbe();
+        // Some drivers reject the upload filter only on the first input.
+        // Probe host input once, preserving AMF and the requested codec.
+        if (!probeSucceeded && retryAmfWithoutUpload()) probeSucceeded = runWarmupProbe();
         externalWarmupInProgress_ = previousWarmupState;
         if (!probeSucceeded) {
             return false;
@@ -5077,51 +5083,6 @@ class VideoEncoder::Impl {
         return conversionScratchBgra_.data();
     }
 
-    // Limited-range BT.601. With 8-bit inputs, luma is in [16, 235] and
-    // chroma in [16, 240]. Round the 2x2 RGB average before computing U and V.
-    static uint8_t luma601(const uint8_t *p) {
-        return static_cast<uint8_t>(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
-    }
-
-    template <bool interleaved>
-    static void convertPackedBgra420(const uint8_t *pixels, int w, int h,
-                                     uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane) {
-        const size_t stride = static_cast<size_t>(w) * 4;
-        const size_t chromaStride = interleaved ? w : w / 2;
-        int y = 0;
-        for (; y + 1 < h; y += 2) {
-            const auto *top = pixels + y * stride;
-            const auto *bottom = top + stride;
-            auto *yTop = yPlane + static_cast<size_t>(y) * w;
-            auto *yBottom = yTop + w;
-            auto *u = uPlane + (y / 2) * chromaStride;
-            auto *v = vPlane + (y / 2) * chromaStride;
-            int x = 0;
-            for (; x + 1 < w; x += 2, top += 8, bottom += 8) {
-                const int b = (top[0] + top[4] + bottom[0] + bottom[4] + 2) / 4;
-                const int g = (top[1] + top[5] + bottom[1] + bottom[5] + 2) / 4;
-                const int r = (top[2] + top[6] + bottom[2] + bottom[6] + 2) / 4;
-
-                yTop[x] = luma601(top);
-                yTop[x + 1] = luma601(top + 4);
-                yBottom[x] = luma601(bottom);
-                yBottom[x + 1] = luma601(bottom + 4);
-                const int i = interleaved ? x : x / 2;
-                u[i] = static_cast<uint8_t>(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-                v[i] = static_cast<uint8_t>(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
-            }
-            if (x < w) {
-                yTop[x] = luma601(top);
-                yBottom[x] = luma601(bottom);
-            }
-        }
-        if (y < h) {
-            const auto *row = pixels + y * stride;
-            auto *dst = yPlane + static_cast<size_t>(y) * w;
-            for (int x = 0; x < w; ++x) dst[x] = luma601(row + x * 4);
-        }
-    }
-
     void convertBGRAtoNV12(const uint8_t *bgra, int srcW, int srcH, int srcStride,
                            uint8_t *nv12, int dstW, int dstH) {
         const auto *pixels = packedBgraForConversion(bgra, srcW, srcH, srcStride, dstW, dstH);
@@ -5129,7 +5090,7 @@ class VideoEncoder::Impl {
         if ((dstW & 1) || (dstH & 1)) {
             std::fill_n(uv, dstW * dstH / 2, static_cast<uint8_t>(128));
         }
-        convertPackedBgra420<true>(pixels, dstW, dstH, nv12, uv, dstW > 1 ? uv + 1 : uv);
+        detail::convertPackedBgra420<true>(pixels, dstW, dstH, nv12, uv, dstW > 1 ? uv + 1 : uv);
     }
 
     void convertBGRAtoI420(const uint8_t *bgra, int srcW, int srcH, int srcStride,
@@ -5140,7 +5101,7 @@ class VideoEncoder::Impl {
             std::fill_n(uPlane, dstW * dstH / 4, static_cast<uint8_t>(128));
             std::fill_n(vPlane, dstW * dstH / 4, static_cast<uint8_t>(128));
         }
-        convertPackedBgra420<false>(pixels, dstW, dstH, yPlane, uPlane, vPlane);
+        detail::convertPackedBgra420<false>(pixels, dstW, dstH, yPlane, uPlane, vPlane);
     }
 
     static void copyOpaqueBgra(const CapturedFrame &input, uint8_t *dst) {
@@ -5197,6 +5158,8 @@ class VideoEncoder::Impl {
     int handoverPrimingFrames_ = 0;
     bool handoverFirstLivePacket_ = false;
     bool externalLowDelay_ = false;
+    bool externalAmfUpload_ = false;
+    bool disableAmfUpload_ = false;
     bool externalAviInMovie_ = false;
     bool handoverPrefixKeyframeSeen_ = false;
     bool externalForceKeyframeRequested_ = false;
@@ -5236,7 +5199,6 @@ class VideoEncoder::Impl {
     size_t externalPendingInputBytes_ = 0;
     int64_t externalFramesWritten_ = 0;
     std::atomic<EncodeFailureKind> lastEncodeFailureKind_{EncodeFailureKind::None};
-    HANDLE externalStdInWrite_ = nullptr;
     HANDLE externalStdOutRead_ = nullptr;
     HANDLE externalStdErrRead_ = nullptr;
     HANDLE externalProcess_ = nullptr;
