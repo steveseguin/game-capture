@@ -118,7 +118,7 @@ Game Capture can publish a local Spout2 sender from VTube Studio, Warudo, VSeeFa
 
 Spout2 carries video only. Game Capture defaults Spout2 sources to no audio, so choose an output mix or microphone separately when needed. If the sender is missing, enable its Spout output and refresh the list. If it appears but renders black, configure Game Capture and the sender app to use the same GPU in Windows Graphics settings.
 
-**Checking sync in the next Windows build.** If you added `-delay 0` as a workaround for FFmpeg NVENC, remove that override. The low-latency H.264 and HEVC defaults already set it. Leaving **FFmpeg Options** empty enables the [new packet timing optimization](windows-av-timing-2026-12-23.md). Check a short recording at the receiver using a visible event with a matching sound. If the picture still lags, try **Prefer newest frame** and check motion as well. The source app and receiver can each add delay.
+**Checking sync in the next Windows build.** If you added `-delay 0` as a workaround for FFmpeg NVENC, remove that override. The low-latency H.264 and HEVC defaults already set it. Leave **FFmpeg Options** empty to use the [low-delay defaults for NVIDIA, Intel and AMD](windows-encoder-profiling-2026-12-23.md). Check a short recording at the receiver using a visible event with a matching sound. If the picture still lags, try **Prefer newest frame** and check motion as well. The source app and receiver can each add delay.
 
 See the [Game Capture and Spout2 setup guide](https://docs.vdo.ninja/guides/using-game-capture-with-vdo.ninja) for the receiver choices and troubleshooting steps.
 
@@ -167,6 +167,8 @@ Browser transparency requires **Game Capture 0.2.68+** and **VDO.Ninja v31.5+**.
 If **Go Live** crashes with H.264 and Auto or NVIDIA, open **Show advanced settings** and change **Encoder** to **FFmpeg NVENC (Advanced)**. This uses the NVIDIA GPU through FFmpeg and bypasses the Windows Media Foundation encoder. Include your GPU model and driver version in the issue. Share logs and crash dumps privately.
 
 The OBS plugin v1.1.68 native receiver supports H.264 and VP9. HEVC/AV1 encoding availability does not imply that this receiver can play them. Hardware codec support depends on the GPU and driver; check the selected encoder and runtime log instead of assuming a hardware path is active.
+
+For **Software** with **HEVC**, the next Windows build uses Kvazaar when available in the bundled FFmpeg. A custom FFmpeg installation still needs libx265. Verify that your intended receiver can decode HEVC before going live.
 
 Explicit NVENC/QSV can fall below 30 FPS at 4K on the reviewed host. Auto/H.264 passed 4K30 there, but that result is not a guarantee for other hardware. See the [encoder/settings review](obs-encoder-settings-validation-0.2.56-2026-09-07.md) for measured results and the [v0.2.60 packaged validation](release-0.2.60-windows-validation.md) for the latest release coverage.
 

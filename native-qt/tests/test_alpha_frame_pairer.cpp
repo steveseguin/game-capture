@@ -3,6 +3,7 @@
 #include "versus/app/alpha_frame_pairer.h"
 #include "versus/video/h264_color_metadata.h"
 #include "versus/video/async_mft.h"
+#include "versus/video/ffmpeg_avi_pipe.h"
 
 #include <algorithm>
 #include <atomic>
@@ -114,6 +115,55 @@ class TestAlphaFramePairer : public QObject {
         QCOMPARE(have, 1);
         QCOMPARE(pulls, 1);
         QCOMPARE(submissions, 0);
+        // If the caller can deliver both packets, drain both to unblock
+        // the device, then consume the new input request exactly once.
+        have = 2;
+        waits = pulls = 0;
+        QVERIFY(submitAsyncInput(need, have,
+            [&] { if (pulls == 2) need = 1; },
+            [&] { --have; ++pulls; return true; },
+            [&] { ++submissions; return true; },
+            [&] { return ++waits < 3; }, 2));
+        QCOMPARE(have, 0);
+        QCOMPARE(pulls, 2);
+        QCOMPARE(submissions, 1);
+    }
+    void testFramedFfmpegPipe() {
+        using namespace versus::video::detail;
+        // Fake movi and chunk IDs in metadata, odd padding, and two
+        // pictures whose boundaries need no subsequent access unit.
+        const std::vector<uint8_t> header{
+            'R','I','F','F',255,255,255,255,'A','V','I',' ',
+            'J','U','N','K',9,0,0,0,'m','o','v','i','0','0','d','c',0,0,
+            'L','I','S','T',255,255,255,255,'m','o','v','i'};
+        const std::vector<uint8_t> first{'0','0','d','c',5,0,0,0,0,0,1,0x65,1,0};
+        const std::vector<uint8_t> second{'0','0','d','c',4,0,0,0,0,0,1,0x41};
+        auto stream = header;
+        stream.insert(stream.end(), first.begin(), first.end());
+        const size_t end = stream.size();
+        stream.insert(stream.end(), second.begin(), second.end());
+        for (size_t split = 0; split < end; ++split) {
+            std::vector<uint8_t> bytes(stream.begin(), stream.begin() + split), picture;
+            bool inMovie = false;
+            QVERIFY(readAviPicture(bytes, inMovie, picture) == AviRead::Pending);
+            QVERIFY(!inMovie && picture.empty() && bytes.size() == split);
+            bytes.insert(bytes.end(), stream.begin() + split, stream.end());
+            QVERIFY(readAviPicture(bytes, inMovie, picture) == AviRead::Picture);
+            QCOMPARE(picture, (std::vector<uint8_t>{0,0,1,0x65,1}));
+            QVERIFY(inMovie);
+            QVERIFY(readAviPicture(bytes, inMovie, picture) == AviRead::Picture);
+            QCOMPARE(picture, (std::vector<uint8_t>{0,0,1,0x41}));
+            QVERIFY(bytes.empty());
+        }
+        for (size_t offset : {size_t(0), size_t(16), header.size(), header.size() + 7}) {
+            auto bad = stream;
+            bad[offset] = 255;
+            if (offset == 16) bad[offset + 3] = 255;
+            std::vector<uint8_t> picture;
+            bool inMovie = false;
+            QVERIFY(readAviPicture(bad, inMovie, picture) == AviRead::Invalid);
+            QVERIFY(picture.empty());
+        }
     }
     void testH264AccessUnitKeyframeTruthAndAlphaStartup();
     void testSoftwareH264ColorMetadataMatchesFfmpeg();

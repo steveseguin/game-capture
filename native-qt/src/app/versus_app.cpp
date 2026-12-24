@@ -7516,7 +7516,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
         }
         const bool outputPending = !encodeOk && encodeFailureKind == video::EncodeFailureKind::OutputPending;
         awaitingEncoderOutput |= outputPending;
-        if (!encodeOk && !outputPending) {
+        // An async transform may return an earlier output while refusing
+        // this input. Deliver the packet but still count the missed input.
+        if ((!encodeOk && !outputPending) || encodeFailureKind == video::EncodeFailureKind::Backpressure) {
             if (encodeFailureKind == video::EncodeFailureKind::Timeout ||
                 encodeFailureKind == video::EncodeFailureKind::Backpressure) {
                 videoEncodeTimeouts_.fetch_add(1, std::memory_order_relaxed);
@@ -7763,7 +7765,7 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
 #endif
             if (keyframe_policy::shouldRearmAfterPacket(
                     requestAppliesToReturnedPacket,
-                    hqPacket.isKeyframe,
+                    hqPacket.isKeyframe || nextHqPacket.isKeyframe,
                     externalFfmpegEncoder)) {
                 pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
             }
@@ -9132,8 +9134,8 @@ void VersusApp::startEncodeThread() {
                     const auto mode = frameQueueMode_.load();
                     const auto now = outputFrameTimestamp100ns(Clock::now());
                     const auto interval100ns = frameInterval.count() / 100;
-                    const bool lowDelay = mode == FrameQueueMode::LowDelay ||
-                                          (mode == FrameQueueMode::Normal && followSpout && !externalOutput_.load());
+                    const bool directSpout = mode == FrameQueueMode::Normal && followSpout && !externalOutput_.load();
+                    const bool lowDelay = mode == FrameQueueMode::LowDelay || directSpout;
                     // Allow a pair of closely spaced captures. Skip
                     // the older one only if it is already well past its slot.
                     if (lowDelay && pendingVideoFrames_.size() > 1 &&
@@ -9153,7 +9155,7 @@ void VersusApp::startEncodeThread() {
                         // their existing clock, including after encoder stalls.
                         // Ignore isolated jitter. Leave a small capture margin
                         // so the next tick does not race the compositor.
-                        const auto margin = lowDelay ? interval100ns / 3 : 40000;
+                        const auto margin = directSpout ? interval100ns / 6 : lowDelay ? interval100ns / 3 : 40000;
                         if ((lowDelay || mode == FrameQueueMode::LatestOnly) &&
                             age > margin && age < interval100ns * (lowDelay ? 2 : 1)) {
                             earlyFrames = std::min(earlyFrames + 1, 3);

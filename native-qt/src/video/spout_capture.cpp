@@ -22,13 +22,6 @@ namespace versus::video {
 
 namespace {
 
-int64_t steadyTimestamp100ns() {
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-               .count() /
-           100;
-}
-
 #if defined(_WIN32) && defined(VERSUS_USE_SPOUT)
 bool parseSpoutDuplicateSuffix(
     const std::string &name,
@@ -423,7 +416,9 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             frame.width = static_cast<int>(impl_->senderWidth);
             frame.height = static_cast<int>(impl_->senderHeight);
             frame.stride = frame.width * 4;
-            frame.timestamp = steadyTimestamp100ns();
+            // A GPU readback stall is processing time, not a newer picture.
+            frame.timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                readStart.time_since_epoch()).count() / 100;
             frame.format = CapturedFrame::Format::BGRA;
             frame.data = impl_->pixelBuffer;
             if (premultiplied) detail::unpremultiplyBgra(frame.data.data(), frame.data.size());

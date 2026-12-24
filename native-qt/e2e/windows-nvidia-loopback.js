@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name [--timestamps]] [--ffmpeg-h264 | --hevc]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name [--timestamps]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--fps=30|60]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -24,14 +24,21 @@ const spout = process.argv.find(arg => arg.startsWith('--spout-sender='));
 const timestamps = process.argv.includes('--timestamps');
 if (timestamps) assert(spout, 'Timestamps require a local Spout sender with --pattern=timestamp');
 if (spout) assert(!motion && spout.slice('--spout-sender='.length).trim(), 'Use a named Spout source or --motion');
-const hevc = process.argv.includes('--hevc');
-const ffmpeg = hevc || process.argv.includes('--ffmpeg-h264');
-assert(!(hevc && process.argv.includes('--ffmpeg-h264')), 'Choose one codec per run');
+const requested = process.argv.find(arg => arg.startsWith('--cases='))?.slice(8);
+const rate = Number(process.argv.find(arg => arg.startsWith('--fps='))?.slice(6) ?? 60);
+assert([30, 60].includes(rate), 'Use --fps=30 or --fps=60');
+const hevc = process.argv.includes('--hevc'), avc = process.argv.includes('--ffmpeg-h264');
+assert(Number(hevc) + Number(avc) + Number(requested !== undefined) <= 1, 'Choose one encoder selection method');
+const cases = requested?.split(',') ?? (hevc ? ['ffmpeg_nvenc.h265'] : avc ? ['ffmpeg_nvenc.h264'] : null);
+for (const entry of cases ?? []) {
+  assert(/^(?:(?:auto|nvenc)\.h264|(?:ffmpeg_nvenc|qsv|amf)\.(?:h264|h265|av1)|software\.(?:h264|h265|av1|vp9))$/.test(entry),
+    'Unsupported encoder.codec case ' + entry);
+}
 const scene = require('./windows-nvidia-motion');
 const quantile = (a, f) => a.slice().sort((a,b) => a-b)[Math.floor((a.length - 1) * f)];
 
 async function run(browser, index, source, renderer) {
-  const encoder = ffmpeg ? 'ffmpeg_nvenc' : index % 2 ? 'nvenc' : 'auto';
+  const [encoder, videoCodec] = cases ? cases[index % cases.length].split('.') : [index % 2 ? 'nvenc' : 'auto', 'h264'];
   const directory = path.join(output, String(index));
   fs.mkdirSync(directory);
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
@@ -49,8 +56,8 @@ async function run(browser, index, source, renderer) {
   const trace = path.join(directory, 'frames.csv');
   const input = spout ? [spout, '--source=spout'] : ['--window=' + title, '--source=window'];
   const app = spawn(publisher, ['--headless', ...input, '--audio-source=none',
-    '--resolution=1920x1080', '--fps=60', '--bitrate-kbps=12000', '--video-encoder=' + encoder,
-    '--video-codec=' + (hevc ? 'h265' : 'h264'), '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
+    '--resolution=1920x1080', '--fps=' + rate, '--bitrate-kbps=12000', '--video-encoder=' + encoder,
+    '--video-codec=' + videoCodec, '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
     '--password=false', '--ice-mode=host', '--duration-ms=' + (+seconds * 1000 + 5500)],
     { cwd: path.dirname(publisher), windowsHide: true, stdio: ['ignore', log, log],
       env: { ...process.env, LOCALAPPDATA: directory, VERSUS_FRAME_TRACE: trace, GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING: '1' } });
@@ -141,7 +148,7 @@ async function run(browser, index, source, renderer) {
     const starts = new Map(submits.map(row => [row[3], Number(row[1])]));
     const delays = rows.filter(r => r[0] === 'packet' && starts.has(r[3]))
       .map(r => (Number(r[1]) - starts.get(r[3])) / 10000);
-    const stats = { index, encoder, active, codec, source: spout ? 'spout' : 'window', fps, freshFps, tail,
+    const stats = { index, encoder, active, codec, rate, source: spout ? 'spout' : 'window', fps, freshFps, tail,
       ...(timing && { observations: timing.observations, decodedStamps: timing.ages.length,
         repeatedStamps: timing.repeated, reversedStamps: timing.reversed,
         sourceToDisplayP50: quantile(timing.ages, .5), sourceToDisplayP95: quantile(timing.ages, .95) }),
@@ -149,6 +156,7 @@ async function run(browser, index, source, renderer) {
       captureToSubmitP50: quantile(captureAge, .5), captureToSubmitP95: quantile(captureAge, .95),
       captureToPtsAbsP50: quantile(timestampError, .5), captureToPtsAbsP95: quantile(timestampError, .95),
       submitToPacketP50: quantile(delays, .5), submitToPacketP95: quantile(delays, .95),
+      submitToPacketP99: quantile(delays, .99), receiverDropped: after.framesDropped - before.framesDropped,
       ...(motion ? { renderer, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp),
         cpuMean: usage.reduce((s,v) => s+v,0) / usage.length, ...quality } : {}), width: after.frameWidth, height: after.frameHeight,
       packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing,
@@ -170,32 +178,37 @@ async function run(browser, index, source, renderer) {
     }
     assert.equal(stats.width, 1920);
     assert.equal(stats.height, 1080);
-    assert.equal(codec?.toLowerCase(), hevc ? 'video/h265' : 'video/h264', 'Unexpected receiver codec');
-    if (ffmpeg) {
-      assert.equal(active, hevc ? 'FFmpeg hevc_nvenc' : 'FFmpeg h264_nvenc');
-      assert(stats.warmupFrame <= 3, 'NVENC warm-up queued extra frames');
-      assert(stats.submitToPacketP50 < 1000 / 30, 'NVENC median delay reached two frames at 60 fps');
-    } else {
+    assert.equal(codec?.toLowerCase(), 'video/' + videoCodec, 'Unexpected receiver codec');
+    if (encoder === 'software') {
+      assert.equal(active, { h264: 'H264 Encoder MFT', h265: 'FFmpeg libkvazaar',
+        av1: 'FFmpeg libaom-av1', vp9: 'FFmpeg libvpx-vp9' }[videoCodec]);
+    } else if (encoder === 'nvenc' || encoder === 'auto') {
       assert(active === 'NVIDIA H.264 Encoder MFT' && logs.includes("Async MFT mode enabled for 'NVIDIA H.264 Encoder MFT'"),
         'NVIDIA MFT unavailable or fell back to another encoder');
       assert.equal(stats.incompleteDrains, 0, 'NVIDIA drain timed out');
       assert.equal(stats.drains, 2, 'Expected complete drains at warm-up and shutdown');
       assert.equal(stats.shutdowns, 2, 'Expected two completed NVIDIA activation shutdowns');
+    } else {
+      const suffix = encoder === 'ffmpeg_nvenc' ? 'nvenc' : encoder;
+      assert.equal(active, 'FFmpeg ' + (videoCodec === 'h265' ? 'hevc' : videoCodec) + '_' + suffix);
+      if (suffix === 'nvenc') assert(stats.warmupFrame <= 3, 'NVENC warm-up queued extra frames');
+      assert(stats.submitToPacketP50 < 2000 / rate, 'Hardware median delay reached two frames');
     }
     assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
+    assert.equal(stats.receiverDropped, 0, 'Receiver dropped decoded video');
     assert.equal(stats.backpressure, false, 'Encoder refused input');
     assert.equal(missing, 0, 'Unmatched video submission before teardown');
     assert.deepEqual(packetPts, submits.slice(0, submits.length - tail).map(row => row[3]),
       'Encoder returned a duplicate, unknown or out-of-order packet');
     assert(packetPts.every((pts, i) => !i || Number(pts) > Number(packetPts[i-1])), 'Video timestamps went backwards');
-    assert(submits.length > 60 && fps >= 58, 'Check frame cadence');
+    assert(submits.length > rate && fps >= rate - 2, 'Check frame cadence');
     if (motion) assert(stats.sourceFps >= 50, 'Source too slow');
-    if (motion || spout) assert(freshFps >= 50, 'Too few distinct captures for the motion benchmark');
+    if (motion || spout) assert(freshFps >= rate * 5 / 6, 'Too few distinct captures for the motion benchmark');
     if (spout) {
-      assert(stats.captureToSubmitP50 < 1000 / 60, 'Spout capture is queued for an extra frame');
+      assert(stats.captureToSubmitP50 < 1000 / rate, 'Spout capture is queued for an extra frame');
       assert(stats.captureToPtsAbsP50 < 5, 'Video timestamps drifted from the Spout capture clock');
     } else if (freshSubmits.length >= 30) {
-      assert(stats.captureToPtsAbsP50 < 1000 / 60, 'Fresh window timestamps are more than a frame from capture');
+      assert(stats.captureToPtsAbsP50 < 1000 / rate, 'Fresh window timestamps are more than a frame from capture');
     }
   } finally {
     clearTimeout(timeout);
@@ -228,7 +241,7 @@ async function run(browser, index, source, renderer) {
       requestAnimationFrame(draw);
     });
     browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
-    for (let i = 0; i < +count; ++i) {
+    for (let i = 0; i < +count * (cases?.length ?? 1); ++i) {
       try { await run(browser, i, page, renderer); }
       catch (e) { console.error(i, e); process.exitCode = 1; }
     }

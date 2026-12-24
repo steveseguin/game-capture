@@ -48,6 +48,7 @@ extern "C" {
 // Windows Media Foundation H264 encoder fallback
 #ifdef _WIN32
 #include "versus/video/async_mft.h"
+#include "versus/video/ffmpeg_avi_pipe.h"
 #include "versus/video/frame_waiter.h"
 #include <mfapi.h>
 #include <mfidl.h>
@@ -1098,6 +1099,9 @@ FfmpegProbeInfo probeFfmpegImpl(const std::string &configuredPath) {
     }
 
     info.hasLibvpxVp9 = textContainsInsensitive(encoderProbe.output, "libvpx-vp9");
+#ifdef _WIN32
+    info.hasLibkvazaar = textContainsInsensitive(encoderProbe.output, "libkvazaar");
+#endif
 #if defined(__APPLE__) || defined(__linux__)
     info.hasLibaomAv1 = textContainsInsensitive(encoderProbe.output, "libaom-av1");
 #endif
@@ -1592,8 +1596,8 @@ class VideoEncoder::Impl {
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
             }
         }
-        // Annex-B framing retains the last access unit until the next AUD.
-        // All eight identities are marked discard, including that final unit.
+        // All eight identities are marked discard, including any unfinished
+        // picture that the raw Annex B parser retains until the next AUD.
         while (std::chrono::steady_clock::now() < deadline) {
             {
                 std::lock_guard<std::mutex> lock(externalIoMutex_);
@@ -2132,15 +2136,20 @@ class VideoEncoder::Impl {
 
         if (asyncMft_) {
             using namespace std::chrono;
+            const bool lowDelay = nextPacket && config_.lowLatency;
+            const unsigned outputSlots = lowDelay ? 2 : 1;
+            const auto start = steady_clock::now();
             // Budget at most a quarter frame for backpressure. A coarse Sleep(1)
             // may consume a whole 60 Hz frame on Windows.
-            const auto deadline = steady_clock::now() +
+            const auto deadline = start +
                 microseconds(std::clamp(250000 / std::max(1, config_.frameRate), 250, 4000));
-            bool produced = false;
+            unsigned packets = 0;
             HRESULT outputHr = S_OK;
             auto collect = [&] {
                 --pendingHaveOutputEvents_;
-                outputHr = pullOutput(output, produced);
+                bool produced = false;
+                outputHr = pullOutput(packets ? *nextPacket : output, produced);
+                if (produced) ++packets;
                 if (outputHr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
                     pendingHaveOutputEvents_ = 0;
                 } else if (FAILED(outputHr) && outputHr != MF_E_TRANSFORM_STREAM_CHANGE) {
@@ -2161,25 +2170,51 @@ class VideoEncoder::Impl {
                     if (inputHr != MF_E_NOTACCEPTING || now >= deadline) return false;
                     inputWaiter_.waitUntil(std::min(deadline, now + microseconds(250)));
                     return true;
-                });
+                }, outputSlots);
             if (!accepted) {
                 const bool busy = inputHr == MF_E_NOTACCEPTING;
                 if (!busy && reusedStorage) resetRgbBuffers();
                 if (++asyncInputFailures_ % 100 == 1) {
                     spdlog::warn("[MFEncoder] Async input {} hr=0x{:08x} (count={}, previousOutput={})",
                                  busy ? "backpressure" : "failed", static_cast<unsigned>(inputHr),
-                                 asyncInputFailures_, produced);
+                                 asyncInputFailures_, packets != 0);
                 }
                 lastEncodeFailureKind_.store(busy ? EncodeFailureKind::Backpressure : EncodeFailureKind::IoFailure,
                                              std::memory_order_relaxed);
-                return produced;
+                return packets != 0;
             }
             recordSubmittedSource();
             ++frameCount_;
-            if (produced) return true;
-
-            pumpAsyncEvents();
-            if (pendingHaveOutputEvents_ > 0 && collect()) return true;
+            // The first output notification usually follows ProcessInput by
+            // a few milliseconds. Poll within this slot instead of adding an
+            // entire frame period. Keep the original single poll during warmup
+            // and for callers that cannot handle two packets in order.
+            const auto outputDeadline = start + microseconds(
+                std::min(6000, 500000 / std::max(1, config_.frameRate)));
+            bool waitedForSecond = false;
+            while (packets < outputSlots) {
+                pumpAsyncEvents();
+                if (pendingHaveOutputEvents_ > 0 && !collect()) break;
+                if (!lowDelay || packets == outputSlots || mfPendingSourceTimestamps_.empty()) break;
+                if (packets) {
+                    // An unmatched old timestamp is not evidence that the
+                    // current picture is pending. Some transforms also retain
+                    // one input until the next arrives. Retry periodically,
+                    // without holding every ready output to the deadline.
+                    if (output.sourceTimestamp == sourceTimestamp) break;
+                    if (secondOutputCooldown_) {
+                        --secondOutputCooldown_;
+                        break;
+                    }
+                    waitedForSecond = true;
+                }
+                const auto now = steady_clock::now();
+                if (now >= outputDeadline) break;
+                inputWaiter_.waitUntil(std::min(outputDeadline, now + microseconds(250)));
+            }
+            if (waitedForSecond && packets == 1) secondOutputCooldown_ = 8;
+            else if (packets == 2 || mfPendingSourceTimestamps_.empty()) secondOutputCooldown_ = 0;
+            if (packets) return true;
             // An accepted input with no corresponding output yet is normal
             // pipeline latency. Do not count it as a hardware encoder failure.
             if (SUCCEEDED(outputHr) || outputHr == MF_E_TRANSFORM_NEED_MORE_INPUT) {
@@ -2450,7 +2485,10 @@ class VideoEncoder::Impl {
         };
         switch (config_.codec) {
             case VideoCodec::H265:
-                chooseEncoder("hevc_nvenc", "hevc_qsv", "hevc_amf", "libx265");
+                // The bundled Windows build excludes GPL encoders. Keep the
+                // existing x265 pipeline for user-supplied FFmpeg builds.
+                chooseEncoder("hevc_nvenc", "hevc_qsv", "hevc_amf",
+                              ffmpegInfo.bundled && ffmpegInfo.hasLibkvazaar ? "libkvazaar" : "libx265");
                 externalOutputFormat_ = ExternalOutputFormat::AnnexB;
                 break;
             case VideoCodec::AV1:
@@ -2471,8 +2509,13 @@ class VideoEncoder::Impl {
         externalUsingHardware_ = encoderName.find("_nvenc") != std::string::npos ||
                                  encoderName.find("_qsv") != std::string::npos ||
                                  encoderName.find("_amf") != std::string::npos;
-        externalLowDelayNvenc_ = (encoderName == "h264_nvenc" || encoderName == "hevc_nvenc") &&
-                                  config_.lowLatency && bFrames == 0 && config_.ffmpegOptions.empty();
+        externalLowDelay_ = (externalUsingHardware_ || encoderName == "libkvazaar") &&
+                            config_.lowLatency && bFrames == 0 && config_.ffmpegOptions.empty() &&
+                            !config_.enableAlpha && !config_.packedAlpha;
+        // The bundled muxer preserves Annex B and records each picture's
+        // exact length. A raw elementary pipe needs the next frame's AUD.
+        if (externalLowDelay_ && ffmpegInfo.bundled && externalOutputFormat_ == ExternalOutputFormat::AnnexB)
+            externalOutputFormat_ = ExternalOutputFormat::Avi;
         externalEncoderName_ = "FFmpeg " + encoderName;
         externalIvfHeaderParsed_ = false;
         externalInputIsNv12_ = true;
@@ -2616,6 +2659,11 @@ class VideoEncoder::Impl {
             args.push_back("veryfast");
             args.push_back("-tune");
             args.push_back("zerolatency");
+        } else if (encoderName == "libkvazaar") {
+            // Apply GOP overrides after the preset. Keep input order and
+            // repeat VPS/SPS/PPS at every IDR so a late viewer can decode.
+            args.insert(args.end(), {"-kvazaar-params", "preset=ultrafast,threads=" +
+                std::to_string(softwareWorkers) + ",owf=0,gop=0,vps-period=1,period=" + std::to_string(gop)});
         } else if (encoderName == "libx265") {
             args.insert(args.end(), {"-x265-params", "pools=" + std::to_string(softwareWorkers) +
                 ":frame-threads=1:bframes=0:rc-lookahead=0"});
@@ -2697,7 +2745,7 @@ class VideoEncoder::Impl {
             }
         } else {
             args.push_back("-pix_fmt");
-            args.push_back(qsvHardwareUpload ? "qsv" : "nv12");
+            args.push_back(qsvHardwareUpload ? "qsv" : encoderName == "libkvazaar" ? "yuv420p" : "nv12");
         }
 
         if (externalInputIsNv12_) {
@@ -2732,8 +2780,6 @@ class VideoEncoder::Impl {
             args.push_back(encoderName == "h264_amf"
                 ? "h264_metadata=aud=insert"
                 : "h264_metadata=aud=insert,dump_extra=freq=keyframe");
-            args.push_back("-f");
-            args.push_back("h264");
         } else if (config_.codec == VideoCodec::H265) {
             // AMF already inserts AUDs via -aud 1. Some AMD drivers expose
             // extradata without a VPS, which makes hevc_metadata abort before
@@ -2742,12 +2788,13 @@ class VideoEncoder::Impl {
                 args.push_back("-bsf:v");
                 args.push_back("hevc_metadata=aud=insert");
             }
-            args.push_back("-f");
-            args.push_back("hevc");
-        } else if (config_.codec == VideoCodec::AV1 || config_.codec == VideoCodec::VP9) {
-            args.push_back("-f");
-            args.push_back("ivf");
         }
+        if (externalOutputFormat_ == ExternalOutputFormat::Avi)
+            args.insert(args.end(), {"-flush_packets", "1", "-f", "avi"});
+        else if (externalOutputFormat_ == ExternalOutputFormat::Ivf)
+            args.insert(args.end(), {"-f", "ivf"});
+        else
+            args.insert(args.end(), {"-f", config_.codec == VideoCodec::H264 ? "h264" : "hevc"});
         args.push_back("-");
 
         std::wstring command = quoteCommandArg(externalFfmpegPath_.wstring());
@@ -2859,6 +2906,7 @@ class VideoEncoder::Impl {
         externalPacketCount_ = 0;
         externalFirstPacketLogged_ = false;
         externalForceKeyframeRequested_ = false;
+        externalAviInMovie_ = false;
         externalIvfHeaderParsed_ = false;
         usingExternalFfmpeg_ = true;
 
@@ -3456,7 +3504,7 @@ class VideoEncoder::Impl {
         return nalType == 9;
     }
 
-    bool popExternalAnnexBPacket(EncodedPacket &output) {
+    bool readRawPicture(std::vector<uint8_t> &picture) {
         while (!externalOutputBuffer_.empty()) {
             size_t firstAud = std::string::npos;
             size_t secondAud = std::string::npos;
@@ -3503,28 +3551,27 @@ class VideoEncoder::Impl {
                 continue;
             }
 
-            output.data = std::move(candidate);
-            int64_t pts = 0;
-            int64_t sourceTimestamp = std::numeric_limits<int64_t>::min();
-            if (externalPendingOutputPts_.tryPop(pts)) {
-                sourceTimestamp = pts;
-            } else {
-                pts = (externalPacketCount_ * 10000000LL) / std::max(1, config_.frameRate);
-            }
-            output.pts = pts;
-            output.dts = pts;
-            output.sourceTimestamp = sourceTimestamp;
-            output.codec = config_.codec;
-            output.isKeyframe = packetContainsKeyframe(output.data, config_.codec);
-            externalPacketCount_++;
-
-            if (!externalFirstPacketLogged_) {
-                spdlog::info("[FFmpegEncoder] First packet encoded successfully, size={}", output.data.size());
-                externalFirstPacketLogged_ = true;
-            }
+            picture = std::move(candidate);
             return true;
         }
         return false;
+    }
+
+    bool popExternalAnnexBPacket(EncodedPacket &output) {
+        if (externalOutputFormat_ == ExternalOutputFormat::Avi) {
+            const auto result = detail::readAviPicture(externalOutputBuffer_, externalAviInMovie_, output.data);
+            if (result == detail::AviRead::Pending) return false;
+            if (result == detail::AviRead::Invalid || !packetContainsVcl(output.data, config_.codec)) {
+                spdlog::warn("[FFmpegEncoder] Invalid framed video output");
+                output = {};
+                externalReaderFailed_ = true;
+                return false;
+            }
+        } else if (!readRawPicture(output.data)) {
+            return false;
+        }
+        output.isKeyframe = packetContainsKeyframe(output.data, config_.codec);
+        return finishExternalPacket(output);
     }
 
     static uint32_t readLe32(const uint8_t *data) {
@@ -3566,6 +3613,13 @@ class VideoEncoder::Impl {
                            externalOutputBuffer_.begin() + 12 + frameSize);
         externalOutputBuffer_.erase(externalOutputBuffer_.begin(),
                                     externalOutputBuffer_.begin() + 12 + frameSize);
+        // Derive the flag from the encoded IVF payload. Configuration intent is
+        // not proof that a packet is independently decodable.
+        output.isKeyframe = detail::ivfFrameIsKeyframe(config_.codec, output.data);
+        return finishExternalPacket(output);
+    }
+
+    bool finishExternalPacket(EncodedPacket &output) {
         int64_t queuedSourceTimestamp = 0;
         if (externalPendingOutputPts_.tryPop(queuedSourceTimestamp)) {
             output.pts = queuedSourceTimestamp;
@@ -3576,9 +3630,6 @@ class VideoEncoder::Impl {
         }
         output.dts = output.pts;
         output.codec = config_.codec;
-        // Derive the flag from the encoded IVF payload. Configuration intent is
-        // not proof that a packet is independently decodable.
-        output.isKeyframe = detail::ivfFrameIsKeyframe(config_.codec, output.data);
         externalPacketCount_++;
 
         if (!externalFirstPacketLogged_) {
@@ -3687,22 +3738,23 @@ class VideoEncoder::Impl {
         }
         externalFramesSubmitted_++;
 
-        // Each Annex B packet closes at the next AUD. Let the first live
-        // input through immediately, then collect the previous complete
-        // picture as soon as the reader signals it. Include conversion in
-        // the budget and allow at most one extra packet after a late read.
+        // Collect complete pictures as soon as the reader signals them.
+        // Include conversion in the budget and allow one extra packet to
+        // drain startup backlog. Only raw Annex B needs a subsequent AUD.
         // Prepared replacements must discard their priming frames and verify
         // the first live keyframe before resuming normal packet collection.
-        const bool pipelined = nextPacket && externalLowDelayNvenc_ &&
+        const bool pipelined = (nextPacket || externalOutputFormat_ == ExternalOutputFormat::Avi) &&
+                               externalLowDelay_ &&
                                !externalWarmupInProgress_ && !handoverFirstLivePacket_;
-        if (pipelined && (externalFramesSubmitted_ == 1 || externalFirstPacketLogged_)) {
+        const bool raw = externalOutputFormat_ == ExternalOutputFormat::AnnexB;
+        if (pipelined && ((raw && externalFramesSubmitted_ == 1) || externalFirstPacketLogged_)) {
             const auto deadline = started + std::chrono::microseconds(
-                std::min(8000, 500000 / std::max(1, config_.frameRate)));
+                std::min(12000, 750000 / std::max(1, config_.frameRate)));
             std::unique_lock lock(externalIoMutex_);
-            auto collect = [&](EncodedPacket &packet) {
-                while (externalPendingOutputPts_.size() > 1) {
+            auto collect = [&](EncodedPacket &packet, bool wait) {
+                while (externalPendingOutputPts_.size() > (raw ? 1u : 0u)) {
                     if (popExternalPacket(packet)) return true;
-                    if (externalReaderFailed_ || externalWriterFailed_ || externalIoStopRequested_ ||
+                    if (!wait || externalReaderFailed_ || externalWriterFailed_ || externalIoStopRequested_ ||
                         std::chrono::steady_clock::now() >= deadline) break;
                     const auto bytes = externalOutputBuffer_.size();
                     externalIoCv_.wait_until(lock, deadline, [&] {
@@ -3712,8 +3764,15 @@ class VideoEncoder::Impl {
                 }
                 return false;
             };
-            if (collect(output)) {
-                collect(*nextPacket);
+            if (collect(output, true)) {
+                // AMF normally retains one input, and a raw pipe needs
+                // another AUD. Wait only for backlog beyond that floor or
+                // one late read can leave us a frame behind indefinitely.
+                if (nextPacket) {
+                    const unsigned retained = (raw ? 1u : 0u) +
+                        (config_.preferredHardware == HardwareEncoder::AMF ? 1u : 0u);
+                    collect(*nextPacket, externalPendingOutputPts_.size() > retained);
+                }
                 return true;
             }
             if (!externalReaderFailed_ && !externalWriterFailed_ && !externalIoStopRequested_) {
@@ -3724,6 +3783,12 @@ class VideoEncoder::Impl {
         }
 
         int waitBudgetMs = std::max(10, (3000 / std::max(1, config_.frameRate)));
+        // Cold Intel driver startup may take hundreds of milliseconds.
+        // Give it time before filling the three-slot writer queue. Subsequent
+        // packets use the short, per-frame deadline above.
+        if ((pipelined || externalWarmupInProgress_) && !externalFirstPacketLogged_ &&
+            config_.preferredHardware == HardwareEncoder::QuickSync)
+            waitBudgetMs = std::max(waitBudgetMs, 100);
         // Hardware encoding and pipe IO already run asynchronously. Once the
         // pipeline is producing packets, waiting here for a later access unit
         // can hold up the very next input it needs and exceed a 60 fps slot.
@@ -3731,11 +3796,10 @@ class VideoEncoder::Impl {
         // and let the output pacer admit the next frame on time.
         // Length-delimited IVF output does not need a following frame boundary;
         // retain its existing wait to avoid adding a frame of delivery latency.
-        if (externalUsingHardware_ && config_.lowLatency && externalOutputFormat_ == ExternalOutputFormat::AnnexB &&
+        if (externalUsingHardware_ && config_.lowLatency && externalOutputFormat_ != ExternalOutputFormat::Ivf &&
             externalFirstPacketLogged_ && !externalWarmupInProgress_) waitBudgetMs = 0;
-        // The first live access unit needs the following frame's AUD to close
-        // it. Preparation has already proved this process healthy: waiting
-        // here only delays admission of that next fresh input.
+        // Preparation has proved this process healthy. Poll until the first
+        // live keyframe without blocking subsequent fresh inputs.
         if (handoverFirstLivePacket_) waitBudgetMs = 0;
         if (config_.codec == VideoCodec::VP9) {
             waitBudgetMs = std::max(waitBudgetMs, std::max(100, (6000 / std::max(1, config_.frameRate))));
@@ -3882,6 +3946,7 @@ class VideoEncoder::Impl {
 
     enum class ExternalOutputFormat {
         AnnexB,
+        Avi,
         Ivf
     };
 
@@ -4538,6 +4603,7 @@ class VideoEncoder::Impl {
 
     void detectAsyncMode() {
         asyncMft_ = false;
+        secondOutputCooldown_ = 0;
         pendingNeedInputEvents_ = 0;
         pendingHaveOutputEvents_ = 0;
         eventGenerator_.Reset();
@@ -5130,7 +5196,8 @@ class VideoEncoder::Impl {
     bool externalWarmupInProgress_ = false;
     int handoverPrimingFrames_ = 0;
     bool handoverFirstLivePacket_ = false;
-    bool externalLowDelayNvenc_ = false;
+    bool externalLowDelay_ = false;
+    bool externalAviInMovie_ = false;
     bool handoverPrefixKeyframeSeen_ = false;
     bool externalForceKeyframeRequested_ = false;
     bool externalFirstPacketLogged_ = false;
@@ -5140,6 +5207,7 @@ class VideoEncoder::Impl {
     detail::FrameWaiter inputWaiter_;
     uint64_t asyncInputFailures_ = 0;
     int pendingNeedInputEvents_ = 0;
+    unsigned secondOutputCooldown_ = 0;
     int pendingHaveOutputEvents_ = 0;
     int64_t frameCount_ = 0;
     int64_t lastInputTimestamp_ = 0;
