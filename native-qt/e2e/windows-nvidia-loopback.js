@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--fps=30|60] [--profile-cpu]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -30,6 +30,11 @@ if (spout) assert(!motion && spout.slice('--spout-sender='.length).trim(), 'Use 
 const requested = process.argv.find(arg => arg.startsWith('--cases='))?.slice(8);
 const rate = Number(process.argv.find(arg => arg.startsWith('--fps='))?.slice(6) ?? 60);
 assert([30, 60].includes(rate), 'Use --fps=30 or --fps=60');
+const resolution = process.argv.find(arg => arg.startsWith('--resolution='))?.slice(13) ?? '1920x1080';
+assert(/^[1-9][0-9]*x[1-9][0-9]*$/.test(resolution), 'Use --resolution=WIDTHxHEIGHT');
+const [width, height] = resolution.split('x').map(Number);
+assert(width % 2 === 0 && height % 2 === 0, 'Use even video dimensions');
+if (timestamps) assert(width * 9 === height * 16, 'Use 16:9 output for the timestamp pattern');
 const hevc = process.argv.includes('--hevc'), avc = process.argv.includes('--ffmpeg-h264');
 assert(Number(hevc) + Number(avc) + Number(requested !== undefined) <= 1, 'Choose one encoder selection method');
 const cases = requested?.split(',') ?? (hevc ? ['ffmpeg_nvenc.h265'] : avc ? ['ffmpeg_nvenc.h264'] : null);
@@ -59,7 +64,7 @@ async function run(browser, index, source, renderer) {
   const trace = path.join(directory, 'frames.csv');
   const input = spout ? [spout, '--source=spout'] : ['--window=' + title, '--source=window'];
   const app = spawn(publisher, ['--headless', ...input, '--audio-source=none',
-    '--resolution=1920x1080', '--fps=' + rate, '--bitrate-kbps=12000', '--video-encoder=' + encoder,
+    '--resolution=' + resolution, '--fps=' + rate, '--bitrate-kbps=12000', '--video-encoder=' + encoder,
     '--video-codec=' + videoCodec, '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
     '--password=false', '--ice-mode=host', '--duration-ms=' + (+seconds * 1000 + 5500)],
     { cwd: path.dirname(publisher), windowsHide: true, stdio: ['ignore', log, log],
@@ -130,7 +135,15 @@ async function run(browser, index, source, renderer) {
     const timing = timestamps && await page.evaluate(() => window.frameTimes);
     const end = motion && await source.evaluate(() => window.presentations);
     const codec = await page.evaluate(async id => (await pc.getStats()).get(id)?.mimeType, after.codecId);
-    const fps = (after.framesDecoded - before.framesDecoded) * 1000 / (after.timestamp - before.timestamp);
+    const decoded = after.framesDecoded - before.framesDecoded;
+    const elapsedMs = after.timestamp - before.timestamp;
+    const fps = decoded * 1000 / elapsedMs;
+    const emitted = after.jitterBufferEmittedCount - before.jitterBufferEmittedCount;
+    // Use deltas over the observation window so setup stalls don't inflate
+    // the mean delay. The decoder and jitter buffer count different events.
+    const jitterBufferMs = emitted > 0
+      ? (after.jitterBufferDelay - before.jitterBufferDelay) * 1000 / emitted : undefined;
+    const decodeMs = decoded > 0 ? (after.totalDecodeTime - before.totalDecodeTime) * 1000 / decoded : undefined;
     assert.equal(await closed, 0, 'Publisher failed during streaming or shutdown');
     const logs = fs.readFileSync(path.join(directory, 'publisher.log'), 'utf8');
     const active = logs.match(/Video encoder selected .*active='([^']+)'/)?.[1];
@@ -198,7 +211,8 @@ async function run(browser, index, source, renderer) {
       ...(motion && { renderer, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp) }),
       ...(profileCpu && { cpuMean: usage.reduce((s,v) => s+v,0) / usage.length }),
       ...(spout && { bufferedReadback: /Using (buffered texture|DX11 staging) readback/.test(logs) }),
-      width: after.frameWidth, height: after.frameHeight,
+      width: after.frameWidth, height: after.frameHeight, jitterBufferMs, decodeMs,
+      receivedKbps: (after.bytesReceived - before.bytesReceived) * 8 / elapsedMs,
       packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing,
       inputFormat: logs.match(/Input type set: (\w+)/)?.[1],
       drains: (logs.match(/NVIDIA MFT drained/g) || []).length,
@@ -216,8 +230,9 @@ async function run(browser, index, source, renderer) {
     }
     if (profileCpu) assert(usage.length && Number.isFinite(stats.cpuMean), 'Missing publisher CPU samples');
     if (motion || colorBars) assert(stats.swatchMaxError < 36, 'Check decoded color patches');
-    assert.equal(stats.width, 1920);
-    assert.equal(stats.height, 1080);
+    if (colorBars && stats.paddingMax !== null) assert(stats.paddingMax < 16, 'Check black margins around the fitted video');
+    assert.equal(stats.width, width);
+    assert.equal(stats.height, height);
     assert.equal(codec?.toLowerCase(), 'video/' + videoCodec, 'Unexpected receiver codec');
     if (encoder === 'software') {
       assert.equal(active, { h264: 'H264 Encoder MFT', h265: 'FFmpeg libkvazaar',

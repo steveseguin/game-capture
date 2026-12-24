@@ -145,10 +145,25 @@ exports.quality = async (colorBars = false) => {
   view.width = 1920;
   view.height = 1080;
   const ctx = view.getContext('2d', { willReadFrequently: true });
-  let total = 0, worst = 0;
+  let total = 0, worst = 0, paddingMax = null;
   for (let frame = 0; frame < 6; ++frame) {
     await new Promise(r => setTimeout(r, 120));
-    ctx.drawImage(video, 0, 0);
+    // The reference sender is 16:9. Sample the centers of its swatches
+    // independently of the encoded size, and verify any black margins.
+    const w = video.videoWidth, h = video.videoHeight;
+    const scale = Math.min(w / view.width, h / view.height);
+    const width = Math.round(view.width * scale), height = Math.round(view.height * scale);
+    const x = Math.floor((w - width) / 2), y = Math.floor((h - height) / 2);
+    if (colorBars && (x >= 8 || y >= 8)) {
+      for (const side of [0, 1]) {
+        const px = x ? (side ? w - 1 : 0) : Math.floor(w / 2);
+        const py = y ? (side ? h - 1 : 0) : Math.floor(h / 2);
+        ctx.drawImage(video, px, py, 1, 1, 0, 0, 1, 1);
+        const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data;
+        paddingMax = Math.max(paddingMax ?? 0, r, g, b);
+      }
+    }
+    ctx.drawImage(video, x, y, width, height, 0, 0, view.width, view.height);
     for (let i = 0; i < 8; ++i) {
       const data = colorBars ? ctx.getImageData(120 + i * 240, 67, 1, 1).data
         : ctx.getImageData(540 + i * 120, 544, 1, 1).data;
@@ -160,5 +175,5 @@ exports.quality = async (colorBars = false) => {
       }
     }
   }
-  return { swatchMeanError: total / 144, swatchMaxError: worst };
+  return { swatchMeanError: total / 144, swatchMaxError: worst, paddingMax };
 };

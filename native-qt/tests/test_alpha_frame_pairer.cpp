@@ -4,6 +4,7 @@
 #include "versus/video/h264_color_metadata.h"
 #include "versus/video/async_mft.h"
 #include "versus/video/bgra_420.h"
+#include "versus/video/bgra_scale.h"
 #include "versus/video/ffmpeg_avi_pipe.h"
 
 #include <algorithm>
@@ -64,6 +65,111 @@ class TestAlphaFramePairer : public QObject {
     Q_OBJECT
 
   private slots:
+    void testBgraScalingMatchesBilinearReference() {
+        using versus::video::detail::scaleBgraBilinear;
+        uint32_t state = 0x906fbd4a;
+        for (int w : {1, 2, 5, 8, 11, 32, 40, 63, 128, 1920}) {
+            for (int h : {1, 3, 8, 17, 20}) {
+                const int stride = 4 * w + 3;
+                std::vector<uint8_t> src(1 + stride * (h - 1) + 4 * w);
+                for (auto &c : src) {
+                    state = 1664525u * state + 1013904223u;
+                    c = static_cast<uint8_t>(state >> 24);
+                }
+                // Saturated checkerboard and fully opaque pixels exercise
+                // both ends of the signed interpolation range.
+                for (int y = 0; y < h; ++y) {
+                    for (int x = 0; x < w; ++x) {
+                        const int pos = 1 + y * stride + x * 4;
+                        src[pos] = (x + y) % 2 ? 255 : 0;
+                        src[pos + 3] = y % 2 ? 255 : src[pos + 3];
+                    }
+                }
+                for (int width : {1, 3, 4, 5, 13, 20, 127, 1280}) {
+                    const int height = 10;
+                    const int pitch = 4 * width + 7;
+                    std::vector<uint8_t> actual(1 + pitch * height, 0x5a);
+                    auto expected = actual;
+                    // Original pixel-center mapping with independently
+                    // clamped neighbors. Include alpha and row padding.
+                    for (int y = 0; y < height; ++y) {
+                        const double sy = (y + 0.5) * (double(h) / height) - 0.5;
+                        const int y0 = static_cast<int>(std::floor(sy));
+                        const int wy = static_cast<int>(std::lround((sy - y0) * 256));
+                        for (int x = 0; x < width; ++x) {
+                            const double sx = (x + 0.5) * (double(w) / width) - 0.5;
+                            const int x0 = static_cast<int>(std::floor(sx));
+                            const int wx = static_cast<int>(std::lround((sx - x0) * 256));
+                            for (int c = 0; c < 4; ++c) {
+                                auto at = [&](int i, int j) {
+                                    return src[1 + std::clamp(j, 0, h - 1) * stride +
+                                               4 * std::clamp(i, 0, w - 1) + c];
+                                };
+                                const int a = at(x0, y0) * (256 - wx) + at(x0 + 1, y0) * wx;
+                                const int b = at(x0, y0 + 1) * (256 - wx) + at(x0 + 1, y0 + 1) * wx;
+                                expected[1 + pitch * y + 4 * x + c] =
+                                    static_cast<uint8_t>((a * (256 - wy) + b * wy + 32768) >> 16);
+                            }
+                        }
+                    }
+                    scaleBgraBilinear(src.data() + 1, w, h, stride, actual.data() + 1, width, height, pitch);
+                    QVERIFY(actual == expected);
+                    std::fill(actual.begin(), actual.end(), 0x5a);
+                    scaleBgraBilinear<false>(src.data() + 1, w, h, stride, actual.data() + 1, width, height, pitch);
+                    QVERIFY(actual == expected);
+                }
+            }
+        }
+    }
+
+    void testBgraAspectFitPreservesPaddingAndAlpha() {
+        using namespace versus::video;
+        for (const int w : {1, 4, 11, 19}) {
+            for (const int h : {1, 6, 7, 17}) {
+                constexpr int width = 11, height = 7, pitch = 4 * width + 3;
+                const auto fit = computeAspectFitRect(w, h, width, height);
+                const uint8_t pixel[] = {0, 255, 63, 77};
+                const uint8_t margin[] = {33, 42, 255, 255};
+                std::vector<uint8_t> src(w * h * 4);
+                for (size_t i = 0; i < src.size(); ++i) src[i] = pixel[i % 4];
+                std::vector<uint8_t> dest(pitch * height, 0x55);
+                detail::blitBgraAspectFit(src.data(), w, h, w * 4, dest.data(), width, height, pitch,
+                                          margin[0], margin[1], margin[2]);
+                for (int y = 0; y < height; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        const bool inside = x >= fit.x && x < fit.x + fit.width &&
+                                            y >= fit.y && y < fit.y + fit.height;
+                        const auto *expected = inside ? pixel : margin;
+                        QVERIFY(std::equal(expected, expected + 4, &dest[y * pitch + x * 4]));
+                    }
+                    for (int i = width * 4; i < pitch; ++i) QCOMPARE(dest[y * pitch + i], uint8_t{0x55});
+                }
+            }
+        }
+    }
+
+    void testBgraHalfScaleInsideLetterbox() {
+        // A ramp gives each block a distinct average and catches a
+        // misplaced source row, output offset or interchanged channel.
+        uint8_t src[8][16][4];
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 16; ++x) {
+                for (int c = 0; c < 4; ++c) src[y][x][c] = static_cast<uint8_t>(16 * y + x + 32 * c);
+            }
+        }
+        uint8_t dst[8][8][4] = {};
+        versus::video::detail::blitBgraAspectFit(&src[0][0][0], 16, 8, 64, &dst[0][0][0], 8, 8, 32, 0, 0, 0);
+        for (int y = 0; y < 8; ++y) {
+            for (int x = 0; x < 8; ++x) {
+                for (int c = 0; c < 4; ++c) {
+                    const int expected = y >= 2 && y < 6 ? 32 * (y - 2) + 2 * x + 9 + 32 * c
+                                                        : (c == 3 ? 255 : 0);
+                    QCOMPARE(static_cast<int>(dst[y][x][c]), expected);
+                }
+            }
+        }
+    }
+
     void testBgraConversionMatchesScalar() {
         using versus::video::detail::convertPackedBgra420;
         uint32_t state = 0x13487ab2u;

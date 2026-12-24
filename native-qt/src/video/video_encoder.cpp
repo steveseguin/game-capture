@@ -1,6 +1,7 @@
 #include "versus/video/video_encoder.h"
 #include "versus/video/h264_color_metadata.h"
 #include "versus/video/aspect_fit.h"
+#include "versus/video/bgra_scale.h"
 #include "versus/video/window_capture.h"
 #ifdef __APPLE__
 #include "versus/platform/macos_ffmpeg.h"
@@ -1112,157 +1113,22 @@ FfmpegProbeInfo probeFfmpegImpl(const std::string &configuredPath) {
     return cacheAndReturn(info);
 }
 
-void fillBgraOpaqueColor(uint8_t *dst,
-                         int dstW,
-                         int dstH,
-                         int dstStride,
-                         uint8_t blue,
-                         uint8_t green,
-                         uint8_t red) {
-    if (!dst || dstW <= 0 || dstH <= 0 || dstStride < (dstW * 4)) {
-        return;
-    }
-
-    const size_t rowSize = static_cast<size_t>(dstW) * 4;
-    for (int y = 0; y < dstH; ++y) {
-        uint8_t *row = dst + static_cast<size_t>(y) * dstStride;
-        for (int x = 0; x < dstW; ++x) {
-            row[x * 4 + 0] = blue;
-            row[x * 4 + 1] = green;
-            row[x * 4 + 2] = red;
-            row[x * 4 + 3] = 255;
-        }
-    }
-}
-
-void fillBgraOpaqueBlack(uint8_t *dst, int dstW, int dstH, int dstStride) {
-    fillBgraOpaqueColor(dst, dstW, dstH, dstStride, 0, 0, 0);
-}
-
-void getAspectPaddingColor(const EncoderConfig &config, uint8_t &blue, uint8_t &green, uint8_t &red) {
-    if (config.alphaBackgroundMode == AlphaBackgroundMode::None) {
-        blue = 0;
-        green = 0;
-        red = 0;
-        return;
-    }
-    blue = config.alphaBackgroundBlue;
-    green = config.alphaBackgroundGreen;
-    red = config.alphaBackgroundRed;
+bool hasCompleteBgraRows(const CapturedFrame &input) {
+    if (input.width <= 0 || input.height <= 0 || input.stride / 4 < input.width) return false;
+    // Padding is optional after the last row. Check the byte range
+    // before the scaler or color converter reads from the source.
+    const uint64_t lastRow = uint64_t(input.stride) * (input.height - 1);
+    return lastRow + uint64_t(input.width) * 4 <= input.data.size();
 }
 
 void blitBgraAspectFit(const uint8_t *src, int srcW, int srcH, int srcStride,
                        uint8_t *dst, int dstW, int dstH, int dstStride,
                        const EncoderConfig &config) {
-    uint8_t padB = 0;
-    uint8_t padG = 0;
-    uint8_t padR = 0;
-    getAspectPaddingColor(config, padB, padG, padR);
-
-    if (!dst || dstW <= 0 || dstH <= 0 || dstStride < (dstW * 4)) {
-        return;
-    }
-
-    if (!src || srcW <= 0 || srcH <= 0 || srcStride < (srcW * 4)) {
-        fillBgraOpaqueColor(dst, dstW, dstH, dstStride, padB, padG, padR);
-        return;
-    }
-
-    const AspectFitRect fit = computeAspectFitRect(srcW, srcH, dstW, dstH);
-    if (fit.width <= 0 || fit.height <= 0) {
-        fillBgraOpaqueColor(dst, dstW, dstH, dstStride, padB, padG, padR);
-        return;
-    }
-
-    if (fit.x == 0 && fit.y == 0 &&
-        fit.width == dstW && fit.height == dstH &&
-        srcW == dstW && srcH == dstH) {
-        const size_t rowBytes = static_cast<size_t>(dstW) * 4;
-        for (int y = 0; y < dstH; ++y) {
-            const uint8_t *srcRow = src + static_cast<size_t>(y) * srcStride;
-            uint8_t *dstRow = dst + static_cast<size_t>(y) * dstStride;
-            std::memcpy(dstRow, srcRow, rowBytes);
-        }
-        return;
-    }
-
-    fillBgraOpaqueColor(dst, dstW, dstH, dstStride, padB, padG, padR);
-
-    // Downscaling gameplay/text with nearest-neighbor produces visible aliasing.
-    // Fit the full source into the target so aspect-ratio changes do not crop gameplay.
-    thread_local std::vector<int> x0Map;
-    thread_local std::vector<int> x1Map;
-    thread_local std::vector<int> y0Map;
-    thread_local std::vector<int> y1Map;
-    thread_local std::vector<uint16_t> xWeightMap;
-    thread_local std::vector<uint16_t> yWeightMap;
-
-    x0Map.resize(static_cast<size_t>(fit.width));
-    x1Map.resize(static_cast<size_t>(fit.width));
-    xWeightMap.resize(static_cast<size_t>(fit.width));
-    y0Map.resize(static_cast<size_t>(fit.height));
-    y1Map.resize(static_cast<size_t>(fit.height));
-    yWeightMap.resize(static_cast<size_t>(fit.height));
-
-    const auto buildAxisMap = [](int sourceExtent,
-                                 int targetExtent,
-                                 std::vector<int> &lowMap,
-                                 std::vector<int> &highMap,
-                                 std::vector<uint16_t> &weightMap) {
-        const double scale = static_cast<double>(sourceExtent) / std::max(1, targetExtent);
-        const int maxCoord = sourceExtent - 1;
-
-        for (int i = 0; i < targetExtent; ++i) {
-            double srcPos = ((static_cast<double>(i) + 0.5) * scale) - 0.5;
-            int low = static_cast<int>(std::floor(srcPos));
-            double frac = srcPos - low;
-
-            if (low < 0) {
-                low = 0;
-                frac = 0.0;
-            } else if (low >= maxCoord) {
-                low = maxCoord;
-                frac = 0.0;
-            }
-
-            const int high = std::min(low + 1, maxCoord);
-            const int weight = std::clamp(static_cast<int>(std::lround(frac * 256.0)), 0, 256);
-            lowMap[static_cast<size_t>(i)] = low;
-            highMap[static_cast<size_t>(i)] = high;
-            weightMap[static_cast<size_t>(i)] = static_cast<uint16_t>(weight);
-        }
-    };
-
-    buildAxisMap(srcW, fit.width, x0Map, x1Map, xWeightMap);
-    buildAxisMap(srcH, fit.height, y0Map, y1Map, yWeightMap);
-
-    for (int y = 0; y < fit.height; ++y) {
-        const int srcY0 = y0Map[static_cast<size_t>(y)];
-        const int srcY1 = y1Map[static_cast<size_t>(y)];
-        const int wy = yWeightMap[static_cast<size_t>(y)];
-        const int invWy = 256 - wy;
-        const uint8_t *srcRow0 = src + static_cast<size_t>(srcY0) * srcStride;
-        const uint8_t *srcRow1 = src + static_cast<size_t>(srcY1) * srcStride;
-        uint8_t *dstRow = dst + static_cast<size_t>(fit.y + y) * dstStride + static_cast<size_t>(fit.x) * 4;
-
-        for (int x = 0; x < fit.width; ++x) {
-            const int srcX0 = x0Map[static_cast<size_t>(x)];
-            const int srcX1 = x1Map[static_cast<size_t>(x)];
-            const int wx = xWeightMap[static_cast<size_t>(x)];
-            const int invWx = 256 - wx;
-            const uint8_t *p00 = srcRow0 + static_cast<size_t>(srcX0) * 4;
-            const uint8_t *p01 = srcRow0 + static_cast<size_t>(srcX1) * 4;
-            const uint8_t *p10 = srcRow1 + static_cast<size_t>(srcX0) * 4;
-            const uint8_t *p11 = srcRow1 + static_cast<size_t>(srcX1) * 4;
-            uint8_t *dstPixel = dstRow + static_cast<size_t>(x) * 4;
-
-            for (int c = 0; c < 4; ++c) {
-                const int top = p00[c] * invWx + p01[c] * wx;
-                const int bottom = p10[c] * invWx + p11[c] * wx;
-                dstPixel[c] = static_cast<uint8_t>((top * invWy + bottom * wy + 32768) >> 16);
-            }
-        }
-    }
+    const bool useColor = config.alphaBackgroundMode != AlphaBackgroundMode::None;
+    detail::blitBgraAspectFit(src, srcW, srcH, srcStride, dst, dstW, dstH, dstStride,
+                              useColor ? config.alphaBackgroundBlue : 0,
+                              useColor ? config.alphaBackgroundGreen : 0,
+                              useColor ? config.alphaBackgroundRed : 0);
 }
 
 }  // namespace
@@ -1271,7 +1137,11 @@ void blitBgraAspectFit(const uint8_t *src, int srcW, int srcH, int srcStride,
 
 class VideoEncoder::Impl {
   public:
-    bool initialize(const EncoderConfig &config) {
+    // Discarding a preparation prefix requires the external FFmpeg
+    // pipeline. The linked backend can only start a fresh session.
+    bool primeHandover(const CapturedFrame &) { return false; }
+    bool initialize(const EncoderConfig &config, bool prepareHandover = false) {
+        if (prepareHandover) return false;
         config_ = config;
         pendingSourceTimestamps_.clear();
         lastEncodeFailureKind_.store(EncodeFailureKind::None, std::memory_order_relaxed);
@@ -1343,13 +1213,13 @@ class VideoEncoder::Impl {
         }
         output.data.assign(packet_->data, packet_->data + packet_->size);
         output.sourceTimestamp = std::numeric_limits<int64_t>::min();
-        const auto sourceTimestamp = std::find_if(
+        const auto matchedTimestamp = std::find_if(
             pendingSourceTimestamps_.begin(),
             pendingSourceTimestamps_.end(),
             [this](const auto &entry) { return entry.first == packet_->pts; });
-        if (sourceTimestamp != pendingSourceTimestamps_.end()) {
-            output.sourceTimestamp = sourceTimestamp->second;
-            pendingSourceTimestamps_.erase(sourceTimestamp);
+        if (matchedTimestamp != pendingSourceTimestamps_.end()) {
+            output.sourceTimestamp = matchedTimestamp->second;
+            pendingSourceTimestamps_.erase(matchedTimestamp);
         }
         output.pts = packet_->pts;
         output.dts = packet_->dts;
@@ -1473,11 +1343,7 @@ class VideoEncoder::Impl {
     }
 
     bool prepareFrame(const CapturedFrame &input) {
-        if (input.format != CapturedFrame::Format::BGRA ||
-            input.data.empty() ||
-            input.width <= 0 ||
-            input.height <= 0 ||
-            input.stride < (input.width * 4)) {
+        if (input.format != CapturedFrame::Format::BGRA || !hasCompleteBgraRows(input)) {
             return false;
         }
 
@@ -1910,26 +1776,30 @@ class VideoEncoder::Impl {
             return false;
         }
 
-        // Matching RGB32 samples can go straight into the transform's own
-        // buffer. Keep the aspect-fit and YUV conversions for all other inputs.
-        const bool directRgb = input.format == CapturedFrame::Format::BGRA &&
-            inputPackingFromSubtype(inputSubtype_) == InputPacking::RGB32 &&
-            input.width == config_.width && input.height == config_.height &&
-            input.width > 0 && input.height > 0 && input.stride >= input.width * 4;
-        if (directRgb) {
-            const size_t lastRow = static_cast<size_t>(input.stride) * (input.height - 1);
-            if (input.data.size() < lastRow + static_cast<size_t>(input.width) * 4) return false;
-        } else if (!prepareInputBuffer(input, mfInputBuffer_)) {
+        // Both 1:1 and fitted RGB frames can go straight into the MF
+        // sample. Keep buffer reuse restricted to the original 1:1 path.
+        const bool bgra = input.format == CapturedFrame::Format::BGRA;
+        if (bgra && !hasCompleteBgraRows(input)) {
+            lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
             return false;
         }
+        const bool directRgb = bgra && inputPackingFromSubtype(inputSubtype_) == InputPacking::RGB32;
+        const bool matchingRgb = directRgb && input.width == config_.width && input.height == config_.height;
+        if (!directRgb && !prepareInputBuffer(input, mfInputBuffer_)) return false;
         const DWORD sampleBytes = directRgb ? sampleSizeForSubtype(inputSubtype_)
                                             : static_cast<DWORD>(mfInputBuffer_.size());
+        if (directRgb && (config_.width <= 0 || config_.height <= 0 ||
+                          config_.width > std::numeric_limits<int>::max() / 4 ||
+                          uint64_t(config_.width) * config_.height * 4 != sampleBytes)) {
+            lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
+            return false;
+        }
 
         // Create input sample
         ComPtr<IMFSample> inputSample;
         ComPtr<IMFMediaBuffer> inputBuffer;
 
-        if (allowInputBufferReuse && directRgb && supportsInputBufferReuse() && sampleBytes == reusableRgbBytes_) {
+        if (allowInputBufferReuse && matchingRgb && supportsInputBufferReuse() && sampleBytes == reusableRgbBytes_) {
             inputBuffer = acquireRgbBuffer(sampleBytes);
         }
         const bool reusedStorage = inputBuffer != nullptr;
@@ -1940,8 +1810,11 @@ class VideoEncoder::Impl {
         hr = inputBuffer->Lock(&bufferData, nullptr, nullptr);
         if (FAILED(hr)) return false;
 
-        if (directRgb) {
+        if (matchingRgb) {
             copyOpaqueBgra(input, bufferData);
+        } else if (directRgb) {
+            convertBGRAtoRGB32(input.data.data(), input.width, input.height, input.stride,
+                               bufferData, config_.width, config_.height);
         } else {
             std::memcpy(bufferData, mfInputBuffer_.data(), sampleBytes);
         }
@@ -3403,9 +3276,7 @@ class VideoEncoder::Impl {
             spdlog::warn("[FFmpegEncoder] Unsupported input pixel format {}", static_cast<int>(input.format));
             return false;
         }
-        if (input.data.empty() || input.width <= 0 || input.height <= 0 || input.stride < (input.width * 4)) {
-            return false;
-        }
+        if (!hasCompleteBgraRows(input)) return false;
 
         if (externalInputFormat_ == CapturedFrame::Format::NV12 ||
             externalInputFormat_ == CapturedFrame::Format::I420) {
@@ -4872,12 +4743,6 @@ class VideoEncoder::Impl {
         const InputPacking packing = inputPackingFromSubtype(inputSubtype_);
 
         if (input.format == CapturedFrame::Format::BGRA) {
-            if (input.data.empty() ||
-                input.width <= 0 ||
-                input.height <= 0 ||
-                input.stride < (input.width * 4)) {
-                return false;
-            }
             if (packing == InputPacking::NV12) {
                 out.resize(static_cast<size_t>(dstW) * dstH * 3 / 2);
                 convertBGRAtoNV12(input.data.data(), input.width, input.height, input.stride,
@@ -4894,12 +4759,6 @@ class VideoEncoder::Impl {
                 }
                 convertBGRAtoI420(input.data.data(), input.width, input.height, input.stride,
                                   yPlane, uPlane, vPlane, dstW, dstH);
-                return true;
-            }
-            if (packing == InputPacking::RGB32) {
-                out.resize(static_cast<size_t>(dstW) * dstH * 4);
-                convertBGRAtoRGB32(input.data.data(), input.width, input.height, input.stride,
-                                   out.data(), dstW, dstH);
                 return true;
             }
         } else if (input.format == CapturedFrame::Format::NV12 && packing == InputPacking::NV12) {
@@ -5578,7 +5437,7 @@ bool VideoEncoder::encodeWithSourceTimestamp(const CapturedFrame &frame,
 #if defined(_WIN32) && !defined(VERSUS_HAS_FFMPEG)
     (void)presentationTimestamp;
     bool ok = impl_->encode(*input, packet, sourceTimestamp, allowInputBufferReuse, nextPacket);
-#elif defined(__APPLE__) || defined(__linux__)
+#elif !defined(VERSUS_HAS_FFMPEG) && (defined(__APPLE__) || defined(__linux__))
     (void)allowInputBufferReuse;
     bool ok = impl_->encode(*input, packet, sourceTimestamp, presentationTimestamp);
 #else

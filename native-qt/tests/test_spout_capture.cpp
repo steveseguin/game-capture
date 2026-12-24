@@ -242,6 +242,12 @@ void TestSpoutCapture::testMediaFoundationWarmupCannotLeakProbeIdentity() {
 
     constexpr int64_t kLiveIdentity = 0x123456789LL;
     versus::video::EncodedPacket packet;
+    auto shortFrame = frame;
+    shortFrame.width = 128;
+    shortFrame.stride = shortFrame.width * 4;
+    shortFrame.data.resize(shortFrame.stride * shortFrame.height - 1);
+    QVERIFY(!encoder.encodeWithSourceTimestamp(shortFrame, packet, kLiveIdentity - 1));
+    QCOMPARE(encoder.lastEncodeFailureKind(), versus::video::EncodeFailureKind::InvalidInput);
     bool produced = false;
     for (int attempt = 0; attempt < 24 && !produced; ++attempt) {
         frame.timestamp += 333333;
@@ -450,6 +456,14 @@ void TestSpoutCapture::testSoftwareIvfDrainsDelayedPictureInOrder() {
         first = {};
         return encoder.encodeWithSourceTimestamp(frame, first, id, frame.timestamp, false, &next);
     };
+    // A truncated final row must not reach the scaler or reserve an
+    // output identity. Trailing padding after the final pixel is optional.
+    frame.width = 96;
+    frame.stride = frame.width * 4 + 8;
+    frame.data.resize((frame.height - 1) * frame.stride + frame.width * 4 - 1);
+    QVERIFY(!submit(0));
+    QCOMPARE(encoder.lastEncodeFailureKind(), EncodeFailureKind::InvalidInput);
+    frame.data.push_back(0xff);
     QVERIFY(submit(1));
     QCOMPARE(first.sourceTimestamp, int64_t{1});
     QVERIFY(next.data.empty());
