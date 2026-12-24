@@ -6,6 +6,10 @@ on:
         description: Existing workflow run ID to replay its packaged candidate (optional)
         type: string
         required: false
+      signing_run:
+        description: Instead, check a successful Windows signing run against the latest stable installer
+        type: string
+        required: false
       run_soaks:
         description: Run both 30-minute release playback soaks on the replayed candidate
         type: boolean
@@ -15,6 +19,7 @@ permissions:
   actions: read
 jobs:
   windows:
+    if: inputs.signing_run == ''
     runs-on: windows-2022
     timeout-minutes: 120
     steps:
@@ -145,8 +150,74 @@ jobs:
             ${{ runner.temp }}/msedge-window/result.json
           if-no-files-found: ignore
           retention-days: 7
+  signed-install:
+    if: inputs.signing_run != '' && github.repository == 'steveseguin/game-capture' && github.ref == 'refs/heads/main' && github.actor == 'steveseguin'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    outputs:
+      archive: ${{ steps.install.outputs.archive }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Identify the successful signing run on main
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.signing_run }}
+          CANDIDATE: ${{ inputs.candidate_run }}
+        run: |
+          if ($env:CANDIDATE -or $env:RUN_ID -notmatch '^[0-9]+$') { throw 'Select one signing run only' }
+          $run = gh api "repos/$env:GITHUB_REPOSITORY/actions/runs/$env:RUN_ID" | ConvertFrom-Json
+          if ($run.path -cne '.github/workflows/windows-sign.yml' -or $run.head_branch -cne 'main' -or
+              $run.event -ne 'workflow_dispatch' -or $run.actor.login -cne 'steveseguin' -or
+              $run.conclusion -ne 'success') { throw 'Expected successful signing from main' }
+          "SIGNED_COMMIT=$($run.head_sha)" >> $env:GITHUB_ENV
+      - name: Download the previous stable setup and verify its published digest
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $release = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" | ConvertFrom-Json
+          $prior = @($release.assets | Where-Object name -ceq 'game-capture-setup.exe')
+          if ($prior.Count -ne 1 -or $release.tag_name -notmatch '^v\d+\.\d+\.\d+$') { throw 'Missing stable setup' }
+          gh release download $release.tag_name -p game-capture-setup.exe -D "$env:RUNNER_TEMP"
+          $previous = Join-Path $env:RUNNER_TEMP 'game-capture-setup.exe'
+          if ("sha256:$((Get-FileHash $previous).Hash)" -ne $prior[0].digest) { throw 'Stable download mismatch' }
+          "PREVIOUS_VERSION=$($release.tag_name.Substring(1))" >> $env:GITHUB_ENV
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          run-id: ${{ inputs.signing_run }}
+          github-token: ${{ github.token }}
+          name: signed-windows
+          path: signed
+      - name: Verify clean install and upgrade, launch, diagnostics, quit and removal
+        id: install
+        shell: pwsh
+        run: |
+          $zip = @(Get-ChildItem signed -Recurse -Filter '*-win64.zip')
+          if ($zip.Count -ne 1) { throw 'Expected one signed ZIP' }
+          $package = Join-Path $env:RUNNER_TEMP 'check-zip'
+          Expand-Archive -LiteralPath $zip[0].FullName -DestinationPath $package
+          $manifest = Get-Content "$package/release-artifact-manifest.json" -Raw | ConvertFrom-Json
+          if ($manifest.source.gitCommit -cne $env:SIGNED_COMMIT -or $manifest.version -notmatch '^\d+\.\d+\.\d+$') {
+            throw 'Package does not match the signing run'
+          }
+          $setup = Join-Path $zip[0].DirectoryName "game-capture-$($manifest.version)-setup.exe"
+          if ([version]$env:PREVIOUS_VERSION -ge [version]$manifest.version) { throw 'Expected a newer candidate' }
+          $hash = (Get-FileHash "$package/game-capture.exe").Hash
+          $check = './native-qt/e2e/installer-firewall-e2e.ps1'
+          & $check -InstallerPath $setup -ExpectedPublisherSha256 $hash -ReportDir "$env:RUNNER_TEMP/clean"
+          $previous = Join-Path $env:RUNNER_TEMP 'game-capture-setup.exe'
+          Write-Host "Upgrading $env:PREVIOUS_VERSION to $($manifest.version) at $env:SIGNED_COMMIT"
+          & $check -InstallerPath $setup -PreviousInstallerPath $previous -ExpectedPublisherSha256 $hash -ReportDir "$env:RUNNER_TEMP/upgrade"
+          "archive=$((Get-FileHash $zip[0].FullName).Hash)" >> $env:GITHUB_OUTPUT
   playback-soak:
-    if: inputs.run_soaks && inputs.candidate_run != ''
+    needs: signed-install
+    if: >-
+      !cancelled() && inputs.run_soaks &&
+      ((inputs.signing_run == '' && inputs.candidate_run != '') ||
+       (needs.signed-install.result == 'success' && needs.signed-install.outputs.archive != ''))
     runs-on: windows-2022
     timeout-minutes: 55
     strategy:
@@ -163,9 +234,9 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          run-id: ${{ inputs.candidate_run }}
+          run-id: ${{ inputs.signing_run || inputs.candidate_run }}
           github-token: ${{ github.token }}
-          pattern: windows-candidate-*
+          pattern: ${{ inputs.signing_run && 'signed-windows' || 'windows-candidate-*' }}
           merge-multiple: true
           path: native-qt/candidate-replay
       - name: Run packaged playback soak
@@ -174,11 +245,15 @@ jobs:
         env:
           SOAK_SCRIPT: ${{ matrix.script }}
           SOAK_HOLD_MS: ${{ matrix.hold }}
+          SIGNED_ARCHIVE: ${{ needs.signed-install.outputs.archive }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
           $zip = @(Get-ChildItem candidate-replay -Recurse -Filter '*-win64.zip')
           if ($zip.Count -ne 1) { throw 'Expected one candidate archive' }
+          if ($env:SIGNED_ARCHIVE -and (Get-FileHash $zip[0].FullName).Hash -ne $env:SIGNED_ARCHIVE) {
+            throw 'Playback ZIP differs from the installed candidate'
+          }
           $package = Join-Path $env:RUNNER_TEMP 'soak-package'
           Expand-Archive $zip[0].FullName $package
           $manifest = Get-Content "$package/release-artifact-manifest.json" -Raw | ConvertFrom-Json
@@ -199,7 +274,8 @@ jobs:
               Start-Sleep -Milliseconds 200
             } until ((Get-Date) -gt $deadline)
             if ($source.MainWindowTitle -ne $env:GAME_CAPTURE_WINDOW_FILTER) { throw 'Capture source window did not open' }
-            node "e2e/$env:SOAK_SCRIPT" "--publisher-path=$package/game-capture.exe" --duration-min=30 "--hold-ms=$env:SOAK_HOLD_MS" --video-encoder=software
+            $extra = if ($env:SIGNED_ARCHIVE) { '--run-retries=0' }
+            node "e2e/$env:SOAK_SCRIPT" "--publisher-path=$package/game-capture.exe" --duration-min=30 "--hold-ms=$env:SOAK_HOLD_MS" --video-encoder=software $extra
           } finally {
             if (!$source.HasExited) { $source.Kill() }
           }

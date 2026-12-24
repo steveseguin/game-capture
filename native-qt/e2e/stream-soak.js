@@ -88,7 +88,8 @@ function parseArgs(argv) {
       args.iterationsExplicit = true;
       args.iterations = Math.max(1, Number(arg.slice('--iterations='.length)) || args.iterations);
     } else if (arg.startsWith('--run-retries=')) {
-      args.runRetries = Math.max(0, Number(arg.slice('--run-retries='.length)) || args.runRetries);
+      const retries = Number(arg.slice('--run-retries='.length));
+      if (Number.isSafeInteger(retries)) args.runRetries = Math.max(0, retries);
     } else if (arg.startsWith('--timeout-ms=')) {
       args.timeoutMs = Math.max(1000, Number(arg.slice('--timeout-ms='.length)) || args.timeoutMs);
     } else if (arg.startsWith('--startup-delay-ms=')) {

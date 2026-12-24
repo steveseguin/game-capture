@@ -1,5 +1,7 @@
 param(
     [Parameter(Mandatory = $true)][string]$InstallerPath,
+    [string]$PreviousInstallerPath,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedPublisherSha256,
     [string]$ReportDir = ""
 )
 $ErrorActionPreference = 'Stop'
@@ -37,10 +39,44 @@ $exe = Join-Path $installDir 'game-capture.exe'
 $discovery = Join-Path $runDir 'control.json'
 $publisher = $null
 $results = [ordered]@{ installer = $installer; installerSha256 = (Get-FileHash $installer -Algorithm SHA256).Hash; installDir = $installDir }
-try {
-    $setup = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$installDir") -WindowStyle Hidden -PassThru
+function Assert-ReleaseSignature([string]$File) {
+    $sig = Get-AuthenticodeSignature -LiteralPath $File
+    if ($sig.Status -ne 'Valid' -or !$sig.TimeStamperCertificate -or
+        $sig.SignerCertificate.GetNameInfo('SimpleName', $false) -cne 'Steve Seguin') {
+        throw "Missing trusted release signature on $File"
+    }
+}
+function Install-Candidate([string]$Path) {
+    if ($ExpectedPublisherSha256) { Assert-ReleaseSignature $Path }
+    $setup = Start-Process -FilePath $Path -ArgumentList @('/S', "/D=$installDir") -WindowStyle Hidden -PassThru
     if (-not $setup.WaitForExit(120000)) { throw 'Installer did not finish within two minutes.' }
     if ($setup.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $exe)) { throw "Install failed: $($setup.ExitCode)" }
+    if ($ExpectedPublisherSha256) {
+        Assert-ReleaseSignature $exe
+        Assert-ReleaseSignature (Join-Path $installDir 'uninstall.exe')
+        $registered = @(foreach ($base in 'HKLM:\Software', 'HKLM:\Software\WOW6432Node') {
+            $key = Join-Path $base 'Microsoft\Windows\CurrentVersion\Uninstall\GameCapture'
+            if (Test-Path -LiteralPath $key) { Get-ItemPropertyValue -LiteralPath $key -Name DisplayVersion }
+        })
+        $version = (Get-Item -LiteralPath $Path).VersionInfo.ProductVersion
+        if (!$version -or $registered.Count -ne 1 -or $registered[0] -ne $version) {
+            throw "Registered version ($registered) does not match the installer ($version)."
+        }
+        Write-Host "Verified installed version $version and timestamped publisher and uninstaller signatures"
+    }
+}
+try {
+    if ($PreviousInstallerPath) {
+        if (!$ExpectedPublisherSha256) { throw 'Upgrade verification requires the signed ZIP publisher hash.' }
+        Install-Candidate (Resolve-Path -LiteralPath $PreviousInstallerPath).Path
+        $results.previousPublisher = (Get-FileHash -LiteralPath $exe).Hash
+        if ($results.previousPublisher -eq $ExpectedPublisherSha256) { throw 'Expected a different starting version.' }
+    }
+    Install-Candidate $installer
+    $results.publisher = (Get-FileHash -LiteralPath $exe).Hash
+    if ($ExpectedPublisherSha256 -and $results.publisher -ne $ExpectedPublisherSha256) {
+        throw 'Installed executable differs from the signed ZIP.'
+    }
     $firewall = & (Join-Path $PSScriptRoot '../tools/check-firewall.ps1') -ExecutablePath $exe | ConvertFrom-Json
     if (-not $firewall.matching_installer_rule) { throw 'Installed executable has no enabled inbound UDP installer rule.' }
     $results.installedFirewall = $firewall
@@ -65,6 +101,7 @@ try {
     if ($publisher -and -not $publisher.HasExited) { Stop-Process -Id $publisher.Id -ErrorAction SilentlyContinue }
     $uninstaller = Join-Path $installDir 'uninstall.exe'
     if (Test-Path -LiteralPath $uninstaller) {
+        if ($ExpectedPublisherSha256) { Assert-ReleaseSignature $uninstaller }
         $uninstall = Start-Process -FilePath $uninstaller -ArgumentList @('/S', "_?=$installDir") -WindowStyle Hidden -PassThru
         if (-not $uninstall.WaitForExit(60000)) { throw 'Uninstall did not finish within one minute.' }
         $remaining = & (Join-Path $PSScriptRoot '../tools/check-firewall.ps1') -ExecutablePath $exe | ConvertFrom-Json

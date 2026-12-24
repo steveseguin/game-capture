@@ -64,7 +64,7 @@ Refresh the pinned LGPL FFmpeg bundle before packaging:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\native-qt\tools\fetch-ffmpeg-lgpl.ps1 -Force
 ```
 
-Release packaging fails if the FFmpeg bundle is missing, GPL/nonfree, or lacks `libvpx-vp9`.
+Windows release packaging requires the pinned LGPL bundle with `libvpx-vp9`, `libaom-av1` and `libkvazaar`. It rejects GPL and nonfree builds.
 
 From repo root:
 
@@ -114,6 +114,18 @@ manifest digest), `NINJA_PLUGIN_REPO` (an OBS-ready checkout), and
 and expire after one day when explicitly enabled in QA Fast Gate. See [local security and QA
 cost controls](development-security.md).
 The normal fast-gate mode continues to build and validate its own package.
+
+### Check a signed Windows update before publication
+
+After **Build and sign Windows** succeeds on `main`, use its run ID while the previous installer is still the latest stable download. Keep `candidate_run` empty.
+
+```powershell
+gh workflow run windows-transparency.yml --ref main -f signing_run=$signingRun -f run_soaks=true
+```
+
+On a clean Windows runner this checks fresh installation and upgrade from the public installer. Each path checks the registered version, signed executables and firewall rule, launches the app, requests diagnostics, quits and uninstalls. The new installed executable must match the signed ZIP. The single-stream and dual-quality jobs then use the same ZIP on separate hosts for 30 minutes each with retries disabled. Check that all three jobs pass. The unsigned transparency job is skipped in this mode.
+
+Use the same extracted signed package for local release readiness. When both hosted soaks have passed for that ZIP, use `-SkipSoak` on the local run and record the hosted run link with the local results. Use **Prepare signed Windows release** to verify the file hashes and attach the downloads to a draft targeting the signed commit. Verify the draft before making it public.
 
 ### Check a Windows transparency candidate
 
