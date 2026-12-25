@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -23,7 +23,9 @@ const motion = process.argv.includes('--motion');
 const noTrace = process.argv.includes('--no-trace');
 assert(!noTrace || motion, 'Use --no-trace only for the window motion comparison');
 const delayedNack = process.argv.includes('--delayed-nack');
-assert(!noTrace || !delayedNack, 'Run the loss probe separately');
+const retryLoss = process.argv.includes('--retry-loss');
+assert(!delayedNack || !retryLoss, 'Choose a single loss pattern');
+assert(!noTrace || !(delayedNack || retryLoss), 'Run the loss probe separately');
 const spout = process.argv.find(arg => arg.startsWith('--spout-sender='));
 const timestamps = process.argv.includes('--timestamps');
 const colorBars = process.argv.includes('--color-bars');
@@ -56,7 +58,9 @@ async function run(browser, index, source, renderer) {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise(resolve => server.once('listening', resolve));
   const events = [];
-  const relay = delayedNack && require('./udp-loss-relay').create({probeSsrc:2222222, feedbackDelay:450, interval:1500});
+  const relay = (delayedNack || retryLoss) && require('./udp-loss-relay').create(retryLoss
+    ? {probeSsrc:2222222, pathDelay:45, interval:3000, withholdMs:380}
+    : {probeSsrc:2222222, feedbackDelay:450, interval:1500});
   let socket;
   server.on('connection', ws => {
     socket = ws;
@@ -122,7 +126,7 @@ async function run(browser, index, source, renderer) {
       await pc.setRemoteDescription(description);
       await pc.setLocalDescription(await pc.createAnswer());
       return pc.localDescription.toJSON();
-    }, {description: offer.description, delayedNack});
+    }, {description: offer.description, delayedNack: Boolean(relay)});
     const send = msg => socket.send(JSON.stringify({ UUID: uuid, session: offer.session, streamID, ...msg }));
     if (relay) answer.sdp = answer.sdp.split('\r\n').filter(l => !l.startsWith('a=candidate:')).join('\r\n');
     send({ description: answer });
@@ -253,6 +257,8 @@ async function run(browser, index, source, renderer) {
       ...(spout && { bufferedReadback: /Using (buffered texture|DX11 staging) readback/.test(logs) }),
       width: after.frameWidth, height: after.frameHeight, jitterBufferMs, decodeMs,
       receivedKbps: (after.bytesReceived - before.bytesReceived) * 8 / elapsedMs,
+      ...(relay && {freezes: after.freezeCount - before.freezeCount,
+        freezeSeconds: after.totalFreezesDuration - before.totalFreezesDuration, nacks: after.nackCount - before.nackCount}),
       packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing,
       inputFormat: logs.match(/Input type set: (\w+)/)?.[1],
       drains: (logs.match(/NVIDIA MFT drained/g) || []).length,
@@ -295,7 +301,8 @@ async function run(browser, index, source, renderer) {
     if (relay) {
       assert.equal(stats.packetLoss, 0, 'Unrepaired video loss after settling');
       assert.equal(repair?.repaired, repair?.dropped, 'Missing video retransmission');
-      assert(repair?.maxDistance > 512 && repair.maxAge >= 450, 'No resend beyond the previous packet window');
+      if (retryLoss) assert(repair?.withheldRetries > 0, 'No early retries to withhold');
+      assert(repair?.maxDistance > 512 && repair.maxAge >= (retryLoss ? 380 : 450), 'No resend beyond the previous packet window');
     } else assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
     assert.equal(stats.receiverDropped, 0, 'Receiver dropped decoded video');
     assert.equal(stats.backpressure, false, 'Encoder refused input');

@@ -2,7 +2,7 @@
 // Test-only ICE candidate relay. Restrict destinations and senders to this host.
 // The encrypted DTLS/SRTP payload is forwarded unchanged; only RTP is dropped.
 const dgram=require('dgram'),os=require('os');
-exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0}={}) {
+exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,withholdMs=0}={}) {
   const local=new Set(Object.values(os.networkInterfaces()).flat().filter(a=>a.family==='IPv4').map(a=>a.address));
   const relays=new Map();let percent=0,closed=false;
   async function candidate(value,uuid,session) {
@@ -31,6 +31,13 @@ exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0}={})
               // this local path, independently of the receiver's NACK count.
               const seq=data.readUInt16BE(2), lost=missing.get(seq);
               if(lost) {
+                // Model repeated loss of the same packet without delaying
+                // unrelated media or holding the first NACK at the receiver.
+                if (Date.now()-lost.time<withholdMs) {
+                  s.withheldRetries=(s.withheldRetries||0)+1;
+                  r.dropped++;
+                  return;
+                }
                 missing.delete(seq);
                 s.repaired=(s.repaired||0)+1;
                 s.maxDistance=Math.max(s.maxDistance||0,s.received-lost.index);
