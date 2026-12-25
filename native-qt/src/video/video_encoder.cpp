@@ -2455,7 +2455,9 @@ class VideoEncoder::Impl {
         // convert the already-709 input a second time as if it were 601.
         const bool packedYuv = externalInputFormat_ == CapturedFrame::Format::NV12 ||
                                externalInputFormat_ == CapturedFrame::Format::I420;
-        externalBt709_ = packedYuv && !config_.enableAlpha &&
+        // Browser alpha doubles the coded width to carry the mask. It has
+        // enableAlpha off, but must retain the existing packed conversion.
+        externalBt709_ = packedYuv && !config_.enableAlpha && !config_.packedAlpha &&
             (encoderName == "h264_nvenc" || encoderName == "hevc_nvenc") &&
             (width >= 1280 || height >= 720);
         const auto addColor = [&] {
