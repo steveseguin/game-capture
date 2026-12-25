@@ -2,7 +2,7 @@
 // Test-only ICE candidate relay. Restrict destinations and senders to this host.
 // The encrypted DTLS/SRTP payload is forwarded unchanged; only RTP is dropped.
 const dgram=require('dgram'),os=require('os');
-exports.create=function() {
+exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0}={}) {
   const local=new Set(Object.values(os.networkInterfaces()).flat().filter(a=>a.family==='IPv4').map(a=>a.address));
   const relays=new Map();let percent=0,closed=false;
   async function candidate(value,uuid,session) {
@@ -15,6 +15,7 @@ exports.create=function() {
     if(!relays.has(key)) {
       const socket=dgram.createSocket('udp4');
       const r={uuid,session,host,port,socket,rtp:0,dropped:0,forwarded:0,lastRtpMs:0,ssrc:{},errors:[]};
+      const missing=new Map();
       relays.set(key,r);
       socket.on('error',e=>r.errors.push(String(e)));
       socket.on('message',(data,from)=>{
@@ -25,16 +26,40 @@ exports.create=function() {
           if(rtp) {
             r.rtp++;r.lastRtpMs=Date.now();
             const id=data.readUInt32BE(8),s=r.ssrc[id]||=( {received:0,dropped:0} );s.received++;
-            if(percent>0&&r.rtp%100<percent){r.dropped++;s.dropped++;return;}
+            if(id===probeSsrc) {
+              // Count returns of deliberately withheld sequence numbers on
+              // this local path, independently of the receiver's NACK count.
+              const seq=data.readUInt16BE(2), lost=missing.get(seq);
+              if(lost) {
+                missing.delete(seq);
+                s.repaired=(s.repaired||0)+1;
+                s.maxDistance=Math.max(s.maxDistance||0,s.received-lost.index);
+                s.maxAge=Math.max(s.maxAge||0,Date.now()-lost.time);
+              } else if(percent>0&&s.received%interval<percent) {
+                missing.set(seq,{index:s.received,time:Date.now()});
+                r.dropped++;s.dropped++;return;
+              }
+            } else if(!probeSsrc&&percent>0&&r.rtp%100<percent){r.dropped++;s.dropped++;return;}
           }
-          r.forwarded++;socket.send(data,r.receiver.port,r.receiver.address);
+          r.forwarded++;
+          const receiver=r.receiver;
+          if (pathDelay) setTimeout(()=>{if(!closed)socket.send(data,receiver.port,receiver.address);},pathDelay);
+          else socket.send(data,receiver.port,receiver.address);
         } else {
           // ICE associates this socket with one remote transport. A replacement
           // transport uses another candidate/session mapping.
-          r.receiver={address:from.address,port:from.port};socket.send(data,port,host);
+          r.receiver={address:from.address,port:from.port};
+          const delay=pathDelay+(percent ? feedbackDelay : 0);
+          if(delay) {
+            setTimeout(()=>{if(!closed)socket.send(data,port,host);},delay);
+          } else socket.send(data,port,host);
         }
       });
       r.ready=new Promise((resolve,reject)=>{socket.once('error',reject);socket.bind(0,host,()=>{
+        if (probeSsrc) {
+          socket.setRecvBufferSize(4*1024*1024);
+          socket.setSendBufferSize(4*1024*1024);
+        }
         r.relayPort=socket.address().port;resolve();
       });});
     }

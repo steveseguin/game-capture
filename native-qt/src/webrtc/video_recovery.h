@@ -17,19 +17,26 @@
 
 namespace versus::webrtc {
 
-// WHIP recovery is bounded by time, packet count, bytes, and retransmit rate.
+// Recovery is bounded by time, packet count, bytes, and retransmit rate.
 // RTX uses its own sequence space (RFC 4588), avoiding old primary packets
 // being rejected by the SRTP replay window. Only use it after SDP acceptance.
 class VideoRecovery final : public rtc::MediaHandler {
     using Clock = std::chrono::steady_clock;
     struct Entry { rtc::message_ptr packet; Clock::time_point sent, repaired{}; };
   public:
+    // Direct viewers request the original packet. Keep their existing SSRC,
+    // sequence space, congestion feedback and optional Protect audio budget.
+    VideoRecovery(uint32_t ssrc, int historyMs)
+        : ssrc_(ssrc), rtxSsrc_(0), history_(std::clamp(historyMs, 250, 3000)),
+          repairBudget_(2 * 1024 * 1024), rtxSequence_(0), nack_(true) {}
+
     VideoRecovery(uint32_t ssrc, uint32_t rtxSsrc, int historyMs, int bitrateKbps,
                   std::shared_ptr<MediaClock> clock, const std::string &cname)
         : ssrc_(ssrc), rtxSsrc_(rtxSsrc), history_(std::clamp(historyMs, 250, 3000)),
           repairBudget_(std::clamp(size_t(std::max(1, bitrateKbps))*125/2, size_t(65536), size_t(2*1024*1024))),
           rtxSequence_(uint16_t(std::random_device{}())),
-          rtxReporter_(std::make_shared<rtc::RtpPacketizationConfig>(rtxSsrc, cname, 98, 90000), std::move(clock)) {}
+          rtxReporter_(std::make_unique<CaptureSrReporter>(
+              std::make_shared<rtc::RtpPacketizationConfig>(rtxSsrc, cname, 98, 90000), std::move(clock))) {}
 
     void negotiate(const std::string &sdp) {
         std::istringstream input(sdp); std::string line; bool video = false, accepted = false;
@@ -67,7 +74,7 @@ class VideoRecovery final : public rtc::MediaHandler {
         playout_ = accepted && formats.count(96) && playout;
         nack_ = accepted && formats.count(96) && nack;
         pli_ = accepted && formats.count(96) && pli;
-        rtx_ = nack_ && accepted && formats.count(98) && formats.count(96) && mapping && associated;
+        rtx_ = rtxReporter_ && nack_ && accepted && formats.count(98) && formats.count(96) && mapping && associated;
     }
     bool usesPlayoutDelay() const { return playout_.load(); }
     bool usesNack() const { return nack_.load(); }
@@ -170,7 +177,7 @@ class VideoRecovery final : public rtc::MediaHandler {
         }
         // Never enter transport callbacks while holding the cache lock.
         for (const auto &packet : repairs) { send(packet); ++retransmitted_; }
-        if (rtx_ && !repairs.empty()) rtxReporter_.outgoing(repairs, send);
+        if (rtx_ && !repairs.empty()) rtxReporter_->outgoing(repairs, send);
     }
   private:
     static uint32_t read32(const uint8_t *p) { return uint32_t(p[0])<<24 | uint32_t(p[1])<<16 | uint32_t(p[2])<<8 | p[3]; }
@@ -186,7 +193,7 @@ class VideoRecovery final : public rtc::MediaHandler {
     std::mutex mutex_, repairSendMutex_; std::unordered_map<uint16_t, Entry> cache_; std::deque<uint16_t> order_;
     size_t bytes_ = 0; double repairTokens_ = 0; Clock::time_point budgetUpdated_{};
     uint16_t rtxSequence_ = 0;
-    CaptureSrReporter rtxReporter_;
+    std::unique_ptr<CaptureSrReporter> rtxReporter_;
     std::atomic<bool> nack_{false}, pli_{false}, rtx_{false}, playout_{false};
     std::atomic<uint64_t> retransmitted_{0}, missed_{0};
 };

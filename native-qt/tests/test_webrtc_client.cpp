@@ -928,6 +928,8 @@ class TestWebRtcClient : public QObject {
     void testH264CodedDimensionsSelectLevel_data();
     void testH264CodedDimensionsSelectLevel();
     void testSenderReportClockIgnoresEncoderDelay();
+    void testOpusNackOffer();
+    void testDirectVideoHistory();
     void testWhipRepairNegotiationAndRtx();
     void testWhipRepairBoundsAndMalformedFeedback();
     void testWhipPacerBackpressureAndShutdown();
@@ -1437,6 +1439,40 @@ rtc::message_ptr recoveryNack(uint16_t seq, uint16_t mask = 0, uint32_t ssrc = 1
 }
 const std::string recoverySdp = "m=video 9 UDP/TLS/RTP/SAVPF 96 98\r\n"
     "a=rtpmap:98 rtx/90000\r\na=fmtp:98 apt=96\r\na=rtcp-fb:96 nack\r\na=rtcp-fb:96 nack pli\r\n";
+}
+
+void TestWebRtcClient::testOpusNackOffer() {
+    using namespace versus::webrtc;
+    for (const int channels : {2, 6}) {
+        PeerConfig config;
+        config.iceMode = IceMode::HostOnly;
+        config.initialAudio = true;
+        config.audioChannels = channels;
+        config.audioRed = channels == 2;
+        WebRtcClient client;
+        QVERIFY(client.initialize(config));
+        const auto offer = client.createOffer();
+        QVERIFY(offer.find("a=rtcp-fb:111 nack\r\n") != std::string::npos);
+        QCOMPARE(offer.find("a=rtcp-fb:112 nack\r\n") != std::string::npos, channels == 6);
+        QVERIFY(offer.find("a=rtcp-fb:63 nack") == std::string::npos);
+    }
+}
+
+void TestWebRtcClient::testDirectVideoHistory() {
+    using namespace versus::webrtc;
+    VideoRecovery recovery(1234, 250);
+    rtc::message_vector packets, sent;
+    for (int i = 0; i < 1200; ++i) packets.push_back(recoveryPacket(uint16_t(65535 + i), 1200));
+    recovery.outgoing(packets, {});
+    rtc::message_vector feedback{recoveryNack(65535, 1), recoveryNack(1, 0, 999)};
+    auto send = [&](rtc::message_ptr p) { sent.push_back(std::move(p)); };
+    recovery.incoming(feedback, send);
+    QCOMPARE(sent.size(), size_t(2));
+    QVERIFY(sent[0] == packets[0] && sent[1] == packets[1]);
+    QTest::qSleep(275);
+    recovery.incoming(feedback, send);
+    QCOMPARE(sent.size(), size_t(2));
+    QCOMPARE(recovery.missed(), uint64_t(2));
 }
 
 void TestWebRtcClient::testWhipRepairNegotiationAndRtx() {

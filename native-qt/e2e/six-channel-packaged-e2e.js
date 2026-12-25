@@ -39,6 +39,9 @@ function launch(file, args, name) {
 }
 let browser, signal, server, app, source;
 const hosted = opts.hosted === 'true';
+const repair = opts['audio-nack'] === 'true';
+assert(!repair || !hosted, 'Controlled loss requires local peers');
+const relay = repair && require('./udp-loss-relay').create({probeSsrc:3333333, pathDelay:45});
 const mappedDevice = opts['mapped-device'];
 const left = Number(opts['first-input'] || 1);
 assert(Number.isInteger(left) && left >= 1 && left < 256);
@@ -82,7 +85,13 @@ async function api(route, body) {
     await new Promise(r => signal.on('listening', r));
     let socket;
     const events = [];
-    signal.on('connection', ws => { socket = ws; ws.on('message', data => events.push(JSON.parse(data.toString()))); });
+    signal.on('connection', ws => {
+      socket = ws;
+      ws.on('message', async data => {
+        const raw = relay ? await relay.transform(data, true) : data.toString();
+        if (raw) events.push(JSON.parse(raw));
+      });
+    });
     if (asio) assert(!fs.existsSync(path.join(output, 'stop-reference')), 'Use a new report directory');
     source = launch(opts.python || 'python',
       asio ? [path.join(__dirname, 'asio-source.py'), asio,
@@ -137,9 +146,13 @@ async function api(route, body) {
       const offer = events.find(e => e.UUID === uuid && e.description?.type === 'offer');
       const page = await browser.newPage();
       await page.goto(`http://127.0.0.1:${server.address().port}`);
-      const answer = await page.evaluate(async ({ offer, six, native }) => {
+      if (repair) {
+        for (const pt of [111, 112]) assert(offer.description.sdp.includes('a=rtcp-fb:' + pt + ' nack\r\n'));
+      }
+      const answer = await page.evaluate(async ({ offer, six, native, repair }) => {
         const pc = window.pc = new RTCPeerConnection({ iceServers: [] });
         pc.ontrack = e => { if (e.track.kind === 'audio') {
+          if (repair) e.receiver.jitterBufferTarget = 400;
           const audio = document.createElement('audio'); audio.autoplay = true;
           audio.srcObject = new MediaStream([e.track]); audio.muted = true;
           document.body.appendChild(audio); audio.play();
@@ -154,10 +167,18 @@ async function api(route, body) {
           answer.sdp = answer.sdp.replace('opus/48000/2', 'multiopus/48000/6')
             .replace(/(a=fmtp:111[^\r\n]*)/, '$1;channel_mapping=0,4,1,2,3,5;num_streams=4;coupled_streams=2');
         } else answer.sdp = answer.sdp.replace(/(a=fmtp:111[^\r\n]*)/, '$1;stereo=1');
+        // Chromium needs an explicit opt-in in the answer as well as the offer.
+        if (repair) {
+          const pt = six && native ? 112 : 111;
+          const line = 'a=rtcp-fb:' + pt + ' nack\r\n';
+          if (!answer.sdp.includes(line)) answer.sdp = answer.sdp.replace(
+            new RegExp('a=rtpmap:' + pt + ' [^\\r\\n]+\\r\\n'), '$&' + line);
+        }
         await pc.setLocalDescription(answer);
         return pc.localDescription;
-      }, { offer: offer.description, six, native: opts['native-multiopus'] === 'true' });
-      socket.send(JSON.stringify({ UUID: uuid, streamID: streamId, session: offer.session, description: answer }));
+      }, { offer: offer.description, six, repair, native: opts['native-multiopus'] === 'true' });
+      const response = JSON.stringify({ UUID: uuid, streamID: streamId, session: offer.session, description: answer });
+      socket.send(relay ? await relay.transform(response, false) : response);
       const forwarded = new Set(); let sent = 0;
       await until(async () => {
         for (let i = 0; i < events.length; ++i) {
@@ -167,7 +188,7 @@ async function api(route, body) {
           }
         }
         const candidates = await page.evaluate(() => window.candidates);
-        while (sent < candidates.length) socket.send(JSON.stringify({ UUID: uuid, session: offer.session, candidate: candidates[sent++] }));
+        while (!relay && sent < candidates.length) socket.send(JSON.stringify({ UUID: uuid, session: offer.session, candidate: candidates[sent++] }));
         return page.evaluate(() => pc.connectionState === 'connected');
       }, 'connected ' + uuid);
       fs.writeFileSync(path.join(output, uuid + '-offer.sdp'), offer.description.sdp);
@@ -179,6 +200,29 @@ async function api(route, body) {
       peers.push(await (hosted ? connectHosted : connectLocal)(six, uuid));
     }
     await wait(2000);
+    if (relay) {
+      const readAudio = page => page.evaluate(async () => {
+        const report = await pc.getStats();
+        const audio = [...report.values()].find(s => s.kind === 'audio' && s.type === 'inbound-rtp');
+        const path = [...report.values()].find(s => s.type === 'candidate-pair' && s.nominated);
+        return { nacks: audio.nackCount ?? 0, lost: audio.packetsLost, concealed: audio.concealedSamples,
+          rtt: path?.currentRoundTripTime, bufferMs: audio.jitterBufferDelay * 1000 / audio.jitterBufferEmittedCount };
+      });
+      relay.setLoss(1);
+      await wait(8000);
+      relay.setLoss(0);
+      await wait(1000);
+      report.loss = relay.snapshot().map(({ uuid, ssrc }) => ({ uuid, audio: ssrc[3333333] }));
+      for (const { page, six } of peers) {
+        const peer = report.loss.find(r => r.uuid === (six ? 'sixchannelreceiver' : 'stereoreceiver') && r.audio?.dropped);
+        assert(peer, 'No controlled audio loss');
+        peer.receiver = await readAudio(page);
+        console.log({ six, ...peer.receiver }, peer.audio);
+        assert(peer.receiver.nacks > 0, 'No audio repair requests');
+        assert.equal(peer.audio.repaired, peer.audio.dropped, 'Missing audio retransmission');
+        assert.equal(peer.receiver.lost, 0, 'Unrepaired audio loss after settling');
+      }
+    }
     async function measureReceiver({ page, six }, phase) {
       const result = await page.evaluate(async frequencies => {
         const ctx = new AudioContext({ sampleRate: 48000 }); await ctx.resume();
@@ -370,6 +414,7 @@ async function api(route, body) {
     }
     report.cleanExit = app?.exitCode === 0;
     if (report.ok && !report.cleanExit) { report.ok = false; report.error = 'Publisher did not exit cleanly'; process.exitCode = 1; }
+    if (relay) relay.close();
     if (browser) await browser.close();
     for (const child of children) if (child.exitCode === null && child.pid)
       spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });

@@ -49,12 +49,12 @@ constexpr uint32_t kVideoClockRate = rtc::RtpPacketizer::VideoClockRate;
 constexpr uint32_t kAudioClockRate = rtc::OpusRtpPacketizer::DefaultClockRate;
 constexpr size_t kMaxVp9RtpPayload = 1150;
 
-// Keep libdatachannel's original NACK cache and repair path. Count a repair
-// only when the requested packet was available and handed to the transport.
+// Share WHIP's bounded packet history without changing the direct viewer's
+// SSRC, payload types, video pacing or optional Protect audio budget.
 class VideoNackResponder final : public rtc::MediaHandler {
   public:
-    explicit VideoNackResponder(std::shared_ptr<ReceiverFeedback> feedback, bool limit)
-        : feedback_(std::move(feedback)), limit_(limit) {}
+    VideoNackResponder(uint32_t ssrc, int historyMs, std::shared_ptr<ReceiverFeedback> feedback, bool limit)
+        : responder_(ssrc, historyMs), feedback_(std::move(feedback)), limit_(limit) {}
     void outgoing(rtc::message_vector &messages, const rtc::message_callback &send) override {
         size_t bytes = 0;
         for (const auto &packet : messages) bytes += packet->size();
@@ -67,7 +67,7 @@ class VideoNackResponder final : public rtc::MediaHandler {
         });
     }
   private:
-    rtc::RtcpNackResponder responder_;
+    VideoRecovery responder_;
     std::shared_ptr<ReceiverFeedback> feedback_;
     const bool limit_;
 };
@@ -845,7 +845,8 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
             if (configuredVideoBitrateKbps > 0) {
                 target->videoRecovery = std::make_shared<VideoRecovery>(target->videoSsrc, 5555555, configuredHistoryMs, configuredVideoBitrateKbps, target->mediaClock, target->mediaIdentity);
                 packetizer->addToChain(target->videoRecovery);
-            } else packetizer->addToChain(std::make_shared<VideoNackResponder>(target->receiverFeedback, protectAudio));
+            } else packetizer->addToChain(std::make_shared<VideoNackResponder>(
+                target->videoSsrc, configuredHistoryMs, target->receiverFeedback, protectAudio));
             packetizer->addToChain(pli);
             if (configuredVideoBitrateKbps > 0) {
                 target->videoPacer = std::make_shared<VideoPacer>(configuredVideoBitrateKbps);
@@ -857,7 +858,8 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
             // packets directly so receiver NACKs can recover a missing fragment
             // without discarding the entire independently decodable frame.
             auto reporter = std::make_shared<CaptureSrReporter>(rtpConfig, target->mediaClock, target->receiverFeedback, true);
-            reporter->addToChain(std::make_shared<VideoNackResponder>(target->receiverFeedback, protectAudio));
+            reporter->addToChain(std::make_shared<VideoNackResponder>(
+                target->videoSsrc, configuredHistoryMs, target->receiverFeedback, protectAudio));
             reporter->addToChain(std::make_shared<rtc::PliHandler>([weakSelf, weakTarget, generation]() {
                 auto self = weakSelf.lock();
                 auto state = weakTarget.lock();
@@ -911,7 +913,7 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
         auto rtpConfig = std::make_shared<rtc::RtpPacketizationConfig>(
             target->alphaVideoSsrc, target->mediaIdentity, kAlphaVideoPayloadType, kVideoClockRate);
         auto reporter = std::make_shared<CaptureSrReporter>(rtpConfig, target->mediaClock, target->receiverFeedback);
-        reporter->addToChain(std::make_shared<rtc::RtcpNackResponder>());
+        reporter->addToChain(std::make_shared<VideoRecovery>(target->alphaVideoSsrc, configuredHistoryMs));
         if (target->videoPacer) reporter->addToChain(target->videoPacer);
         track->setMediaHandler(reporter);
         const bool open = track->isOpen();
@@ -949,6 +951,11 @@ struct WebRtcClient::Impl : std::enable_shared_from_this<WebRtcClient::Impl> {
         audio.addOpusCodec(kAudioPayloadType,
                            std::string("minptime=10;sprop-stereo=") +
                                (configuredAudioChannels == 1 ? "0" : "1"));
+        // The browser can map six channels onto 111 while native receivers
+        // use 112. Only advertise retransmission for the Opus mappings.
+        audio.rtpMap(kAudioPayloadType)->addFeedback("nack");
+        if (configuredAudioChannels == 6)
+            audio.rtpMap(kMultichannelPayloadType)->addFeedback("nack");
         audio.addSSRC(target->audioSsrc, target->mediaIdentity, target->mediaIdentity, "audio");
         auto track = target->pc->addTrack(audio);
         if (!track) return false;
