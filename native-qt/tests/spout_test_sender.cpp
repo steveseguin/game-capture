@@ -233,10 +233,10 @@ int main(int argc, char **argv) {
     resizeAfterMs = std::clamp(resizeAfterMs, 0, durationMs);
     resizeWidth = resizeWidth > 0 ? std::clamp(resizeWidth, 64, 3840) : width;
     resizeHeight = resizeHeight > 0 ? std::clamp(resizeHeight, 64, 2160) : height;
-    if (pattern != "animated" && pattern != "timestamp" && pattern != "color-bars" && pattern != "static" && pattern != "alpha-checker" &&
+    if (pattern != "animated" && pattern != "detail" && pattern != "timestamp" && pattern != "color-bars" && pattern != "static" && pattern != "alpha-checker" &&
         pattern != "alpha-moving-edge" && pattern != "alpha-opaque" && pattern != "alpha-half" && pattern != "alpha-half-premultiplied") {
         std::cerr << "Unknown --pattern value '" << pattern
-                  << "'; expected animated, timestamp, color-bars, static, alpha-checker, alpha-moving-edge, alpha-opaque, alpha-half, or alpha-half-premultiplied\n";
+                  << "'; expected animated, detail, timestamp, color-bars, static, alpha-checker, alpha-moving-edge, alpha-opaque, alpha-half, or alpha-half-premultiplied\n";
         return 4;
     }
 
@@ -330,12 +330,31 @@ int main(int argc, char **argv) {
         } else {
             drawFrame(pixels, width, height, frame++);
             if (pattern == "timestamp") drawTimestamp(pixels, width, height);
+            if (pattern == "detail") {
+                // Force realistic high packet rates even at 12 Mbps. Update
+                // a seeded texture inside the animated scene on every frame.
+                uint32_t state = static_cast<uint32_t>(frame);
+                for (int y = 0; y < height / 4; ++y) {
+                    for (int x = 0; x < width; ++x) {
+                        state = 1664525u * state + 1013904223u;
+                        const auto i = (size_t(y) * width + x) * 4;
+                        pixels[i] = pixels[i+1] = pixels[i+2] = uint8_t(state >> 24);
+                    }
+                }
+            }
             if (pattern == "color-bars") {
                 const uint8_t colors[8][3] = {{180,60,60},{60,180,60},{60,60,180},{180,180,60},
                                              {60,180,180},{180,60,180},{128,128,128},{240,240,240}};
-                for (int y = 0; y < height / 8; ++y) {
+                // Retain the original top row for cross-encoder comparisons.
+                // Below it, add 75% bars and a black-to-white neutral scale.
+                const uint8_t bars[8][3] = {{191,191,191},{191,191,0},{0,191,191},{0,191,0},
+                                           {191,0,191},{191,0,0},{0,0,191},{0,0,0}};
+                for (int y = 0; y < 3 * height / 8; ++y) {
                     for (int x = 0; x < width; ++x) {
-                        const auto &rgb = colors[std::min(7, x * 8 / width)];
+                        const int slot = std::min(7, x * 8 / width);
+                        const uint8_t gray = uint8_t((slot * 255 + 3) / 7);
+                        const uint8_t neutral[3] = {gray, gray, gray};
+                        const auto *rgb = y < height / 8 ? colors[slot] : y < height / 4 ? bars[slot] : neutral;
                         const size_t i = (static_cast<size_t>(y) * width + x) * 4;
                         pixels[i] = rgb[2]; pixels[i + 1] = rgb[1]; pixels[i + 2] = rgb[0]; pixels[i + 3] = 255;
                     }

@@ -28,6 +28,7 @@ exports.render = () => {
   attach(gl.FRAGMENT_SHADER, `
     precision highp float;
     uniform float time;
+    uniform int picture;
     out vec4 color;
     float hash(vec2 v) {
       vec3 p = fract(vec3(v.xyx) * vec3(.1031,.103,.0973));
@@ -83,14 +84,23 @@ exports.render = () => {
         vec3 swatch=vec3(i&1,(i>>1)&1,(i>>2)&1);
         c=.1+.8*swatch;
       }
+      // Same 12-bit complementary marker as FrameTrace, below the swatches.
+      int cell=int(floor((gl_FragCoord.x-540.)/30.));
+      if(uv.y>.10 && uv.y<.23 && cell>=0 && cell<28) {
+        if(cell==0 || cell==27) c=vec3(1,0,1);
+        else if(cell==1 || cell==26) c=vec3(0,1,1);
+        else c=vec3(float(((picture >> ((cell-2)%12)) & 1) ^ (cell>=14 ? 1 : 0)));
+      }
       color=vec4(c,1.);
     }`);
   gl.linkProgram(program);
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw Error(gl.getProgramInfoLog(program));
   gl.useProgram(program);
   const time = gl.getUniformLocation(program, 'time');
+  const picture = gl.getUniformLocation(program, 'picture');
   window.presentations = 0;
   function draw(t) {
+    gl.uniform1i(picture, window.presentations & 4095);
     gl.uniform1f(time, (t / 1000) % 120);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     window.presentations++;
@@ -140,12 +150,29 @@ exports.quality = async (colorBars = false) => {
   // spout_test_sender draws eight RGB bars across the top eighth.
   const bars = [[180,60,60], [60,180,60], [60,60,180], [180,180,60],
     [60,180,180], [180,60,180], [128,128,128], [240,240,240]];
+  const hdBars = [[191,191,191], [191,191,0], [0,191,191], [0,191,0],
+    [191,0,191], [191,0,0], [0,0,191], [0,0,0]];
+  let hdBarMaxError = 0, grayMaxError = 0;
   const video = document.querySelector('video');
   const view = document.createElement('canvas');
   view.width = 1920;
   view.height = 1080;
   const ctx = view.getContext('2d', { willReadFrequently: true });
   let total = 0, worst = 0, paddingMax = null;
+  const decodedRgb = [];
+  const sample = new VideoFrame(video);
+  const colorSpace = sample.colorSpace.toJSON();
+  const yuv = [];
+  if (colorBars && sample.displayWidth * 9 === sample.displayHeight * 16 && ['NV12', 'I420'].includes(sample.format)) {
+    for (let i = 0; i < 8; ++i) {
+      const rect = { x: Math.floor((i + .5) * sample.displayWidth / 16) * 2,
+        y: Math.floor(sample.displayHeight / 32) * 2, width: 2, height: 2 };
+      const bytes = new Uint8Array(sample.allocationSize({rect}));
+      const layout = await sample.copyTo(bytes, {rect});
+      yuv.push([bytes[0], bytes[layout[1].offset], bytes[layout[2]?.offset ?? layout[1].offset+1]]);
+    }
+  }
+  sample.close();
   for (let frame = 0; frame < 6; ++frame) {
     await new Promise(r => setTimeout(r, 120));
     // The reference sender is 16:9. Sample the centers of its swatches
@@ -167,6 +194,15 @@ exports.quality = async (colorBars = false) => {
     for (let i = 0; i < 8; ++i) {
       const data = colorBars ? ctx.getImageData(120 + i * 240, 67, 1, 1).data
         : ctx.getImageData(540 + i * 120, 544, 1, 1).data;
+      if (!frame) decodedRgb.push(Array.from(data.slice(0, 3)));
+      if (colorBars) {
+        const patch = ctx.getImageData(120 + i * 240, 202, 1, 1).data;
+        const gray = ctx.getImageData(120 + i * 240, 337, 1, 1).data;
+        for (let ch = 0; ch < 3; ++ch) {
+          hdBarMaxError = Math.max(hdBarMaxError, Math.abs(patch[ch] - hdBars[i][ch]));
+          grayMaxError = Math.max(grayMaxError, Math.abs(gray[ch] - Math.round(i * 255 / 7)));
+        }
+      }
       for (let ch = 0; ch < 3; ++ch) {
         const expected = colorBars ? bars[i][ch] : (i & (1 << ch) ? 229.5 : 25.5);
         const delta = Math.abs(data[ch] - expected);
@@ -175,5 +211,40 @@ exports.quality = async (colorBars = false) => {
       }
     }
   }
-  return { swatchMeanError: total / 144, swatchMaxError: worst, paddingMax };
+  return { swatchMeanError: total / 144, swatchMaxError: worst, decodedRgb, colorSpace, yuv, paddingMax,
+    ...(colorBars && {hdBarMaxError, grayMaxError}) };
+};
+
+// Count picture changes separately from decoded frames. Reading a narrow
+// strip avoids full-resolution copies in the viewer's presentation callback.
+exports.watchMotion = () => {
+  const video = document.querySelector('video');
+  const canvas = document.createElement('canvas');
+  canvas.width = 640;
+  canvas.height = 1;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const stats = window.motionStats = { presented: 0, distinct: 0, unreadable: 0, repeats: 0 };
+  let previous;
+  function read() {
+    video.requestVideoFrameCallback(read);
+    stats.presented++;
+    ctx.drawImage(video, 0, Math.floor(.84 * video.videoHeight), video.videoWidth, 1, 0, 0, 640, 1);
+    const row = ctx.getImageData(0, 0, 640, 1).data;
+    const ends = [];
+    for (let x = 0; x < 640; ++x)
+      if (row[4*x] > 160 && row[4*x+1] < 100 && row[4*x+2] > 160) ends.push(x);
+    if (ends.length < 6) { stats.unreadable++; return; }
+    const step = (ends.at(-1) + 1 - ends[0]) / 28;
+    const sample = cell => row[4 * Math.floor(ends[0] + (cell + .5) * step)];
+    let id = 0;
+    for (let bit = 0; bit < 12; ++bit) {
+      const difference = sample(bit + 2) - sample(bit + 14);
+      if (Math.abs(difference) < 128) { stats.unreadable++; return; }
+      if (difference > 0) id |= 1 << bit;
+    }
+    if (previous === id) stats.repeats++;
+    else stats.distinct++;
+    previous = id;
+  }
+  video.requestVideoFrameCallback(read);
 };

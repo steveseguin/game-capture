@@ -9,6 +9,19 @@
 
 namespace versus::video::detail {
 
+// Limited-range 8-bit YCbCr. Share coefficients between vector blocks,
+// scalar tails and both chroma layouts. Each chroma row sums to zero.
+template <bool hd>
+struct BgraMatrix {
+    static constexpr int yr = hd ? 47 : 66, yg = hd ? 157 : 129, yb = hd ? 16 : 25;
+    static constexpr int ur = hd ? -26 : -38, ug = hd ? -86 : -74, ub = 112;
+    static constexpr int vr = 112, vg = hd ? -102 : -94, vb = hd ? -10 : -18;
+
+    static uint8_t luma(const uint8_t *p) {
+        return static_cast<uint8_t>(((yr * p[2] + yg * p[1] + yb * p[0] + 128) >> 8) + 16);
+    }
+};
+
 #if defined(_M_X64) || defined(__SSE2__)
 namespace bgra420 {
 
@@ -38,8 +51,9 @@ inline __m128i component(const Channels &rgb) {
     return _mm_srli_epi16(_mm_add_epi16(_mm_add_epi16(b, g), _mm_add_epi16(r, bias)), 8);
 }
 
+template <class M>
 inline void storeLuma(uint8_t *dst, const Channels &rgb) {
-    const auto y = component<25, 129, 66, 16>(rgb);
+    const auto y = component<M::yb, M::yg, M::yr, 16>(rgb);
     _mm_storel_epi64(reinterpret_cast<__m128i *>(dst), _mm_packus_epi16(y, y));
 }
 
@@ -50,16 +64,16 @@ inline __m128i averageBlocks(__m128i top, __m128i bottom) {
     return _mm_srli_epi16(_mm_add_epi16(_mm_packs_epi32(sums, sums), _mm_set1_epi16(2)), 2);
 }
 
-template <bool interleaved>
+template <bool interleaved, class M>
 inline void convertEight(const uint8_t *top, const uint8_t *bottom,
                          uint8_t *yTop, uint8_t *yBottom, uint8_t *u, uint8_t *v) {
     const auto a = loadEight(top);
     const auto b = loadEight(bottom);
-    storeLuma(yTop, a);
-    storeLuma(yBottom, b);
+    storeLuma<M>(yTop, a);
+    storeLuma<M>(yBottom, b);
     const Channels avg{averageBlocks(a.b, b.b), averageBlocks(a.g, b.g), averageBlocks(a.r, b.r)};
-    const auto cb = component<112, -74, -38, 128>(avg);
-    const auto cr = component<-18, -94, 112, 128>(avg);
+    const auto cb = component<M::ub, M::ug, M::ur, 128>(avg);
+    const auto cr = component<M::vb, M::vg, M::vr, 128>(avg);
     if constexpr (interleaved) {
         const auto uv = _mm_unpacklo_epi16(cb, cr);
         _mm_storel_epi64(reinterpret_cast<__m128i *>(u), _mm_packus_epi16(uv, uv));
@@ -74,15 +88,11 @@ inline void convertEight(const uint8_t *top, const uint8_t *bottom,
 } // namespace bgra420
 #endif
 
-// Limited-range BT.601. With 8-bit inputs, luma is in [16, 235] and
-// chroma in [16, 240]. Round the 2x2 RGB average before computing U and V.
-inline uint8_t luma601(const uint8_t *p) {
-    return static_cast<uint8_t>(((66 * p[2] + 129 * p[1] + 25 * p[0] + 128) >> 8) + 16);
-}
-
-template <bool interleaved, bool useSimd = true>
+// Round the 2x2 RGB average before computing U and V.
+template <bool interleaved, bool useSimd = true, bool hd = false>
 inline void convertPackedBgra420(const uint8_t *pixels, int w, int h,
                                  uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane) {
+    using M = BgraMatrix<hd>;
     const size_t stride = static_cast<size_t>(w) * 4;
     const size_t chromaStride = interleaved ? w : w / 2;
     int y = 0;
@@ -98,7 +108,7 @@ inline void convertPackedBgra420(const uint8_t *pixels, int w, int h,
         if constexpr (useSimd) {
             for (; x + 7 < w; x += 8, top += 32, bottom += 32) {
                 const int i = interleaved ? x : x / 2;
-                bgra420::convertEight<interleaved>(top, bottom, yTop + x, yBottom + x, u + i, v + i);
+                bgra420::convertEight<interleaved, M>(top, bottom, yTop + x, yBottom + x, u + i, v + i);
             }
         }
 #endif
@@ -107,23 +117,23 @@ inline void convertPackedBgra420(const uint8_t *pixels, int w, int h,
             const int g = (top[1] + top[5] + bottom[1] + bottom[5] + 2) / 4;
             const int r = (top[2] + top[6] + bottom[2] + bottom[6] + 2) / 4;
 
-            yTop[x] = luma601(top);
-            yTop[x + 1] = luma601(top + 4);
-            yBottom[x] = luma601(bottom);
-            yBottom[x + 1] = luma601(bottom + 4);
+            yTop[x] = M::luma(top);
+            yTop[x + 1] = M::luma(top + 4);
+            yBottom[x] = M::luma(bottom);
+            yBottom[x + 1] = M::luma(bottom + 4);
             const int i = interleaved ? x : x / 2;
-            u[i] = static_cast<uint8_t>(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
-            v[i] = static_cast<uint8_t>(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            u[i] = static_cast<uint8_t>(((M::ur * r + M::ug * g + M::ub * b + 128) >> 8) + 128);
+            v[i] = static_cast<uint8_t>(((M::vr * r + M::vg * g + M::vb * b + 128) >> 8) + 128);
         }
         if (x < w) {
-            yTop[x] = luma601(top);
-            yBottom[x] = luma601(bottom);
+            yTop[x] = M::luma(top);
+            yBottom[x] = M::luma(bottom);
         }
     }
     if (y < h) {
         const auto *row = pixels + y * stride;
         auto *dst = yPlane + static_cast<size_t>(y) * w;
-        for (int x = 0; x < w; ++x) dst[x] = luma601(row + x * 4);
+        for (int x = 0; x < w; ++x) dst[x] = M::luma(row + x * 4);
     }
 }
 

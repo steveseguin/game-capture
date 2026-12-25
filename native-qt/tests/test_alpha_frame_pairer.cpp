@@ -202,6 +202,24 @@ class TestAlphaFramePairer : public QObject {
             }
         }
     }
+    void testHdColorBars() {
+        using versus::video::detail::convertPackedBgra420;
+        // Eight vector pixels and two scalar pixels, all 75% green.
+        std::array<uint8_t, 80> bgra{};
+        for (size_t i = 1; i < bgra.size(); i += 4) bgra[i] = 191;
+        uint8_t y[20], uv[10];
+        convertPackedBgra420<true, true, true>(bgra.data(), 10, 2, y, uv, uv + 1);
+        for (auto code : y) QCOMPARE(code, uint8_t(133));
+        for (int i = 0; i < 10; i += 2) {
+            QCOMPARE(uv[i], uint8_t(64));
+            QCOMPARE(uv[i+1], uint8_t(52));
+        }
+        convertPackedBgra420<false, false, true>(bgra.data(), 10, 2, y, uv, uv + 5);
+        for (int i = 0; i < 5; ++i) {
+            QCOMPARE(uv[i], uint8_t(64));
+            QCOMPARE(uv[i+5], uint8_t(52));
+        }
+    }
     void testExactSourcePtsPairsWithoutRetimestamping();
     void testEncoderPtsCannotImpersonateSourceIdentity();
     void testUnknownSourceIdentityIsRejected();

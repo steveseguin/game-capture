@@ -2450,13 +2450,29 @@ class VideoEncoder::Impl {
             "-pix_fmt", inputPixelFormat,
             "-video_size", std::to_string(width) + "x" + std::to_string(height),
             "-framerate", std::to_string(frameRate),
+        };
+        // Rawvideo has no embedded matrix. Tag both sides or FFmpeg can
+        // convert the already-709 input a second time as if it were 601.
+        const bool packedYuv = externalInputFormat_ == CapturedFrame::Format::NV12 ||
+                               externalInputFormat_ == CapturedFrame::Format::I420;
+        externalBt709_ = packedYuv && !config_.enableAlpha &&
+            (encoderName == "h264_nvenc" || encoderName == "hevc_nvenc") &&
+            (width >= 1280 || height >= 720);
+        const auto addColor = [&] {
+            args.insert(args.end(), {"-colorspace", externalBt709_ ? "bt709" : "smpte170m",
+                                     "-color_primaries", "bt709",
+                                     "-color_trc", externalBt709_ ? "bt709" : "iec61966-2-1",
+                                     "-color_range", "tv"});
+        };
+        if (externalBt709_) addColor();
+        args.insert(args.end(), {
             "-i", "-",
             "-an",
             "-c:v", encoderName,
             "-b:v", std::to_string(bitrate) + "k",
             "-maxrate", std::to_string(maxBitrate) + "k",
             "-bufsize", std::to_string(bufferSize) + "k",
-        };
+        });
         // Match the Constrained Baseline RTP offer and the native MF path.
         // Advanced options may override this for a receiver known to accept High.
         if (config_.codec == VideoCodec::H264) {
@@ -2675,15 +2691,7 @@ class VideoEncoder::Impl {
             args.push_back(qsvHardwareUpload ? "qsv" : encoderName == "libkvazaar" ? "yuv420p" : "nv12");
         }
 
-        if (externalInputFormat_ == CapturedFrame::Format::NV12 ||
-            externalInputFormat_ == CapturedFrame::Format::I420) {
-            // Both packed BGRA conversions produce limited-range BT.601 from SDR sRGB.
-            // Untagged HD streams may be decoded as BT.709, shifting colors.
-            args.insert(args.end(), {"-colorspace", "smpte170m",
-                                     "-color_primaries", "bt709",
-                                     "-color_trc", "iec61966-2-1",
-                                     "-color_range", "tv"});
-        }
+        if (packedYuv) addColor();
 
         if (config_.codec == VideoCodec::VP9 && config_.requireEveryFrameKeyframe) {
             auto protectedOptions = detail::appendProtectedVp9Options(
@@ -3285,10 +3293,10 @@ class VideoEncoder::Impl {
             auto *y = externalInputBuffer_.data();
             if (externalInputFormat_ == CapturedFrame::Format::I420) {
                 convertBGRAtoI420(input.data.data(), input.width, input.height, input.stride,
-                                  y, y + pixels, y + pixels + pixels / 4, dstW, dstH);
+                                  y, y + pixels, y + pixels + pixels / 4, dstW, dstH, externalBt709_);
             } else {
                 convertBGRAtoNV12(input.data.data(), input.width, input.height, input.stride,
-                                  y, dstW, dstH);
+                                  y, dstW, dstH, externalBt709_);
             }
             return true;
         }
@@ -4969,24 +4977,26 @@ class VideoEncoder::Impl {
     }
 
     void convertBGRAtoNV12(const uint8_t *bgra, int srcW, int srcH, int srcStride,
-                           uint8_t *nv12, int dstW, int dstH) {
+                           uint8_t *nv12, int dstW, int dstH, bool hd = false) {
         const auto *pixels = packedBgraForConversion(bgra, srcW, srcH, srcStride, dstW, dstH);
         auto *uv = nv12 + dstW * dstH;
         if ((dstW & 1) || (dstH & 1)) {
             std::fill_n(uv, dstW * dstH / 2, static_cast<uint8_t>(128));
         }
-        detail::convertPackedBgra420<true>(pixels, dstW, dstH, nv12, uv, dstW > 1 ? uv + 1 : uv);
+        if (hd) detail::convertPackedBgra420<true, true, true>(pixels, dstW, dstH, nv12, uv, dstW > 1 ? uv + 1 : uv);
+        else detail::convertPackedBgra420<true>(pixels, dstW, dstH, nv12, uv, dstW > 1 ? uv + 1 : uv);
     }
 
     void convertBGRAtoI420(const uint8_t *bgra, int srcW, int srcH, int srcStride,
                            uint8_t *yPlane, uint8_t *uPlane, uint8_t *vPlane,
-                           int dstW, int dstH) {
+                           int dstW, int dstH, bool hd = false) {
         const auto *pixels = packedBgraForConversion(bgra, srcW, srcH, srcStride, dstW, dstH);
         if ((dstW & 1) || (dstH & 1)) {
             std::fill_n(uPlane, dstW * dstH / 4, static_cast<uint8_t>(128));
             std::fill_n(vPlane, dstW * dstH / 4, static_cast<uint8_t>(128));
         }
-        detail::convertPackedBgra420<false>(pixels, dstW, dstH, yPlane, uPlane, vPlane);
+        if (hd) detail::convertPackedBgra420<false, true, true>(pixels, dstW, dstH, yPlane, uPlane, vPlane);
+        else detail::convertPackedBgra420<false>(pixels, dstW, dstH, yPlane, uPlane, vPlane);
     }
 
     static void copyOpaqueBgra(const CapturedFrame &input, uint8_t *dst) {
@@ -5044,6 +5054,7 @@ class VideoEncoder::Impl {
     bool handoverFirstLivePacket_ = false;
     bool externalLowDelay_ = false;
     bool externalAmfUpload_ = false;
+    bool externalBt709_ = false;
     bool disableAmfUpload_ = false;
     bool externalAviInMovie_ = false;
     bool handoverPrefixKeyframeSeen_ = false;

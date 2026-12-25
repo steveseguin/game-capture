@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -20,6 +20,10 @@ console.log(output);
 const title = 'CaptureLoopback' + randomUUID().slice(0, 8);
 
 const motion = process.argv.includes('--motion');
+const noTrace = process.argv.includes('--no-trace');
+assert(!noTrace || motion, 'Use --no-trace only for the window motion comparison');
+const delayedNack = process.argv.includes('--delayed-nack');
+assert(!noTrace || !delayedNack, 'Run the loss probe separately');
 const spout = process.argv.find(arg => arg.startsWith('--spout-sender='));
 const timestamps = process.argv.includes('--timestamps');
 const colorBars = process.argv.includes('--color-bars');
@@ -52,10 +56,14 @@ async function run(browser, index, source, renderer) {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise(resolve => server.once('listening', resolve));
   const events = [];
+  const relay = delayedNack && require('./udp-loss-relay').create({probeSsrc:2222222, feedbackDelay:450, interval:1500});
   let socket;
   server.on('connection', ws => {
     socket = ws;
-    ws.on('message', data => events.push(JSON.parse(data.toString())));
+    ws.on('message', async data => {
+      const raw = relay ? await relay.transform(data, true) : data.toString();
+      if (raw) events.push(JSON.parse(raw));
+    });
   });
   const page = await browser.newPage();
   const streamID = 'local' + index;
@@ -66,9 +74,9 @@ async function run(browser, index, source, renderer) {
   const app = spawn(publisher, ['--headless', ...input, '--audio-source=none',
     '--resolution=' + resolution, '--fps=' + rate, '--bitrate-kbps=12000', '--video-encoder=' + encoder,
     '--video-codec=' + videoCodec, '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
-    '--password=false', '--ice-mode=host', '--duration-ms=' + (+seconds * 1000 + 5500)],
+    '--password=false', '--ice-mode=host', '--duration-ms=' + (+seconds * 1000 + (relay ? 11000 : 5500))],
     { cwd: path.dirname(publisher), windowsHide: true, stdio: ['ignore', log, log],
-      env: { ...process.env, LOCALAPPDATA: directory, VERSUS_FRAME_TRACE: trace,
+      env: { ...process.env, LOCALAPPDATA: directory, VERSUS_FRAME_TRACE: noTrace ? '' : trace,
         ...(timestamps && { VERSUS_FRAME_TRACE_PATTERN: 'timestamp' }), GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING: '1' } });
   fs.closeSync(log);
   const closed = new Promise(resolve => app.once('close', resolve));
@@ -97,12 +105,13 @@ async function run(browser, index, source, renderer) {
     socket.send(JSON.stringify({ request: 'offerSDP', UUID: uuid, streamID }));
     await until(() => events.some(e => e.description?.type === 'offer'));
     const offer = events.find(e => e.description?.type === 'offer');
-    const answer = await page.evaluate(async description => {
+    const answer = await page.evaluate(async ({description, delayedNack}) => {
       const pc = window.pc = new RTCPeerConnection({ iceServers: [] });
       window.candidates = [];
       pc.onicecandidate = e => { if (e.candidate) candidates.push(e.candidate.toJSON()); };
       pc.ontrack = e => {
         if (e.track.kind !== 'video') return;
+        if (delayedNack) e.receiver.jitterBufferTarget = 800;
         const video = document.createElement('video');
         video.autoplay = video.muted = true;
         video.srcObject = new MediaStream([e.track]);
@@ -113,8 +122,9 @@ async function run(browser, index, source, renderer) {
       await pc.setRemoteDescription(description);
       await pc.setLocalDescription(await pc.createAnswer());
       return pc.localDescription.toJSON();
-    }, offer.description);
+    }, {description: offer.description, delayedNack});
     const send = msg => socket.send(JSON.stringify({ UUID: uuid, session: offer.session, streamID, ...msg }));
+    if (relay) answer.sdp = answer.sdp.split('\r\n').filter(l => !l.startsWith('a=candidate:')).join('\r\n');
     send({ description: answer });
     let consumed = 0, sent = 0;
     await until(async () => {
@@ -123,15 +133,22 @@ async function run(browser, index, source, renderer) {
         if (e.candidate) await page.evaluate(c => pc.addIceCandidate(c), e.candidate);
       }
       const local = await page.evaluate(() => candidates);
-      while (sent < local.length) send({ candidate: local[sent++] });
+      while (!relay && sent < local.length) send({ candidate: local[sent++] });
       return page.evaluate(async () => (await readStats())?.framesDecoded > 30);
     });
     const quality = motion || colorBars ? await page.evaluate(scene.quality, colorBars) : {};
     if (timestamps) await page.evaluate(scene.watchTimestamps);
+    // Establish the receiver buffer first and leave time for the final
+    // withheld packet to arrive before sampling loss.
+    if (relay) await wait(3000);
+    if (motion) await page.evaluate(scene.watchMotion);
     const start = motion && await source.evaluate(() => window.presentations);
     const before = await page.evaluate(() => readStats());
+    if (relay) relay.setLoss(1);
     await wait(+seconds * 1000);
+    if (relay) { relay.setLoss(0); await wait(1200); }
     const after = await page.evaluate(() => readStats());
+    const pictures = motion && await page.evaluate(() => window.motionStats);
     const timing = timestamps && await page.evaluate(() => window.frameTimes);
     const end = motion && await source.evaluate(() => window.presentations);
     const codec = await page.evaluate(async id => (await pc.getStats()).get(id)?.mimeType, after.codecId);
@@ -147,6 +164,19 @@ async function run(browser, index, source, renderer) {
     assert.equal(await closed, 0, 'Publisher failed during streaming or shutdown');
     const logs = fs.readFileSync(path.join(directory, 'publisher.log'), 'utf8');
     const active = logs.match(/Video encoder selected .*active='([^']+)'/)?.[1];
+    if (noTrace) {
+      // Keep the comparison independent of publisher-side readback and tracing.
+      const stats = { index, encoder, active, codec, rate, renderer, trace: false,
+        sourceFps: (end-start)*1000/elapsedMs, fps, pictures, viewerMotionFps: pictures.distinct*1000/elapsedMs,
+        packetLoss: after.packetsLost - before.packetsLost, ...quality };
+      console.log(stats);
+      fs.writeFileSync(path.join(directory, 'stats.json'), JSON.stringify(stats, null, 2));
+      assert(!fs.existsSync(trace) && active && codec?.toLowerCase() === 'video/' + videoCodec);
+      assert(stats.sourceFps >= 50 && fps >= rate - 2, 'Check motion comparison cadence');
+      assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
+      assert(stats.viewerMotionFps >= rate * .75, 'Too few distinct pictures displayed');
+      return;
+    }
     const rows = fs.readFileSync(trace, 'utf8').trim().split(/\r?\n/).map(line => line.split(','));
     const submits = rows.filter(row => row[0] === 'submit');
     // A constant-rate output can repeat the last captured image indefinitely.
@@ -190,7 +220,14 @@ async function run(browser, index, source, renderer) {
     const repeats = ids => ids.filter((id, i) => i && id === ids[i - 1]).length;
     const captured = timing && stamps('capture');
     const submitted = timing && stamps('submit');
-    const stats = { index, encoder, active, codec, rate, source: spout ? 'spout' : 'window', fps, freshFps, tail,
+    const repair = relay && relay.snapshot().find(r => r.ssrc[2222222]?.dropped)?.ssrc[2222222];
+    function pictureCounts(stage) {
+      const frames = rows.filter(row => row[0] === stage);
+      const ids = frames.map(row => Number(row[4])).filter(id => id >= 0);
+      return { frames: frames.length, unreadable: frames.length - ids.length,
+        changes: ids.filter((id, i) => !i || ids[i-1] !== id).length };
+    }
+    const stats = { ...(repair && {repair}), index, encoder, active, codec, rate, source: spout ? 'spout' : 'window', fps, freshFps, tail,
       ...(timing && { captureStamps: captured.length, repeatedCaptures: repeats(captured),
         submitStamps: submitted.length, repeatedSubmissions: repeats(submitted),
         observations: timing.observations, decodedStamps: timing.ages.length,
@@ -208,7 +245,10 @@ async function run(browser, index, source, renderer) {
       submitToPacketP50: quantile(delays, .5), submitToPacketP95: quantile(delays, .95),
       submitToPacketP99: quantile(delays, .99), receiverDropped: after.framesDropped - before.framesDropped,
       ...quality,
-      ...(motion && { renderer, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp) }),
+      ...(motion && { renderer, arrivals: rows.filter(r => r[0] === 'capture-arrival').length,
+        rejected: rows.filter(r => r[0] === 'capture-rejected').length,
+        capturePictures: pictureCounts('capture'), submitPictures: pictureCounts('submit'),
+        pictures, viewerMotionFps: pictures.distinct * 1000 / elapsedMs, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp) }),
       ...(profileCpu && { cpuMean: usage.reduce((s,v) => s+v,0) / usage.length }),
       ...(spout && { bufferedReadback: /Using (buffered texture|DX11 staging) readback/.test(logs) }),
       width: after.frameWidth, height: after.frameHeight, jitterBufferMs, decodeMs,
@@ -230,6 +270,9 @@ async function run(browser, index, source, renderer) {
     }
     if (profileCpu) assert(usage.length && Number.isFinite(stats.cpuMean), 'Missing publisher CPU samples');
     if (motion || colorBars) assert(stats.swatchMaxError < 36, 'Check decoded color patches');
+    if (colorBars && encoder === 'ffmpeg_nvenc' && videoCodec !== 'av1' && width >= 1280 && height * 16 === width * 9) {
+      assert(stats.swatchMaxError <= 4 && stats.hdBarMaxError <= 4 && stats.grayMaxError <= 4, 'HD NVENC colour shift');
+    }
     if (colorBars && stats.paddingMax !== null) assert(stats.paddingMax < 16, 'Check black margins around the fitted video');
     assert.equal(stats.width, width);
     assert.equal(stats.height, height);
@@ -249,7 +292,11 @@ async function run(browser, index, source, renderer) {
       if (suffix === 'nvenc') assert(stats.warmupFrame <= 3, 'NVENC warm-up queued extra frames');
       assert(stats.submitToPacketP50 < 2000 / rate, 'Hardware median delay reached two frames');
     }
-    assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
+    if (relay) {
+      assert.equal(stats.packetLoss, 0, 'Unrepaired video loss after settling');
+      assert.equal(repair?.repaired, repair?.dropped, 'Missing video retransmission');
+      assert(repair?.maxDistance > 512 && repair.maxAge >= 450, 'No resend beyond the previous packet window');
+    } else assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
     assert.equal(stats.receiverDropped, 0, 'Receiver dropped decoded video');
     assert.equal(stats.backpressure, false, 'Encoder refused input');
     assert.equal(missing, 0, 'Unmatched video submission before teardown');
@@ -257,7 +304,12 @@ async function run(browser, index, source, renderer) {
       'Encoder returned a duplicate, unknown or out-of-order packet');
     assert(packetPts.every((pts, i) => !i || Number(pts) > Number(packetPts[i-1])), 'Video timestamps went backwards');
     assert(submits.length > rate && fps >= rate - 2, 'Check frame cadence');
-    if (motion) assert(stats.sourceFps >= 50, 'Source too slow');
+    if (motion) {
+      assert(stats.sourceFps >= 50, 'Source too slow');
+      assert(stats.capturePictures.changes > 0 && stats.submitPictures.changes > 0 &&
+        pictures.distinct > 0, 'No readable motion markers');
+      assert(stats.viewerMotionFps >= rate * .75, 'Too few distinct pictures displayed');
+    }
     if (motion || spout) assert(freshFps >= rate * 5 / 6, 'Too few distinct captures for the motion benchmark');
     if (spout) {
       assert(stats.captureToSubmitP50 < 1000 / rate, 'Spout capture is queued for an extra frame');
@@ -266,6 +318,7 @@ async function run(browser, index, source, renderer) {
       assert(stats.captureToPtsAbsP50 < 1000 / rate, 'Fresh window timestamps are more than a frame from capture');
     }
   } finally {
+    if (relay) relay.close();
     clearTimeout(timeout);
     monitor?.kill();
     if (app.exitCode === null) app.kill();
