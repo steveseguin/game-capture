@@ -63,6 +63,7 @@ struct StreamMetrics {
     double videoBitrateKbps = 0.0;
     double audioBitrateKbps = 0.0;
     double frameRate = 0.0;
+    double captureRate = 0.0;
     double droppedFrameRate = 0.0;
     int width = 0;
     int height = 0;
@@ -248,6 +249,7 @@ class VersusApp {
 #endif
     float getAudioLevelRms() const;
     float getAudioPeak() const;
+    float getOutputChannelPeak(size_t channel) const;
     float getPrimaryAudioLevelRms() const;
     float getPrimaryAudioPeak() const;
     float getAdditionalAudioLevelRms() const;
@@ -610,6 +612,7 @@ class VersusApp {
     audio::SampleClockFraction audioPtsFraction_; // Protected by audioEncodeMutex_.
     std::atomic<float> audioLevelRms_{0.0f};
     std::atomic<float> audioPeak_{0.0f};
+    std::array<std::atomic<float>, 6> outputChannelPeaks_{};
     std::atomic<float> primaryAudioLevelRms_{0.0f};
     std::atomic<float> primaryAudioPeak_{0.0f};
     std::atomic<float> additionalAudioLevelRms_{0.0f};
@@ -710,10 +713,12 @@ class VersusApp {
     mutable uint64_t recentMetricsLastVideoBytes_ = 0;
     mutable uint64_t recentMetricsLastAudioBytes_ = 0;
     mutable uint64_t recentMetricsLastVideoFrames_ = 0;
+    mutable uint64_t recentMetricsLastCaptured_ = 0;
     mutable uint64_t recentMetricsLastDroppedFrames_ = 0;
     mutable double recentVideoBitrateKbps_ = 0.0;
     mutable double recentAudioBitrateKbps_ = 0.0;
     mutable double recentFrameRate_ = 0.0;
+    mutable double recentCaptureRate_ = 0.0;
     mutable double recentDroppedFrameRate_ = 0.0;
     mutable bool recentMetricsInitialized_ = false;
     mutable std::mutex systemResourceMutex_;

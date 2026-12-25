@@ -951,6 +951,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
     audioPts100ns_.store(0);
     audioLevelRms_.store(0.0f);
     audioPeak_.store(0.0f);
+    for (auto &level : outputChannelPeaks_) level.store(0.0f, std::memory_order_relaxed);
     primaryAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
     primaryAudioPeak_.store(0.0f, std::memory_order_relaxed);
     additionalAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
@@ -1375,6 +1376,7 @@ void VersusApp::stopCapture() {
     }
     audioLevelRms_.store(0.0f, std::memory_order_relaxed);
     audioPeak_.store(0.0f, std::memory_order_relaxed);
+    for (auto &level : outputChannelPeaks_) level.store(0.0f, std::memory_order_relaxed);
     primaryAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
     primaryAudioPeak_.store(0.0f, std::memory_order_relaxed);
     additionalAudioLevelRms_.store(0.0f, std::memory_order_relaxed);
@@ -1928,6 +1930,11 @@ float VersusApp::getAudioLevelRms() const {
     return currentAudioMeter(audioLevelRms_, lastMixedAudioChunkMs_);
 }
 
+float VersusApp::getOutputChannelPeak(size_t channel) const {
+    if (channel >= outputChannelPeaks_.size() || audioOutputChannels_.load() != 6) return 0.0f;
+    return currentAudioMeter(outputChannelPeaks_[channel], lastMixedAudioChunkMs_);
+}
+
 float VersusApp::getAudioPeak() const {
     return currentAudioMeter(audioPeak_, lastMixedAudioChunkMs_);
 }
@@ -1954,6 +1961,8 @@ void VersusApp::resetMetricsWindow(int64_t nowMs) {
     recentMetricsLastVideoBytes_ = videoBytesSent_.load(std::memory_order_relaxed);
     recentMetricsLastAudioBytes_ = audioBytesSent_.load(std::memory_order_relaxed);
     recentMetricsLastVideoFrames_ = videoFramesSent_.load(std::memory_order_relaxed);
+    recentMetricsLastCaptured_ = videoFramesCaptured_.load(std::memory_order_relaxed);
+    recentCaptureRate_ = 0.0;
     recentMetricsLastDroppedFrames_ = videoFramesDropped_.load(std::memory_order_relaxed);
     recentVideoBitrateKbps_ = 0.0;
     recentAudioBitrateKbps_ = 0.0;
@@ -1987,6 +1996,7 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
         audioPackets = outputStatus.audioPackets;
     }
     const uint64_t videoFrames = videoFramesSent_.load(std::memory_order_relaxed);
+    const uint64_t captured = videoFramesCaptured_.load(std::memory_order_relaxed);
     const uint64_t droppedFrames = videoFramesDropped_.load(std::memory_order_relaxed);
     const double lifetimeVideoKbps = (static_cast<double>(videoBytes) * 8.0) / static_cast<double>(elapsedMs);
     const double lifetimeAudioKbps = (static_cast<double>(audioBytes) * 8.0) / static_cast<double>(elapsedMs);
@@ -2004,6 +2014,8 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
             recentVideoBitrateKbps_ = lifetimeVideoKbps;
             recentAudioBitrateKbps_ = lifetimeAudioKbps;
             recentFrameRate_ = lifetimeFps;
+            recentMetricsLastCaptured_ = captured;
+            recentCaptureRate_ = captured * 1000.0 / elapsedMs;
             recentDroppedFrameRate_ = lifetimeDroppedFps;
             recentMetricsInitialized_ = true;
         } else if (updateRecentWindow) {
@@ -2021,6 +2033,10 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
                 const double instantFps =
                     (static_cast<double>(safeDelta(videoFrames, recentMetricsLastVideoFrames_)) * 1000.0) /
                     static_cast<double>(deltaMs);
+                // Count incoming frames before the output pacer repeats them.
+                // A static window can legitimately go to zero between paints.
+                recentCaptureRate_ = safeDelta(captured, recentMetricsLastCaptured_) * 1000.0 / deltaMs;
+                recentMetricsLastCaptured_ = captured;
                 const double instantDroppedFps =
                     (static_cast<double>(safeDelta(droppedFrames, recentMetricsLastDroppedFrames_)) * 1000.0) /
                     static_cast<double>(deltaMs);
@@ -2053,6 +2069,7 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
         metrics.videoBitrateKbps = recentVideoBitrateKbps_;
         metrics.audioBitrateKbps = recentAudioBitrateKbps_;
         metrics.frameRate = recentFrameRate_;
+        metrics.captureRate = recentCaptureRate_;
         metrics.droppedFrameRate = recentDroppedFrameRate_;
     }
 
@@ -2095,7 +2112,7 @@ StreamMetrics VersusApp::buildStreamMetricsSnapshot(
             metrics.activeVideoPeers = connected && external->wantsVideo() ? 1 : 0;
         }
     }
-    metrics.videoFramesCaptured = videoFramesCaptured_.load(std::memory_order_relaxed);
+    metrics.videoFramesCaptured = captured;
     metrics.videoFramesSent = videoFrames;
     metrics.videoFramesDropped = droppedFrames;
     metrics.audioPacketsSent = audioPackets;
@@ -2681,6 +2698,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"video_bitrate_kbps", metrics.videoBitrateKbps},
         {"audio_bitrate_kbps", metrics.audioBitrateKbps},
         {"frame_rate", metrics.frameRate},
+        {"capture_rate", metrics.captureRate},
         {"dropped_frame_rate", metrics.droppedFrameRate},
         {"width", metrics.width},
         {"height", metrics.height},
@@ -3573,6 +3591,17 @@ void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, con
     constexpr uint32_t kOpusSampleRate = 48000;
     const uint32_t kOpusChannels = audioOutputChannels_.load() == 6 ? 6 : 2;
     const size_t frames = normalizedSamples.size() / kOpusChannels;
+    if (kOpusChannels == 6) {
+        // Show the routed mix after gain, mute and limiting. Decay each
+        // channel independently even while the others are active.
+        for (size_t ch = 0; ch < outputChannelPeaks_.size(); ++ch) {
+            auto &meter = outputChannelPeaks_[ch];
+            float peak = meter.load(std::memory_order_relaxed) * 0.90f;
+            for (size_t i = ch; i < normalizedSamples.size(); i += 6)
+                peak = std::max(peak, std::abs(normalizedSamples[i]));
+            meter.store(std::min(peak, 1.0f), std::memory_order_relaxed);
+        }
+    }
     const int64_t chunkDuration100ns =
         static_cast<int64_t>(frames) * 10000000LL / static_cast<int64_t>(kOpusSampleRate);
     // Anchor the sample clock to the capture clock, not stream startup or the
@@ -8644,6 +8673,7 @@ void VersusApp::startVideoMaintenanceThread() {
                 if (!microphoneAudioCapture_.IsCapturing()) {
                     audioLevelRms_.store(0.0f, std::memory_order_relaxed);
                     audioPeak_.store(0.0f, std::memory_order_relaxed);
+                    for (auto &level : outputChannelPeaks_) level.store(0.0f, std::memory_order_relaxed);
                 }
                 setAudioCaptureWarning("Primary audio stopped. Video continues. Check the selected audio app/output and audio service, then choose Reconnect selected audio.", false);
             }
@@ -8677,6 +8707,7 @@ void VersusApp::startVideoMaintenanceThread() {
                     primaryAudioPeak_.store(0.0f, std::memory_order_relaxed);
                     audioLevelRms_.store(0.0f, std::memory_order_relaxed);
                     audioPeak_.store(0.0f, std::memory_order_relaxed);
+                    for (auto &level : outputChannelPeaks_) level.store(0.0f, std::memory_order_relaxed);
                 }
                 const std::string message =
                     "Microphone/input stopped. Audio from this input is off. Reconnect or select an input, then stop and start streaming again.";

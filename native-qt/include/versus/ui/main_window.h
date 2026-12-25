@@ -19,6 +19,7 @@
 #include <QFormLayout>
 #include <QHash>
 #include <QJsonObject>
+#include <array>
 #include <vector>
 
 #include "versus/app/versus_app.h"
@@ -269,6 +270,8 @@ class MainWindow : public QMainWindow {
     QLabel *previewLabel_ = nullptr;
     QLabel *audioLevelLabel_ = nullptr;
     QProgressBar *audioMeter_ = nullptr;
+    QWidget *channelMeterRow_ = nullptr;
+    std::array<QProgressBar *, 6> channelMeters_{};
     QLabel *primaryAudioSourceLabel_ = nullptr;
     QProgressBar *primaryAudioMeter_ = nullptr;
     QLabel *primaryAudioLevelLabel_ = nullptr;
@@ -358,6 +361,9 @@ class MainWindow : public QMainWindow {
     QFuture<void> startFuture_;
     QFuture<void> stopFuture_;
     QString selectedWindowId_;
+    QString preferredSpoutSender_;
+    bool restoreSpoutSelection_ = false;
+    void showSpoutSenders(std::vector<versus::video::WindowInfo> senders);
     std::vector<versus::video::WindowInfo> spoutSenders_;
     QColor alphaBackgroundColor_ = QColor(0, 255, 0);
 };

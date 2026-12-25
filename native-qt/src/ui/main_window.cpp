@@ -1173,6 +1173,11 @@ void MainWindow::loadPersistedSettings() {
         iceModeSelect_ ? iceModeSelect_->currentData().toString().toStdString() : "all");
     restoreComboByData(encoderSelect_, settings.value("video/encoderMode", "auto"));
     restoreComboByData(codecSelect_, settings.value("video/codec", "h264"));
+    preferredSpoutSender_ = settings.value("video/spoutSender").toString();
+    if (preferredSpoutSender_.trimmed().isEmpty() || preferredSpoutSender_.contains(QChar::Null) ||
+        preferredSpoutSender_.toUtf8().size() > 255)
+        preferredSpoutSender_.clear();
+    restoreSpoutSelection_ = !preferredSpoutSender_.isEmpty();
     restoreComboByData(sourceModeSelect_, settings.value("video/sourceMode", "window"));
 #ifdef __APPLE__
     restoreComboByData(syphonAlphaSelect_, settings.value("syphon/alpha", "straight"));
@@ -1331,6 +1336,7 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("video/encoderMode", encoderSelect_ ? encoderSelect_->currentData().toString() : QString("auto"));
     settings.setValue("video/codec", codecSelect_ ? codecSelect_->currentData().toString() : QString("h264"));
     settings.setValue("video/alphaWorkflow", alphaWorkflowCheck_ ? alphaWorkflowCheck_->isChecked() : false);
+    if (!preferredSpoutSender_.isEmpty()) settings.setValue("video/spoutSender", preferredSpoutSender_);
     if (spoutPremultipliedCheck_) settings.setValue("video/spoutPremultiplied", spoutPremultipliedCheck_->isChecked());
     settings.setValue("video/alphaTransport", alphaTransportSelect_ ? alphaTransportSelect_->currentData().toString() : QString("native"));
     settings.setValue("video/alphaBackgroundMode", alphaBackgroundModeSelect_ ? alphaBackgroundModeSelect_->currentData().toString() : QString("none"));
@@ -1832,6 +1838,7 @@ void MainWindow::setupUI() {
         syncAudioSourceChoices();
 #endif
         previousSourceMode_ = sourceMode;
+        restoreSpoutSelection_ = sourceMode == "spout" && !preferredSpoutSender_.isEmpty();
         selectedWindowId_.clear();
         if (windowListWidget_) {
             windowListWidget_->clearSelection();
@@ -2859,6 +2866,21 @@ void MainWindow::setupUI() {
     microphoneAudioLevelLabel_ = makeLevelLabel("microphoneAudioLevelLabel");
     audioGrid->addWidget(microphoneAudioLevelLabel_, 3, 2);
 
+    channelMeterRow_ = new QWidget(this);
+    auto *channels = new QHBoxLayout(channelMeterRow_);
+    channels->setContentsMargins(0, 0, 0, 0);
+    for (int i = 0; i < 6; ++i) {
+        channels->addWidget(new QLabel(QString::number(i + 1), channelMeterRow_));
+        auto *meter = channelMeters_[i] = makeAudioMeter(QString("outputChannelMeter%1").arg(i + 1));
+        meter->setAccessibleName(tr("Mixed output channel %1 peak").arg(i + 1));
+        meter->setAccessibleDescription(tr("Peak level from -60 to 0 dBFS"));
+        meter->setToolTip(tr("Channel %1 after routing, mixing and limiting").arg(i + 1));
+        meter->setRange(0, 60);
+        meter->setMinimumWidth(24);
+        channels->addWidget(meter, 1);
+    }
+    channelMeterRow_->hide();
+    audioGrid->addWidget(channelMeterRow_, 4, 0, 1, 3);
     audioGrid->setColumnStretch(1, 1);
     layout->addLayout(audioGrid);
 
@@ -3305,6 +3327,13 @@ void MainWindow::applyDarkTheme() {
 
 void MainWindow::onWindowSelected(const QString &windowId) {
     selectedWindowId_ = windowId;
+    if (!windowId.isEmpty() && sourceModeSelect_->currentData().toString() == "spout") {
+        restoreSpoutSelection_ = false;
+        if (windowId != preferredSpoutSender_) {
+            preferredSpoutSender_ = windowId;
+            savePersistedSettings();
+        }
+    }
     refreshSelectedWindowPreview();
     updateGoLiveButton();
 #ifdef __linux__
@@ -3364,6 +3393,17 @@ void MainWindow::onAutoRefreshWindows() {
     refreshWindowList();
 }
 
+void MainWindow::showSpoutSenders(std::vector<versus::video::WindowInfo> senders) {
+    spoutSenders_ = std::move(senders);
+    windowListWidget_->setWindowList(spoutSenders_);
+    // A missing sender can appear on a later refresh. Never substitute a
+    // numbered neighbour, override a manual selection or start publishing.
+    if (restoreSpoutSelection_ && selectedWindowId_.isEmpty() &&
+        !isLive_ && !startInProgress_ && !stopInProgress_) {
+        windowListWidget_->selectWindowId(preferredSpoutSender_);
+    }
+}
+
 void MainWindow::refreshWindowList() {
     if (!platform::capabilities().canCapture()) {
         windowListWidget_->setHeaderText("Capture unavailable");
@@ -3393,8 +3433,7 @@ void MainWindow::refreshWindowList() {
             windowListWidget_->setHeaderText("Select Spout2 Sender:");
             windowListWidget_->setEmptyText(
                 "No Spout2 senders detected. Enable Spout output in the avatar app, keep it running, then Refresh.");
-            spoutSenders_ = core_->listSpoutSenders();
-            windowListWidget_->setWindowList(spoutSenders_);
+            showSpoutSenders(core_->listSpoutSenders());
             if (selectedWindowId_.isEmpty()) {
                 updateStatus(spoutSenders_.empty() ? "Waiting for Spout2 sender" : "Select a Spout2 sender", "idle");
             }
@@ -4923,6 +4962,8 @@ void MainWindow::onStatsTimer() {
             }
         }
         stats.frameRateIsTarget = metrics.frameRate <= 0.0;
+        if (sourceModeSelect_->currentData().toString() == "window")
+            stats.captureRate = metrics.captureRate;
         stats.frameRate = stats.frameRateIsTarget ? fpsSelect_->currentData().toInt() : metrics.frameRate;
 #ifdef __APPLE__
         if (core_->getSourceHealth().suspended) {
@@ -4986,6 +5027,14 @@ void MainWindow::onStatsTimer() {
         }
 
         updateAudioMeter(audioMeter_, audioLevelLabel_, core_->getAudioLevelRms(), core_->getAudioPeak());
+        const bool sixChannels = audioChannelsSelect_->currentData().toInt() == 6 && !chunkcastSelected();
+        channelMeterRow_->setVisible(sixChannels);
+        if (sixChannels) {
+            for (size_t i = 0; i < channelMeters_.size(); ++i) {
+                const float peak = std::clamp(core_->getOutputChannelPeak(i), .001f, 1.f);
+                channelMeters_[i]->setValue(int(60 + 20 * std::log10(peak)));
+            }
+        }
         updateAudioMeter(
             primaryAudioMeter_,
             primaryAudioLevelLabel_,
@@ -5169,27 +5218,34 @@ void MainWindow::editInputRouting() {
     grid->addWidget(new QLabel("Input level"), 1, 2);
     grid->setColumnMinimumWidth(2, 160);
     const auto map = audio::parseInputMap(inputRoutes_.value(id).toString().toStdString());
-    std::array<QSpinBox *, 6> inputs{};
+    std::array<QComboBox *, 6> inputs{};
     std::array<QProgressBar *, 6> levels{};
-    std::array<QLabel *, 6> labels{};
     const bool asio = id.startsWith("asio:");
-    if (asio) grid->addWidget(new QLabel("Driver channel"), 1, 3);
-    std::vector<std::string> inputNames;
-    auto showName = [&](size_t i) {
-        if (!asio) return;
-        const auto ch = size_t(inputs[i]->value());
-        const QString text = ch && ch <= inputNames.size()
-            ? QString::fromStdString(inputNames[ch - 1])
-            : !ch ? tr("None") : inputNames.empty() ? tr("Start preview") : tr("Unavailable");
-        labels[i]->setText(text.isEmpty() ? tr("Input %1").arg(ch) : text);
+    auto populate = [&](QComboBox *input, int selected, const audio::CaptureResult *format) {
+        const QSignalBlocker block(input);
+        input->clear();
+        input->addItem(tr("None"), 0);
+        const int count = format ? std::min(256, int(format->channels)) : 256;
+        for (int channel = 1; channel <= count; ++channel) {
+            QString text = QString::number(channel);
+            if (format && size_t(channel) <= format->inputNames.size()) {
+                const auto name = QString::fromStdString(format->inputNames[channel - 1]);
+                if (!name.isEmpty()) text += " - " + name;
+            }
+            input->addItem(text, channel);
+        }
+        // A temporarily missing route must remain silent, even after reset.
+        if (selected > count) input->addItem(tr("%1 - Unavailable").arg(selected), selected);
+        input->setCurrentIndex(input->findData(selected));
     };
     for (int i = 0; i < 6; ++i) {
-        auto *input = inputs[i] = new QSpinBox(&panel);
+        auto *input = inputs[i] = new QComboBox(&panel);
         input->setObjectName(QString("inputSlot%1").arg(i + 1));
-        input->setRange(0, 256);
-        input->setSpecialValueText("None");
-        input->setValue(map ? int((*map)[i]) : i + 1);
-        installSpinWheelGuard(input);
+        input->setAccessibleName(tr("Input for output %1").arg(i + 1));
+        input->setMinimumContentsLength(22);
+        input->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        populate(input, map ? int((*map)[i]) : i + 1, nullptr);
+        installComboWheelGuard(input);
         auto *meter = levels[i] = new QProgressBar(&panel);
         meter->setTextVisible(false);
         meter->setRange(0, 60);
@@ -5197,20 +5253,12 @@ void MainWindow::editInputRouting() {
         grid->addWidget(new QLabel(QString::number(i + 1)), i + 2, 0);
         grid->addWidget(input, i + 2, 1);
         grid->addWidget(meter, i + 2, 2);
-        if (asio) {
-            labels[i] = new QLabel(&panel);
-            labels[i]->setObjectName(QString("driverInput%1").arg(i + 1));
-            labels[i]->setTextFormat(Qt::PlainText);
-            grid->addWidget(labels[i], i + 2, 3);
-            connect(input, &QSpinBox::valueChanged, &panel, [&, i] { showName(i); });
-            showName(i);
-        }
     }
     auto *status = new QLabel("Missing inputs and None are silent. Preview stays on this PC.", &panel);
     status->setWordWrap(true);
     status->setObjectName("inputPreviewStatus");
     status->setTextFormat(Qt::PlainText);
-    grid->addWidget(status, 8, 0, 1, asio ? 4 : 3);
+    grid->addWidget(status, 8, 0, 1, 3);
     auto *preview = new QPushButton("Start preview", &panel);
     preview->setObjectName("previewInputs");
     preview->setCheckable(true);
@@ -5218,7 +5266,12 @@ void MainWindow::editInputRouting() {
     auto *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel | QDialogButtonBox::Reset, &panel);
     grid->addWidget(buttons, 10, 0, 1, 3);
     connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &panel, [&] {
-        for (size_t i = 0; i < inputs.size(); ++i) inputs[i]->setValue(int(i + 1));
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            auto *input = inputs[i];
+            const int channel = int(i + 1);
+            if (input->findData(channel) < 0) input->addItem(tr("%1 - Unavailable").arg(channel), channel);
+            input->setCurrentIndex(input->findData(channel));
+        }
     });
     connect(buttons, &QDialogButtonBox::accepted, &panel, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &panel, &QDialog::reject);
@@ -5230,8 +5283,7 @@ void MainWindow::editInputRouting() {
     bool rateMismatch = false;
     auto applyFormat = [&](const audio::CaptureResult &result) {
         rateMismatch = false;
-        inputNames = result.inputNames;
-        for (size_t i = 0; i < inputs.size(); ++i) showName(i);
+        for (auto *input : inputs) populate(input, input->currentData().toInt(), &result);
         format = QString("%1 inputs at %2 Hz. Unavailable inputs are silent.")
             .arg(result.channels).arg(result.sampleRate);
         waiting = false;
@@ -5268,7 +5320,7 @@ void MainWindow::editInputRouting() {
         std::array<float, 256> samples{};
         for (size_t i = 0; i < peaks.size(); ++i) samples[i] = peaks[i].exchange(0);
         for (size_t i = 0; i < inputs.size(); ++i) {
-            const int ch = inputs[i]->value();
+            const int ch = inputs[i]->currentData().toInt();
             const float peak = ch ? samples[ch - 1] : 0;
             selected |= ch != 0;
             if (peak >= .001f) lastSignal.restart();
@@ -5318,11 +5370,14 @@ void MainWindow::editInputRouting() {
         preview->setText("Stop preview");
         refresh.start(80);
     });
+    // Open the explicitly selected device only while the routing dialog is open.
+    QTimer::singleShot(0, &panel, [preview] { preview->setChecked(true); });
     const int result = panel.exec();
+    refresh.stop();
     monitor.StopCapture();
     if (result != QDialog::Accepted) return;
     QStringList selected;
-    for (const auto *input : inputs) selected << QString::number(input->value());
+    for (const auto *input : inputs) selected << input->currentData().toString();
     inputRoutes_.insert(id, selected.join(','));
     savePersistedSettings();
 }
@@ -5836,6 +5891,7 @@ void MainWindow::resetOperatorHealthUi() {
         microphoneAudioSourceLabel_->setText(microphoneSourceSummaryText());
     }
 
+    if (channelMeterRow_) channelMeterRow_->hide();
     updateAudioMeter(audioMeter_, audioLevelLabel_, 0.0f, 0.0f);
     updateAudioMeter(primaryAudioMeter_, primaryAudioLevelLabel_, 0.0f, 0.0f);
     updateAudioMeter(microphoneAudioMeter_, microphoneAudioLevelLabel_, 0.0f, 0.0f);

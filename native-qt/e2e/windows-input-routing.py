@@ -8,6 +8,7 @@ import time
 import uuid
 
 from pywinauto import Application
+from pywinauto.keyboard import send_keys
 
 
 def named(window, suffix):
@@ -37,31 +38,28 @@ def run(exe, root, device, expect_signal, expect_silence):
             named(window, 'inputRoutingButton').invoke()
             panel = app.window(title='Six-channel input routing', top_level_only=False)
             panel.wait('visible', timeout=8)
-            controls = [named(panel, 'inputSlot%d' % i).iface_range_value for i in range(1, 7)]
+            controls = [named(panel, 'inputSlot%d' % i) for i in range(1, 7)]
+            def choose(slot, value):
+                slot.click_input()
+                send_keys('{HOME}' + '{DOWN}' * value + '{ENTER}', pause=.08)
+            def current():
+                return [int(x.selected_text().split(' ')[0]) if x.selected_text() != 'None' else 0 for x in controls]
             if not attempt:
-                assert [x.CurrentValue for x in controls] == list(range(1, 7))
-                for slot, value in zip(controls, route):
-                    slot.SetValue(value)
+                assert current() == list(range(1, 7))
                 preview = named(panel, 'previewInputs')
-                preview.invoke()
-                time.sleep(2)
                 labels = [c.window_text() for c in panel.descendants(control_type='Text')]
                 status = next((s for s in labels if ' inputs at ' in s), None)
                 assert status and preview.window_text() == 'Stop preview', labels
                 print(status)
+                for slot, value in zip(controls, route):
+                    choose(slot, value)
                 if device['id'].startswith('asio:'):
-                    def names():
-                        return [named(panel, 'driverInput%d' % i).window_text() for i in range(1, 7)]
-                    titles = names()
+                    titles = [c.selected_text() for c in controls]
                     assert titles[0] == titles[5] and titles[1] == titles[4] and titles[2:4] == ['None', 'None'], titles
-                    assert all(t and t not in ('None', 'Start preview', 'Unavailable') for t in titles[:2])
-                    controls[0].SetValue(256)
-                    assert names()[0] == 'Unavailable'
-                    controls[0].SetValue(route[0])
-                    assert names() == titles
+                    assert all(' - ' in t and 'Unavailable' not in t for t in titles[:2])
                     print('Driver channels', ascii(titles))
                 if expect_silence:
-                    time.sleep(2)
+                    time.sleep(3.2)
                     message = named(panel, 'inputPreviewStatus').window_text()
                     assert 'No signal' in message, message
                     print('Silent input warning', ascii(message))
@@ -72,10 +70,10 @@ def run(exe, root, device, expect_signal, expect_silence):
                         return [m.iface_range_value.CurrentValue for m in meters]
                     readings = levels()
                     assert [v > 0 for v in readings] == [bool(i) for i in route], readings
-                    controls[0].SetValue(0)
+                    choose(controls[0], 0)
                     time.sleep(.4)
                     assert levels()[0] == 0
-                    controls[0].SetValue(route[0])
+                    choose(controls[0], route[0])
                     time.sleep(.4)
                     assert levels()[0] > 0
                     print('Live meters followed routing', readings)
@@ -83,7 +81,7 @@ def run(exe, root, device, expect_signal, expect_silence):
                 if expect_signal:
                     time.sleep(.3)
                     assert levels() == [0] * 6
-            assert [x.CurrentValue for x in controls] == route
+            assert current() == route, current()
             panel.child_window(title='OK', control_type='Button').invoke()
             time.sleep(.4)
             window.close()

@@ -14,6 +14,7 @@ struct StreamStats {
     double audioBitrate = 0.0;   // kbps
     double frameRate = 0.0;      // fps
     bool frameRateIsTarget = false;
+    double captureRate = -1.0;
     int width = 0;
     int height = 0;
     std::string codec;

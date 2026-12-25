@@ -58,6 +58,12 @@ class MainWindowTestAccess {
         window.syncCodecUiState();
     }
 
+    static void spoutList(MainWindow &window, std::initializer_list<std::string> names) {
+        std::vector<versus::video::WindowInfo> senders;
+        for (const auto &name : names) senders.push_back({name, name, "Spout2 sender", 0, 1280, 720});
+        window.showSpoutSenders(std::move(senders));
+    }
+
     static bool resetPersistedSettingsToDefaults(MainWindow &window) {
         return window.resetPersistedSettingsToDefaults();
     }
@@ -265,6 +271,7 @@ private slots:
     void testPersistedTextureSourceUsesNoAudio();
     void testPersistedCameraModeLeavesMicrophoneOff();
     void testMissingSavedMicrophoneDisablesCapture();
+    void testExactSpoutSelection();
     void testTextureSourceSelectionPreviewMessaging();
     void testCameraSelectionPreviewMessaging();
     void testIceModeOptions();
@@ -829,6 +836,43 @@ void TestMainWindow::testMissingSavedMicrophoneDisablesCapture() {
     QCOMPARE(window_->findChild<QComboBox*>("audioSourceSelect")->currentData().toString(), QString("none"));
     QVERIFY(!window_->findChild<QCheckBox*>("includeMicrophoneCheck")->isChecked());
     QVERIFY(!window_->findChild<QPushButton*>("microphoneMuteButton")->isEnabled());
+}
+
+void TestMainWindow::testExactSpoutSelection() {
+    if (!versus::platform::capabilities().spoutCapture) QSKIP("Spout unavailable");
+    using Access = versus::ui::MainWindowTestAccess;
+    auto list = [this] { return window_->findChild<versus::ui::WindowListWidget *>(); };
+    auto mode = [this](const QString &value) {
+        auto *combo = window_->findChild<QComboBox *>("sourceModeSelect");
+        combo->setCurrentIndex(combo->findData(value));
+    };
+    auto reopen = [this] {
+        delete window_;
+        window_ = new versus::ui::MainWindow(nullptr);
+    };
+    mode("spout");
+    Access::spoutList(*window_, {"FixtureA", "FixtureB"});
+    QVERIFY(list()->selectedWindowId().isEmpty());
+    QVERIFY(list()->selectWindowId("FixtureB"));
+    reopen();
+    Access::spoutList(*window_, {"FixtureA", "FixtureB_2", "fixtureb"});
+    QVERIFY(list()->selectedWindowId().isEmpty());
+    Access::spoutList(*window_, {});
+    Access::spoutList(*window_, {"FixtureB", "FixtureA"});
+    QCOMPARE(list()->selectedWindowId(), QString("FixtureB"));
+    mode("window");
+    mode("spout");
+    Access::spoutList(*window_, {"FixtureA"});
+    QVERIFY(list()->selectWindowId("FixtureA"));
+    Access::spoutList(*window_, {"FixtureB", "FixtureA"});
+    QCOMPARE(list()->selectedWindowId(), QString("FixtureA"));
+    reopen();
+    Access::spoutList(*window_, {"FixtureA", "FixtureB"});
+    QCOMPARE(list()->selectedWindowId(), QString("FixtureA"));
+    QVERIFY(Access::resetPersistedSettingsToDefaults(*window_));
+    mode("spout");
+    Access::spoutList(*window_, {"FixtureA", "FixtureB"});
+    QVERIFY(list()->selectedWindowId().isEmpty());
 }
 
 void TestMainWindow::testTextureSourceSelectionPreviewMessaging() {

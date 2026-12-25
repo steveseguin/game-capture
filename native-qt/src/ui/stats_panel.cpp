@@ -83,8 +83,14 @@ void StatsPanel::updateStats(const StreamStats &stats) {
         (stats.videoBitrateIsTarget ? " kbps target" : " kbps"));
     audioBitrateValue_->setText(QString::number(stats.audioBitrate, 'f', 0) +
         (stats.audioBitrateIsTarget ? " kbps target" : " kbps"));
-    frameRateValue_->setText(QString::number(stats.frameRate, 'f', 1) +
-        (stats.frameRateIsTarget ? " fps target" : " fps"));
+    QString rate = QString::number(stats.frameRate, 'f', 1) +
+        (stats.frameRateIsTarget ? " fps target" : " fps");
+    if (stats.captureRate >= 0)
+        rate += tr(" / %1 captured").arg(stats.captureRate, 0, 'f', 1);
+    frameRateValue_->setText(rate);
+    frameRateValue_->setToolTip(stats.captureRate >= 0 && !stats.audioOnly
+        ? tr("Output can repeat frames. Captured counts new window frames per second, including identical pictures.")
+        : QString());
     resolutionValue_->setText(QString::number(stats.width) + "x" + QString::number(stats.height));
     if (stats.audioOnly) {
         videoBitrateValue_->setText("-");
@@ -100,6 +106,7 @@ void StatsPanel::clear() {
     videoBitrateValue_->setText("-");
     audioBitrateValue_->setText("-");
     frameRateValue_->setText("-");
+    frameRateValue_->setToolTip({});
     resolutionValue_->setText("-");
     codecValue_->setText("-");
     encoderValue_->setText("-");
