@@ -9,8 +9,10 @@
 #include <cctype>
 #include <cstring>
 #include <deque>
+#include <exception>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <random>
@@ -176,7 +178,20 @@ class VideoRecovery final : public rtc::MediaHandler {
             }
         }
         // Never enter transport callbacks while holding the cache lock.
-        for (const auto &packet : repairs) { send(packet); ++retransmitted_; }
+        // A direct transport may reject an individual old packet. The rest of
+        // the batch is already reserved, so attempt it before reporting the
+        // first error to the track. WHIP keeps its original failure handling.
+        std::exception_ptr firstFailure;
+        for (const auto &packet : repairs) {
+            try {
+                send(packet);
+                ++retransmitted_;
+            } catch (const std::runtime_error &) {
+                if (rtxReporter_) throw;
+                if (!firstFailure) firstFailure = std::current_exception();
+            }
+        }
+        if (firstFailure) std::rethrow_exception(firstFailure);
         if (rtx_ && !repairs.empty()) rtxReporter_->outgoing(repairs, send);
     }
   private:

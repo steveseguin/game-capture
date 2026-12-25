@@ -930,6 +930,7 @@ class TestWebRtcClient : public QObject {
     void testSenderReportClockIgnoresEncoderDelay();
     void testOpusNackOffer();
     void testDirectVideoHistory();
+    void testDirectVideoRepairFailureIsolation();
     void testWhipRepairNegotiationAndRtx();
     void testWhipRepairBoundsAndMalformedFeedback();
     void testWhipPacerBackpressureAndShutdown();
@@ -1473,6 +1474,47 @@ void TestWebRtcClient::testDirectVideoHistory() {
     recovery.incoming(feedback, send);
     QCOMPARE(sent.size(), size_t(2));
     QCOMPARE(recovery.missed(), uint64_t(2));
+}
+
+void TestWebRtcClient::testDirectVideoRepairFailureIsolation() {
+    using namespace versus::webrtc;
+    VideoRecovery recovery(1234, 1500);
+    rtc::message_vector packets{recoveryPacket(10), recoveryPacket(11), recoveryPacket(12)};
+    recovery.outgoing(packets, {});
+    rtc::message_vector feedback{recoveryNack(10, 3)};
+    rtc::message_vector delivered;
+    bool reported = false;
+    try {
+        recovery.incoming(feedback, [&](rtc::message_ptr packet) {
+            if (packet == packets[0]) throw std::runtime_error("first packet rejected");
+            delivered.push_back(packet);
+        });
+    } catch (const std::runtime_error &error) {
+        reported = std::string(error.what()) == "first packet rejected";
+    }
+    QVERIFY(reported);
+    QCOMPARE(delivered.size(), size_t(2));
+    QVERIFY(delivered[0] == packets[1] && delivered[1] == packets[2]);
+    QCOMPARE(recovery.retransmitted(), uint64_t(2));
+
+    // WHIP must still stop on a transport error, even without negotiated RTX.
+    for (bool rtx : {false, true}) {
+        VideoRecovery whip(1234, 5678, 1500, 3500, std::make_shared<MediaClock>(), "qa-clock");
+        whip.negotiate(rtx ? recoverySdp : "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=rtcp-fb:96 nack\r\n");
+        QCOMPARE(whip.usesRtx(), rtx);
+        whip.outgoing(packets, {});
+        int attempts = 0;
+        try {
+            whip.incoming(feedback, [&](rtc::message_ptr) {
+                ++attempts;
+                throw std::runtime_error("transport failed");
+            });
+            QFAIL("WHIP transport error was suppressed");
+        } catch (const std::runtime_error &) {
+            QCOMPARE(attempts, 1);
+        }
+        QCOMPARE(whip.retransmitted(), uint64_t(0));
+    }
 }
 
 void TestWebRtcClient::testWhipRepairNegotiationAndRtx() {
