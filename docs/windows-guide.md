@@ -50,9 +50,10 @@ Use the app's generated share link to preserve the selected channel mode in brow
 Select one **Microphone / Input** device. Shared Windows inputs use the channel count shown in Windows Sound settings. **ASIO** entries open the installed driver directly at its current rate and preferred buffer size. Listing the devices leaves them closed. To send only the interface, choose **Selected microphone/input** under **Audio Source**.
 
 1. Open **Show advanced settings → Audio encoding** and select **6 channels (experimental)**.
-2. Open **Route inputs and check levels**. Each row sends one device input to one output. Select zero (**None**) for silence. You can use the same input on more than one row.
-3. Click **Start preview** to see the detected input count, sample rate and six local peak meters. ASIO also shows each channel name supplied by the driver. If every selected input stays below −60 dB for three seconds, preview suggests checking the signal path. Check one input at a time before going live. Missing inputs are silent. Preview meters show the interface before stream gain and mute.
-4. Click **OK** to save this device's routing. Switching to stereo leaves the six-channel map saved. Game or system audio mixes separately.
+2. Open **Route inputs and check levels**. Each row sends one device input to one output. Select **None** for silence. You can use the same input on more than one row.
+3. In 0.2.70, click **Start preview**. In builds from `main` after 0.2.70, the dialog opens the selected input for local preview automatically. Choose inputs by number or by the name supplied by the ASIO driver. Click **Stop preview** to release the device. Missing inputs stay silent.
+4. Check one input at a time using the six peak meters. Preview shows levels before stream gain and mute. If all selected ASIO inputs stay below −60 dB for three seconds, preview suggests checking the signal path.
+5. Click **OK** to save this device's routing. Switching to stereo leaves the six-channel map saved. Game or system audio mixes separately. In builds from `main` after 0.2.70, the six live meters under **Audio Sources** show the mixed output after gain, mute and limiting.
 
 For headless use, find the device ID with `--list-sources=audio-inputs`. Add `--audio-source=none --microphone-device="<device ID>" --audio-channels=6 --microphone-map=7,8,1,2,3,4` to your publishing command. This puts inputs 7 and 8 on the first two channels and inputs 1 through 4 on the remaining channels. The six comma-separated numbers each accept 0 through 256. Omitting the map keeps the original channel order.
 
@@ -118,6 +119,8 @@ Game Capture can publish a local Spout2 sender from VTube Studio, Warudo, VSeeFa
 
 Spout2 carries video only. Game Capture defaults Spout2 sources to no audio, so choose an output mix or microphone separately when needed. If the sender is missing, enable its Spout output and refresh the list. If it appears but renders black, configure Game Capture and the sender app to use the same GPU in Windows Graphics settings.
 
+**Remembering the sender** is available on `main` after 0.2.70. When you reopen Game Capture in Spout2 mode, it waits for the exact sender name you chose. A similarly named sender stays unselected. Select a different sender to replace the saved choice. You still need to click **Go Live**.
+
 **Checking sync in 0.2.70.** If you added `-delay 0` as a workaround for FFmpeg NVENC, remove that override. The low-latency H.264 and HEVC defaults already set it. Leave **FFmpeg Options** empty to use the [low-delay defaults for NVIDIA, Intel and AMD](windows-encoder-followup-2026-12-23.md). Check a short recording at the receiver using a visible event with a matching sound. If the picture still lags, try **Prefer newest frame** and check motion as well. The source app and receiver can each add delay.
 
 See the [Game Capture and Spout2 setup guide](https://docs.vdo.ninja/guides/using-game-capture-with-vdo.ninja) for the receiver choices and troubleshooting steps.
@@ -131,6 +134,8 @@ An optional [MCP bridge for AI assistants](ai-control.md) adds structured launch
 The Windows installer adds an inbound UDP firewall rule for its installed executable. Portable copies do not add a rule; see [firewall verification](ai-control.md#windows-firewall) when diagnosing direct-connection problems.
 
 ## Compatibility window capture
+
+In builds from `main` after 0.2.70, window statistics show the output frame rate and the number of frames **captured** each second. The output can repeat a frame while waiting for the window to update. A static window can have a low capture rate, and two captured frames can show the same picture. See the [Windows validation results](windows-incoming-issues-2026-12-25.md) for a moving-window example.
 
 If Windows rejects a selected window with `CreateForWindow` error `0x80070057`, or returns an empty capture surface, Game Capture automatically tries compatibility capture. It captures the selected top-level window at up to 30 FPS and shows a compatibility notice when it starts. Keep the player visible and restored, with transparency disabled. Capture exclusion still applies. Child windows are rejected because they can include their parent's picture; refresh the list and select the player's main window.
 
