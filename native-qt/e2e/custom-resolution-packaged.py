@@ -1,4 +1,5 @@
 """Visible custom resolution workflow, with private RTMP reception and decode."""
+from windows_screenshot import save_window_png
 import argparse, hashlib, importlib.util, json, os, re, subprocess, sys, time, urllib.request
 from pathlib import Path
 import psutil
@@ -46,7 +47,7 @@ try:
     server=launch([native/'.cache/mediamtx-1.21.2/mediamtx.exe',config],'receiver');time.sleep(1);assert server.poll() is None
     source=launch([sys.executable,Path(__file__).with_name('desktop-ui-e2e.py'),'--source-window'],'source');time.sleep(1)
     start_app('publisher')
-    window.capture_as_image().save(report/'startup.png')
+    save_window_png(window, report/'startup.png')
     item=window.child_window(title_re=ui.SOURCE_TITLE+'.*',control_type='ListItem');source_list=named('sourceList')
     if source_list.element_info.control_type=='ListItem':source_list=source_list.parent()
     for _ in range(80):
@@ -77,7 +78,7 @@ try:
         ui.wait_for(receiver_ready,label+' receiver track discovery',20)
         output=report/(label+'.mkv');record=launch([ffmpeg,'-v','warning','-y','-i','rtmp://127.0.0.1:19350/live/custom','-map','0','-c','copy','-t','8',output],label+'-receiver')
         record.wait(timeout=30);assert record.returncode==0
-        window.capture_as_image().save(report/(label+'.png'))
+        save_window_png(window, report/(label+'.png'))
         named('goLiveButton').invoke();ui.wait_for(lambda:named('statusLabel').window_text()=='Stopped',label+' stopped',20)
         decoded=subprocess.run([str(ffmpeg),'-v','info','-i',str(output),'-map','0:v:0','-vf','showinfo','-fps_mode','passthrough','-enc_time_base','1:1000000','-f','null','-'],capture_output=True,timeout=60,creationflags=subprocess.CREATE_NO_WINDOW)
         text=decoded.stderr.decode(errors='replace');pts=[float(s) for s in re.findall(r'\bn:\s*\d+\s+pts:\s*\S+\s+pts_time:(\S+)',text)]
@@ -93,7 +94,7 @@ try:
 except Exception as error:
     results['error']=str(error)
     if app and app.poll() is None:
-        window.capture_as_image().save(report/'failure.png')
+        save_window_png(window, report/'failure.png')
         (report/'controls.txt').write_text('\n'.join(str((c.element_info.control_type,c.element_info.automation_id,c.window_text())) for c in window.descendants()),encoding='utf-8')
     raise
 finally:

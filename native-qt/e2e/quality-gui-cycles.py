@@ -1,4 +1,5 @@
 """Click through repeated packaged capture cycles and inspect compact layouts."""
+from windows_screenshot import save_window_png
 import argparse
 import hashlib
 import html
@@ -118,7 +119,7 @@ def main():
             def item():return next((x for w in app.windows() for x in w.descendants(control_type='ListItem') if x.window_text()==text and x.is_visible()),None)
             d.wait_for(lambda:item() is not None,'combo '+text);item().click_input()
         def shot(name):
-            time.sleep(.5);window.capture_as_image().save(output/(name+'.png'))
+            time.sleep(.5);save_window_png(window, output/(name+'.png'))
             rect=window.rectangle()
             report['screenshots'].append({'name':name,'windowRect':[rect.left,rect.top,rect.right,rect.bottom]})
         for width,height in [(800,600),(1024,768),(1280,900)]:
@@ -199,7 +200,7 @@ def main():
     except BaseException as e:
         report['error']=str(e)
         if window:
-            try:window.capture_as_image().save(output/'failure.png')
+            try:save_window_png(window, output/'failure.png')
             except Exception:pass
         raise
     finally:

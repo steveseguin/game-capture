@@ -1,4 +1,5 @@
 """Click the packaged output settings, publish, restart, and inspect saved profiles."""
+from windows_screenshot import save_window_png
 import argparse,ctypes,hashlib,importlib.util,json,os,subprocess,sys,time,urllib.request
 from pathlib import Path
 import frida,psutil,win32api,win32con,win32gui
@@ -43,7 +44,7 @@ def main():
         d.wait_for(lambda:named(name).selected_text()==text,'selected '+text)
     def text(name,value):
         control=named(name);control.set_edit_text(value)
-    def shot(name):time.sleep(.3);window.capture_as_image().save(out/(name+'.png'))
+    def shot(name):time.sleep(.3);save_window_png(window, out/(name+'.png'))
     def pick_source():
         assert 'Window' in named('sourceModeSelect').selected_text()
         source_list=named('sourceList')

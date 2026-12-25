@@ -6,6 +6,7 @@ selected top-level window. PrintWindow frames, encoding and playback are real.
 Also covers a slow WM_PRINT handler, stop/restart, resize, source closure and
 capture exclusion. Requires an interactive desktop and pywinauto/pywin32.
 """
+from windows_screenshot import save_window_png
 import argparse
 import ctypes
 import hashlib
@@ -294,7 +295,7 @@ def main():
                     "fixture_minimized": bool(win32gui.IsIconic(f["target"])),
                     "rows": [c.window_text() for c in w.descendants(control_type="ListItem")]
                 }, indent=2))
-                w.capture_as_image().save(str(out / "source-list-failure.png"))
+                save_window_png(w, str(out / "source-list-failure.png"))
                 raise
             row = rows[0]
             w.set_focus()
@@ -302,7 +303,7 @@ def main():
             go = button("goLiveButton")
             idle_go_rect = go.rectangle()
             check("source-selected-before-window-transition", go.is_enabled())
-            w.capture_as_image().save(str(out / "before-start.png"))
+            save_window_png(w, str(out / "before-start.png"))
             if a.normal_window or a.inject_wgc_rejection:
                 pass
             elif external_handle:
@@ -329,12 +330,12 @@ def main():
         d = api("/diagnostics")
         if a.expect_failure:
             check("capture-rejected-without-streaming", not d["app"]["live"] and not d["source"]["has_frame"])
-            w.capture_as_image().save(str(out / "baseline-failure.png"))
+            save_window_png(w, str(out / "baseline-failure.png"))
             report["passed"] = True
             return
         check("capture-starts", d["app"]["live"] and d["source"]["has_frame"])
         check("expected-backend-selected", ("Using PrintWindow compatibility" in json.dumps(logs)) != a.normal_window)
-        w.capture_as_image().save(str(out / "compatibility-live.png"))
+        save_window_png(w, str(out / "compatibility-live.png"))
         receiver = subprocess.run(["node", str(Path(__file__).with_name("window-compatibility-receiver.js")), stream,
                                    str(out / "receiver"), "player" if external_handle else "fixture"], capture_output=True, text=True, timeout=80)
         (out / "receiver.log").write_text(receiver.stdout + receiver.stderr)
@@ -390,7 +391,7 @@ def main():
             native_window = Desktop(backend="win32").window(handle=w.handle).wrapper_object()
             native_window.set_focus()
             assert win32gui.GetForegroundWindow() == native_window.handle
-            native_window.capture_as_image().save(str(out / "before-reparent-restart.png"))
+            save_window_png(native_window, str(out / "before-reparent-restart.png"))
             from pywinauto import mouse
             mouse.click(coords=(idle_go_rect.mid_point().x, idle_go_rect.mid_point().y))
             wait(lambda: api("/diagnostics")["app"]["live"])
@@ -417,7 +418,7 @@ def main():
         except Exception as diagnostic_error:
             report["diagnostic_error"] = str(diagnostic_error)
         try:
-            w.capture_as_image().save(str(out / "failure.png"))
+            save_window_png(w, str(out / "failure.png"))
         except Exception:
             pass
         raise

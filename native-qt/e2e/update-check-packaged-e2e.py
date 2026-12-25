@@ -3,6 +3,7 @@
 Frida redirects only this process's update URL to local HTTP/TLS fixtures. Production
 has no endpoint override. HTTPS verification is never disabled. Other requests are untouched.
 """
+from windows_screenshot import save_window_png
 import argparse
 import ctypes
 from ctypes import wintypes
@@ -273,7 +274,7 @@ def main():
                 window.set_focus()
                 window.wheel_mouse_input(coords=(window.rectangle().width() - 25, 150), wheel_dist=-30)
                 time.sleep(.3)
-                window.capture_as_image().save(report / (name + '.png'))
+                save_window_png(window, report / (name + '.png'))
                 check(name + ': footer status', named('updateStatusLabel').window_text() == expected)
                 visible_link = [c for c in window.descendants() if c.element_info.automation_id.endswith('.releasesLink') and c.is_visible()]
                 check(name + ': link visibility', bool(visible_link) == expected.startswith('New version available:'))
@@ -291,7 +292,7 @@ def main():
                                          if e.element_info.automation_id == 'view_1017' or e.window_text() == RELEASES)
                     address = address_field.get_value()
                     check(name + ': actual browser address', address.rstrip('/') in (RELEASES, RELEASES.removeprefix('https://')), address)
-                    browser.capture_as_image().save(report / 'releases-browser.png')
+                    save_window_png(browser, report / 'releases-browser.png')
                     # Isolated LOCALAPPDATA can trigger Edge's first-run overlay. Reading the
                     # address does not require signing in or changing its defaults.
                     if browser.handle not in previous_browser_handles:

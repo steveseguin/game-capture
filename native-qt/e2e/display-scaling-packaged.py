@@ -1,4 +1,5 @@
 """Fresh packaged GUI layouts at process-local DPI scales; preserves settings."""
+from windows_screenshot import save_window_png
 import argparse,ctypes,hashlib,importlib.util,json,os,subprocess,time,urllib.request,uuid
 from pathlib import Path
 import psutil,win32api,win32con,win32gui
@@ -38,7 +39,7 @@ try:
             initial_contained=initial.left>=work[0]-12 and initial.top>=work[1]-12 and initial.right<=work[2]+12 and initial.bottom<=work[3]+12
             row={'scale':scale,'initialWindow':[initial.left,initial.top,initial.right,initial.bottom],
                  'initialContained':initial_contained,'window':[rect.left,rect.top,rect.right,rect.bottom],'workArea':work,'contained':contained}
-            window.capture_as_image().save(folder/'window.png')
+            save_window_png(window, folder/'window.png')
             row['apiHealthy']=api('/health')['pid']==proc.pid
             if a.studio:
                 for title in ('Capture.*output','Studio'):
@@ -48,7 +49,7 @@ try:
                 control=next(c for c in window.descendants() if (c.element_info.automation_id or '').endswith('.advancedToggle'))
                 control.toggle();time.sleep(.2);control.toggle();row['advancedToggle']=True
             window.wheel_mouse_input(coords=(rect.width()-20,rect.height()//2),wheel_dist=-90);time.sleep(.3)
-            window.capture_as_image().save(folder/'scrolled.png')
+            save_window_png(window, folder/'scrolled.png')
             root=psutil.Process(proc.pid);children=root.children(recursive=True)
             api('/commands',{'command':'quit'});assert proc.wait(timeout=25)==0;proc=None
             _,alive=psutil.wait_procs(children,timeout=10);assert not alive

@@ -1,4 +1,5 @@
 """Use the packaged GUI to save audio settings, restart, and stream decoded audio."""
+from windows_screenshot import save_window_png
 import argparse
 import hashlib
 import html
@@ -143,7 +144,7 @@ def main():
 
         process, app, discovery = open_app("save")
         check("advanced-hidden-by-default", not named("advancedToggle").get_toggle_state())
-        window.capture_as_image().save(output / "default-collapsed.png")
+        save_window_png(window, output / "default-collapsed.png")
         bitrate, channels = audio_controls()
         reveal(bitrate)
         bitrate.type_keys("^a128{TAB}", set_foreground=True)
@@ -155,7 +156,7 @@ def main():
             select(named("audioCodecSelect"), "PCM (experimental)")
             check("pcm-shows-fixed-bandwidth", not bitrate.is_enabled() and not named("audioRedCheck").is_enabled())
         check("gui-selects-mono", channels.selected_text() == "Mono (1 channel)")
-        window.capture_as_image().save(output / "settings.png")
+        save_window_png(window, output / "settings.png")
         control(discovery, "/commands", {"command": "quit"})
         check("settings-save-exits-cleanly", process.wait(timeout=15) == 0)
 
@@ -226,7 +227,7 @@ def main():
         report["error"] = str(error)
         if window:
             try:
-                window.capture_as_image().save(output / "failure.png")
+                save_window_png(window, output / "failure.png")
             except Exception:
                 pass
         raise

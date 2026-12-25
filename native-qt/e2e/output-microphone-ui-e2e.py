@@ -3,6 +3,7 @@
 Backs up/restores publisher settings and uses loopback destinations only.
 Requires the existing Windows desktop QA Python environment and a microphone.
 """
+from windows_screenshot import save_window_png
 import argparse, ctypes, hashlib, importlib.util, json, os, subprocess, time, urllib.request
 from pathlib import Path
 import numpy as np
@@ -42,7 +43,7 @@ def main():
         c=ui(name);reveal(c);c.expand()
         def items():return [x for w in app.windows() for x in w.descendants(control_type='ListItem') if x.window_text()==text and x.is_visible()]
         d.wait_for(lambda:bool(items()),text);items()[0].click_input();d.wait_for(lambda:ui(name).selected_text()==text,text)
-    def shot(name):window.capture_as_image().save(out/(name+'.png'))
+    def shot(name):save_window_png(window, out/(name+'.png'))
     def start_receive(name,seconds=6):
         return launch([ffmpeg,'-v','warning','-y','-i','udp://127.0.0.1:18896?fifo_size=8192&overrun_nonfatal=1','-t',str(seconds),'-map','0','-c','copy',out/(name+'.mkv')],name)
     def check_clip(name,audio):

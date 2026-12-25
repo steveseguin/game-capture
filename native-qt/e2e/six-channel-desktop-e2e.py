@@ -1,5 +1,6 @@
 """Use the packaged GUI to select six-channel audio: PCM and RED lock out, the choice survives a restart,
 and a live stream advertises six-channel playback in its share link."""
+from windows_screenshot import save_window_png
 import argparse
 import hashlib
 import html
@@ -174,7 +175,7 @@ def main():
         bitrate = named("audioBitrateSpin")
         reveal(bitrate)
         bitrate.type_keys("^a384{TAB}", set_foreground=True)
-        window.capture_as_image().save(output / "six-channel-settings.png")
+        save_window_png(window, output / "six-channel-settings.png")
         control(discovery, "/commands", {"command": "quit"})
         check("settings-save-exits-cleanly", process.wait(timeout=15) == 0)
 
@@ -192,7 +193,7 @@ def main():
         select(named("audioCodecSelect"), "Opus (48 kHz)")
         select(named("audioChannelsSelect"), SIX)
         check("six-channels-reselected", named("audioChannelsSelect").selected_text() == SIX)
-        window.capture_as_image().save(output / "six-channel-reselected.png")
+        save_window_png(window, output / "six-channel-reselected.png")
 
         if args.no_live:
             control(discovery, "/commands", {"command": "quit"})
@@ -241,7 +242,7 @@ def main():
                   {"output_channels": audio.get("output_channels"), "codec": audio.get("codec")})
             check("diagnostics-report-opus-384", audio.get("codec") == "opus" and audio.get("configured_opus_bitrate_kbps") == 384,
                   {"configured_opus_bitrate_kbps": audio.get("configured_opus_bitrate_kbps")})
-            window.capture_as_image().save(output / "six-channel-live.png")
+            save_window_png(window, output / "six-channel-live.png")
             reveal(named("goLiveButton"))
             named("goLiveButton").click_input()
             desktop.wait_for(lambda: named("audioChannelsSelect").is_enabled(), "audio settings unlocked after stop", 20)
@@ -253,7 +254,7 @@ def main():
         report["error"] = str(error)
         if window:
             try:
-                window.capture_as_image().save(output / "failure.png")
+                save_window_png(window, output / "failure.png")
             except Exception:
                 pass
         raise

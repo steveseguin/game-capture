@@ -1,4 +1,5 @@
 """Exercise the packaged Windows GUI and observe OS side effects without muting them."""
+from windows_screenshot import save_window_png
 import argparse
 import ctypes
 from ctypes import wintypes
@@ -328,7 +329,7 @@ def main():
 
         check("sound-observers-attached", {"PlaySoundW", "MessageBeep", "Beep", "QAccessible::updateAccessibility"}
               <= {e.get("api") for e in events if e.get("kind") == "hook"})
-        window.capture_as_image().save(run_dir / "startup.png")
+        save_window_png(window, run_dir / "startup.png")
         phase = "source-selection"
         combo = named("sourceModeSelect")
         choose_combo(combo, "Spout2 (avatar apps)")
@@ -407,7 +408,7 @@ def main():
         wait_for(lambda: "timed out" in status(), "startup failure status")
         wait_for(lambda: named("goLiveButton").is_enabled(), "start controls restored")
         check("failed-start-restores-editing", named("ffmpegPathInput").is_enabled())
-        window.capture_as_image().save(run_dir / "failed-start.png")
+        save_window_png(window, run_dir / "failed-start.png")
 
         phase = "ffmpeg-stale-result"
         field.set_edit_text("")
@@ -468,7 +469,7 @@ def main():
                                     creationflags=subprocess.CREATE_NO_WINDOW)
             print(viewer.stdout, flush=True)
             check(selected_codec + "-gui-start-decodes-in-browser", viewer.returncode == 0, viewer.stderr)
-            window.capture_as_image().save(run_dir / (selected_codec + "-live.png"))
+            save_window_png(window, run_dir / (selected_codec + "-live.png"))
             if args.deny_borderless_interface or args.observe_capture_compatibility:
                 capture_events = events[capture_event_start:]
                 sessions = [e for e in capture_events if e.get("kind") == "capture_session_created"]
@@ -499,7 +500,7 @@ def main():
         check("source-removal-disables-start", not named("goLiveButton").is_enabled())
         time.sleep(4)
         check("ordinary-workflows-request-no-sounds", not any(e.get("kind") == "sound" for e in events))
-        window.capture_as_image().save(run_dir / "stopped.png")
+        save_window_png(window, run_dir / "stopped.png")
         check("ordinary-workflows-request-no-system-alerts", not any(e.get("event") == 2 for e in events))
         check("status-accessibility-announcements-preserved", any(e.get("event") == 0x80d0 for e in events))
 
@@ -539,7 +540,7 @@ def main():
     except BaseException as error:
         failure = str(error)
         try:
-            window.capture_as_image().save(run_dir / "failure.png")
+            save_window_png(window, run_dir / "failure.png")
         except Exception:
             pass
         raise
