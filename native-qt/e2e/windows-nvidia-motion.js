@@ -251,11 +251,13 @@ exports.watchMotion = () => {
     else stats.distinct++;
     previous = id;
   }
+  const started = performance.now();
   let callback = video.requestVideoFrameCallback(read);
   window.finishMotion = () => {
+    const elapsedMs = performance.now() - started;
     video.cancelVideoFrameCallback(callback);
     const final = video.getVideoPlaybackQuality();
-    return { ...stats, meanReadMs: stats.presented ? readMs / stats.presented : null,
+    return { ...stats, elapsedMs, meanReadMs: stats.presented ? readMs / stats.presented : null,
       playbackDrops: final.droppedVideoFrames - initial.droppedVideoFrames };
   };
 };

@@ -61,6 +61,14 @@ node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 8 --motion --cpu-v
 node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 8 --motion --cpu-viewer --no-trace
 ```
 
+### Independent timing intervals, December 27
+
+The source and viewer now measure their own observation intervals with `performance.now()`. Only decoded fps uses the RTC statistics interval. See `sourceElapsedMs`, `pictures.elapsedMs` and `rtcElapsedMs` in the motion report. The December 26 rates above used the RTC interval for all three counters.
+
+With the same local package at `d10d085` (SHA-256 `745b3fefb48b1cb02e69f09852e1fecf9441225b7855750f2587129439c8f040`), the default viewer sampled 44.62 changes/s and missed the 45/s gate. The CPU viewer passed at 52.86 with tracing and 53.38 without. Using each counter's own interval changed these three results by less than 0.03/s.
+
+To exercise a larger timing difference, a temporary copy of the harness waited 300 ms after starting the viewer, 250 ms before and after the RTC interval, and 100 ms after stopping the viewer before reading the final source count. The viewer observed 261 changes over 5,842 ms. The old calculation would have passed at 52.15/s using 5,005 ms of RTC statistics. The corrected calculation failed as intended at 44.67/s. The source measured 59.95 draws/s over its own 5,638 ms.
+
 ## WebRTC feedback
 
 ### Audio
@@ -96,6 +104,19 @@ A second local pattern added 45 ms in each direction. For 12 seconds the relay d
 | Candidate HEVC | 8/12 | 4 | 1.314 s | 57.20, 56.75 |
 
 The candidate recovered 12 of 24 packets and reduced the observed freeze count from 22 to 8 across these short runs. All runs failed the zero-loss requirement. A longer sender history only helps while the viewer continues requesting retransmissions. The relay pattern is synthetic and cannot predict performance at a specific event.
+
+### Recovery and playback, December 27
+
+The same local package ran a 12-second Spout detail stream per codec and condition at 1080p60 and 12 Mbps. Without the relay, H.264 decoded at 60.00 fps and HEVC at 59.97 fps with zero packet loss. The repeated-loss setup above produced the following results. A shorter diagnostic changed only the relay's `withholdMs` from 380 to 180.
+
+| Codec | Retries withheld for | Returned | Viewer freezes | Frozen time | Decoded fps |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| H.264 | 380 ms | 4/6 | 4 | 1.329 s | 54.26 |
+| HEVC | 380 ms | 4/6 | 1 | 0.203 s | 58.79 |
+| H.264 | 180 ms | 6/6 | 2 | 0.359 s | 58.09 |
+| HEVC | 180 ms | 5/6 | 1 | 0.219 s | 58.63 |
+
+The shorter H.264 run returned all six packets but still froze twice. Its farthest repair was 419 packets back, so it also failed the original stress check requiring a repair beyond 512 packets. Future comparisons should track freezes and recovery separately. These short runs cannot establish the cause of individual freezes.
 
 ## Repeating the checks
 

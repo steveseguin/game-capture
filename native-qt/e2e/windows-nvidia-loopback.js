@@ -148,7 +148,10 @@ async function run(browser, index, source, renderer) {
     // withheld packet to arrive before sampling loss.
     if (relay) await wait(3000);
     if (motion) await page.evaluate(scene.watchMotion);
-    const start = motion && await source.evaluate(() => window.presentations);
+    // Each page observes a different interval around the two RTC stats calls.
+    // Pair each counter with its own page's monotonic clock.
+    const sampleSource = () => ({ draws: window.presentations, time: performance.now() });
+    const start = motion && await source.evaluate(sampleSource);
     const before = await page.evaluate(() => readStats());
     if (relay) relay.setLoss(1);
     await wait(+seconds * 1000);
@@ -156,7 +159,7 @@ async function run(browser, index, source, renderer) {
     const after = await page.evaluate(() => readStats());
     const pictures = motion && await page.evaluate(() => window.finishMotion());
     const timing = timestamps && await page.evaluate(() => window.frameTimes);
-    const end = motion && await source.evaluate(() => window.presentations);
+    const end = motion && await source.evaluate(sampleSource);
     const codec = await page.evaluate(async id => (await pc.getStats()).get(id)?.mimeType, after.codecId);
     const decoded = after.framesDecoded - before.framesDecoded;
     const elapsedMs = after.timestamp - before.timestamp;
@@ -170,8 +173,11 @@ async function run(browser, index, source, renderer) {
     assert.equal(await closed, 0, 'Publisher failed during streaming or shutdown');
     const logs = fs.readFileSync(path.join(directory, 'publisher.log'), 'utf8');
     const active = logs.match(/Video encoder selected .*active='([^']+)'/)?.[1];
-    const viewer = motion && { cpuViewer, pictures, viewerMotionFps: pictures.distinct * 1000 / elapsedMs,
-      sourceFps: (end - start) * 1000 / elapsedMs };
+    const sourceElapsedMs = motion && end.time - start.time;
+    if (motion) assert(sourceElapsedMs > 0 && pictures.elapsedMs > 0 && elapsedMs > 0, 'Invalid motion interval');
+    const viewer = motion && { cpuViewer, pictures, sourceElapsedMs, rtcElapsedMs: elapsedMs,
+      viewerMotionFps: pictures.distinct * 1000 / pictures.elapsedMs,
+      sourceFps: (end.draws - start.draws) * 1000 / sourceElapsedMs };
     if (noTrace) {
       // Keep the comparison independent of publisher-side readback and tracing.
       const stats = { index, encoder, active, codec, rate, renderer, trace: false,
