@@ -7573,8 +7573,8 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             }
         }
 
-        const bool externalHardwareH264 = hardwareEncodingBefore && externalFfmpegEncoder &&
-            videoConfig_.codec == video::VideoCodec::H264;
+        const bool externalHardware = hardwareEncodingBefore && externalFfmpegEncoder;
+        const bool externalHardwareH264 = externalHardware && videoConfig_.codec == video::VideoCodec::H264;
         bool unstableHelper = false;
         if (!encodeOk && !outputPending && externalHardwareH264 && !videoConfig_.explicitEncoderSelection) {
             if (restartHistoryRevision_ != videoEncoder_.configurationRevision()) {
@@ -7583,7 +7583,9 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             }
             unstableHelper = repeatedHardwareRestarts(recentHardwareRestarts_, encodeFailureKind, steadyNowMs());
         }
-        if (externalHardwareH264 && (unstableHelper || encodeFailureKind == video::EncodeFailureKind::RestartFailed)) {
+        // A failed helper restart leaves no encoder for any hardware codec.
+        // Only H.264 also switches away from helpers that keep restarting.
+        if (externalHardware && (unstableHelper || encodeFailureKind == video::EncodeFailureKind::RestartFailed)) {
             // The child already tried to restart. Waiting for the MFT failure
             // window here would leave viewers frozen with no encoder running.
             const auto failed = videoEncoder_.activeEncoderName();
@@ -7591,12 +7593,13 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             auto recovery = videoConfig_;
             // Normal Auto enumeration would pick the same helper again if it
             // passes warm-up. Break that loop after three restarts in 20 seconds.
-            if (unstableHelper || hardwareRecoveryAttemptCount_ >= kHardwareMaxSelfRecoveries) {
+            if (unstableHelper || (externalHardwareH264 && hardwareRecoveryAttemptCount_ >= kHardwareMaxSelfRecoveries)) {
                 recovery.preferredHardware = video::HardwareEncoder::None;
                 recovery.forceFfmpegNvenc = false;
             }
-            // Auto probes available adapters in order and can fall back to software.
-            if (!videoConfig_.explicitEncoderSelection && videoEncoder_.initialize(recovery)) {
+            // Auto probes available adapters and software for the same codec.
+            if (!videoConfig_.explicitEncoderSelection &&
+                videoEncoder_.initialize(primaryVideoEncoderConfig(recovery))) {
                 ++hardwareRecoveryAttemptCount_;
                 hardwareEncodeSampleCount_ = hardwareEncodeFailCount_ = 0;
                 videoConfig_ = recovery;

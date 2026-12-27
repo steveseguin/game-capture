@@ -3381,7 +3381,8 @@ void MainWindow::onWindowSelected(const QString &windowId) {
     selectedWindowId_ = windowId;
     if (!windowId.isEmpty() && sourceModeSelect_->currentData().toString() == "spout") {
         restoreSpoutSelection_ = false;
-        if (windowId != preferredSpoutSender_) {
+        // A live Chunkcast selection is a preview until Switch source succeeds.
+        if (!(isLive_ && chunkcastSelected()) && windowId != preferredSpoutSender_) {
             preferredSpoutSender_ = windowId;
             savePersistedSettings();
         }
@@ -4602,6 +4603,12 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                 }
 
                 self->isLive_ = true;
+                // A sender browsed while live may be used for the next Go Live.
+                if (self->publishedSourceMode_ == "spout" && !self->testingLocally_ &&
+                    self->preferredSpoutSender_ != self->publishedSourceId_) {
+                    self->preferredSpoutSender_ = self->publishedSourceId_;
+                    self->savePersistedSettings();
+                }
                 if (self->testingLocally_) {
                     QTimer::singleShot(8000, self, [self, startOpId] {
                         if (!self || self->startOpId_ != startOpId || !self->testingLocally_ ||
@@ -4778,6 +4785,7 @@ void MainWindow::switchChunkcastSource() {
             if (started) {
                 self->publishedSourceId_ = id;
                 self->publishedSourceMode_ = mode;
+                if (mode == "spout") self->preferredSpoutSender_ = id;
                 self->previousSourceMode_ = mode;
                 self->audioSourceSelect_->setCurrentIndex(self->audioSourceSelect_->findData(audio));
                 self->savePersistedSettings();

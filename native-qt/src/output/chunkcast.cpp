@@ -163,7 +163,6 @@ struct Chunkcast::Impl {
     std::deque<QByteArray> pending;
     qsizetype pendingBytes = 0;
     bool peerOffline = true;
-    bool haveInit = false; // Only touched by the FFmpeg reader.
     QString relay = "wss://chunkcast.com", watch = "https://chunkcast.com/watch.html";
 
     void fail(const char *reason) {
@@ -180,7 +179,14 @@ struct Chunkcast::Impl {
     bool enqueue(QByteArray data) {
         std::lock_guard lock(mutex);
         if (!accepting || stopping || data.isEmpty()) return false;
-        if (state.state == State::Reconnecting && peerOffline && (audioOnly || data.mid(4, 4) != "ftyp")) return true;
+        const bool newInit = !audioOnly && data.mid(4, 4) == "ftyp";
+        if (state.state == State::Reconnecting && peerOffline && !newInit) return true;
+        if (newInit) {
+            // Always process a new init first. A relay failure while sending
+            // older media must not discard it with the rest of that batch.
+            pending.clear();
+            pendingBytes = 0;
+        }
         if (pendingBytes + data.size() > maxFragment || pending.size() >= (audioOnly ? 100 : 16)) return false;
         pendingBytes += data.size();
         pending.push_back(std::move(data));
@@ -209,6 +215,7 @@ struct Chunkcast::Impl {
     std::map<QString, RelayResume> resumes;
     bool relayLiveDuringResume = false;
     Audio audio;
+    Clock::time_point nextSilence{};
     Clock::time_point lastKeyframe{}, heartbeat{}, connected{}, lastFeedback{};
     bool relayActive = false, live = false;
 
@@ -254,6 +261,7 @@ struct Chunkcast::Impl {
     }
 
     struct RelayStalled {};
+    struct NewMuxer {};
     void relayFrame(const QByteArray &frame) {
         if (socket->bufferedAmount() + size_t(frame.size()) > size_t(maxFragment)) throw RelayStalled{};
         send(*socket, frame);
@@ -397,6 +405,7 @@ struct Chunkcast::Impl {
         if (type == "welcome" && peerId.isEmpty()) {
             peerId = msg["peerId"].toString();
             connected = lastFeedback = Clock::now();
+            nextSilence = connected + 250ms;
             signalRelay({{"type", "mesh-capacity"}, {"topologyMode", "server-assigned"},
                          {"seedRole", "publisher"}, {"maxDownstreamPeers", maxPeers}});
             { std::lock_guard lock(mutex); peerOffline = false; accepting = true; }
@@ -624,6 +633,24 @@ struct Chunkcast::Impl {
             queue.swap(pending);
             pendingBytes = 0;
         }
+        if (audioOnly && !peerId.isEmpty()) {
+            // Without a video clock, keep the audio stream alive while the
+            // selected input is unavailable. Never substitute another device.
+            const auto now = Clock::now();
+            if (!queue.empty()) {
+                nextSilence = now + 250ms;
+            } else if (now >= nextSilence) {
+                static const QByteArray silence(960 * 2 * sizeof(float), char(0));
+                // Timer delays can span several frames. Keep the 48 kHz
+                // clock through brief stalls, with at most five 400 ms
+                // clusters of catch-up after a longer suspension.
+                nextSilence = std::max(nextSilence, now - 2s + 20ms);
+                while (nextSilence <= now) {
+                    queue.push_back(silence);
+                    nextSilence += 20ms;
+                }
+            }
+        }
         for (const auto &bytes : queue) {
             if (peerId.isEmpty() && (audioOnly || bytes.mid(4, 4) != "ftyp")) continue;
             if (audioOnly) {
@@ -633,6 +660,9 @@ struct Chunkcast::Impl {
                 state.audioBytes += bytes.size();
             } else if (bytes.mid(4, 4) == "ftyp") {
                 init = bytes;
+                // An existing segment's decoder config is immutable. Reuse
+                // the publisher identity, but restart peers on a new segment.
+                if (base) throw NewMuxer{};
             } else {
                 publish(bytes, randomAccess(bytes, hasAudio));
             }
@@ -703,6 +733,8 @@ struct Chunkcast::Impl {
                         // A short-lived welcome must not reset the retry budget.
                         if (live && lastFeedback - connected >= 5s) attempts = 0;
                     }
+                } catch (const NewMuxer &) {
+                    spdlog::info("[Chunkcast] Starting a new segment after video configuration changed");
                 } catch (const RelayStalled &) {
                     // Drop the backed-up socket and resume on a new signed segment.
                     spdlog::warn("[Chunkcast] Relay send queue full. Reconnecting.");
@@ -719,7 +751,7 @@ struct Chunkcast::Impl {
                 state.message = "Reconnecting to Chunkcast...";
                 state.viewers = state.openPeers = state.queuedBytes = 0;
                 // Keep the muxer's init across a reconnect, never stale live media.
-                if (!audioOnly && init.isEmpty() && !pending.empty() && pending.front().mid(4, 4) == "ftyp")
+                if (!audioOnly && !pending.empty() && pending.front().mid(4, 4) == "ftyp")
                     init = pending.front();
                 pending.clear();
                 pendingBytes = 0;
@@ -784,9 +816,9 @@ bool Chunkcast::sendAudio(QByteArray pcm) {
 
 // FFmpeg pipe reads can split a box or contain several fragments. This
 // muxer emits exactly ftyp/moov then moof/mdat, with 32-bit box sizes.
-bool Chunkcast::writeMp4(QByteArray &input) {
+bool Chunkcast::writeMp4(QByteArray &input, bool &haveInit) {
     while (input.size() >= 8) {
-        const bool init = !impl_->haveInit;
+        const bool init = !haveInit;
         const qsizetype limit = init ? 1024 * 1024 : maxFragment;
         const auto first = qFromBigEndian<quint32>(input.constData());
         if (first < 8 || first > limit - 8 || input.sliced(4, 4) != (init ? "ftyp" : "moof"))
@@ -800,7 +832,7 @@ bool Chunkcast::writeMp4(QByteArray &input) {
             impl_->fail("Chunkcast publishing stalled. Restart the broadcast.");
             return false;
         }
-        impl_->haveInit = true;
+        haveInit = true;
         input.remove(0, first + second);
     }
     return true;

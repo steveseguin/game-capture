@@ -46,6 +46,9 @@ struct OutputError : std::runtime_error {
     OutputError(const char *message, bool permanent = false, bool fresh = false)
         : std::runtime_error(message), permanent(permanent), fresh(fresh) {}
 };
+struct VideoConfigurationChanged final : OutputError {
+    VideoConfigurationChanged() : OutputError("Video configuration changed; reconnecting output.") {}
+};
 struct Packet {
     enum class Kind { Video, Opus, Pcm } kind;
     QByteArray data;
@@ -627,6 +630,7 @@ struct Session::Impl {
             QByteArray progress;
 #ifdef _WIN32
             QByteArray mp4;
+            bool haveInit = false;
 #endif
             while (!stopping.load()) {
                 // This worker has no Qt event loop. Pump the child's output
@@ -638,7 +642,7 @@ struct Session::Impl {
                     const auto bytes = process.readAllStandardOutput();
                     if (!bytes.isEmpty()) {
                         mp4 += bytes;
-                        if (!chunkcast->writeMp4(mp4))
+                        if (!chunkcast->writeMp4(mp4, haveInit))
                             throw OutputError("Chunkcast could not process the MP4 stream.", true);
                         lastProgress = Clock::now();
                     }
@@ -688,7 +692,7 @@ struct Session::Impl {
                     if (packet.width != first.width || packet.height != first.height) throw OutputError("Source size changed; reconnecting output.");
                     units = detail::MatroskaStream::nals(std::vector<uint8_t>(packet.data.begin(), packet.data.end()));
                     const auto nextCodec = detail::MatroskaStream::codecPrivate(units);
-                    if (!nextCodec.isEmpty() && nextCodec != codec) throw OutputError("Video configuration changed; reconnecting output.");
+                    if (!nextCodec.isEmpty() && nextCodec != codec) throw VideoConfigurationChanged();
                     fillMissingAudio(packet.pts);
                     write(mux.video(units, packet.pts - epoch, packet.keyframe));
                     lastVideoInput = Clock::now();
@@ -796,7 +800,16 @@ bool Session::start() {
                         const bool precise = !impl_->media.audioEnabled && impl_->media.fps > 30 &&
                             QOperatingSystemVersion::current() >= windows10_2004 && timeBeginPeriod(1) == TIMERR_NOERROR;
                         const auto releaseTimer = qScopeGuard([precise] { if (precise) timeEndPeriod(1); });
-                        impl_->runMux(false);
+                        while (!impl_->stopping) {
+                            try {
+                                impl_->runMux(false);
+                                break;
+                            } catch (const VideoConfigurationChanged &) {
+                                // A replacement H.264 encoder can emit new SPS/PPS.
+                                // Restart only FFmpeg and request a fresh keyframe.
+                                impl_->clearQueue();
+                            }
+                        }
                     }
                 } catch (const OutputError &error) {
                     if (!impl_->stopping) {

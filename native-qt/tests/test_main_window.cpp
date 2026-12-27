@@ -845,6 +845,22 @@ void TestMainWindow::testChunkcastSourceBrowsing() {
     QCOMPARE(Access::chunkcastAudio(*window_, "window"), QString("selected-window"));
     Access::setChunkcastLive(*window_, false);
     QCOMPARE(audio->currentData().toString(), QString("none"));
+
+    if (!versus::platform::capabilities().spoutCapture) return;
+    auto *list = window_->findChild<versus::ui::WindowListWidget *>();
+    QVERIFY(list);
+    mode->setCurrentIndex(mode->findData("spout"));
+    Access::spoutList(*window_, {"Original", "Proposed"});
+    QVERIFY(list->selectWindowId("Original"));
+    Access::setChunkcastLive(*window_, true);
+    QVERIFY(list->selectWindowId("Proposed"));
+    // Trigger a settings write while browsing, then lose the proposed sender.
+    mode->setCurrentIndex(mode->findData("window"));
+    mode->setCurrentIndex(mode->findData("spout"));
+    Access::spoutList(*window_, {"Original"});
+    Access::setChunkcastLive(*window_, false);
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QCOMPARE(settings.value("video/spoutSender").toString(), QString("Original"));
 #endif
 }
 

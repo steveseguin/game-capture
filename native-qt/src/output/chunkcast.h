@@ -12,7 +12,7 @@ public:
     void stop();
     void fail(const char *reason);
     bool acceptsMedia() const;
-    bool writeMp4(QByteArray &input);
+    bool writeMp4(QByteArray &input, bool &haveInit);
     bool sendAudio(QByteArray pcm);
     Status status() const;
 private:
