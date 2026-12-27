@@ -3,6 +3,7 @@
 #include "versus/app/encoder_recovery_policy.h"
 #include "versus/app/remote_control_policy.h"
 #include "versus/video/capture_clock.h"
+#include "versus/output/chunkcast_audio_clock.h"
 
 class TestRuntimeRecoveryPolicy : public QObject {
     Q_OBJECT
@@ -11,6 +12,7 @@ class TestRuntimeRecoveryPolicy : public QObject {
     void testTemporarySoftwareEncoderPressureRemainsRetryable();
     void testBoundedOutputStallFallsBackImmediately();
     void testRepeatedHardwareRestarts();
+    void testChunkcastAudioClock();
     void testHardSoftwareEncoderFailuresUseCountedRecovery();
     void testOutputPacerTargetsSixtyFpsWithoutCatchupBursts();
     void testOutputPacerToleratesEncodeJitterButSkipsLongStalls();
@@ -21,6 +23,49 @@ class TestRuntimeRecoveryPolicy : public QObject {
     void testAnonymousViewerResolutionHintIsSilent();
     void testExplicitResolutionControlGetsAuthorizationFeedback();
 };
+
+void TestRuntimeRecoveryPolicy::testChunkcastAudioClock() {
+    using namespace std::chrono;
+    versus::output::detail::ChunkcastAudioClock clock;
+    auto now = steady_clock::time_point{};
+    clock.reset(now);
+    for (int i = 0; i < 10; ++i) {
+        QCOMPARE(clock.advance(now + 10ms, 480, 480), 0);
+        QCOMPARE(clock.advance(now + 20ms, 480, 480), 0);
+        QCOMPARE(clock.advance(now + 260ms, 0, 0), 0);
+        QCOMPARE(clock.advance(now + 270ms, 0, 0), 12);
+        QCOMPARE(clock.advance(now + 1020ms, 0, 0), 38);
+        now += 1020ms;
+    }
+    QCOMPARE(clock.advance(now + 10s, 0, 0), 100);
+    QCOMPARE(clock.advance(now + 10s, 0, 0), 0);
+    clock.reset(now);
+    QCOMPARE(clock.advance(now + 249ms, 0, 0), 0);
+    QCOMPARE(clock.advance(now + 400ms, 0, 0), 20);
+    QCOMPARE(clock.advance(now + 800ms, 19200, 19200), 0);
+    QCOMPARE(clock.advance(now + 1150ms, 0, 0), 0);
+    QCOMPARE(clock.advance(now + 1200ms, 19200, 19200), 0);
+
+    // Short pauses must be filled before the resumed audio, even though
+    // they never reach the long-outage timeout.
+    clock.reset(now);
+    for (int i = 0; i < 20; ++i) {
+        now += 130ms;
+        QCOMPARE(clock.advance(now, 480, 480), 6);
+    }
+    // A full batch arriving late needs no padding or trimming.
+    now += 500ms;
+    QVERIFY(clock.mayHaveGap(now, 480));
+    QVERIFY(!clock.mayHaveGap(now, 24000));
+    QCOMPARE(clock.advance(now, 24000, 480), 0);
+    QCOMPARE(clock.advance(now + 260ms, 0, 0), 13);
+    QCOMPARE(clock.advance(now + 270ms, 12480, 480), 0);
+    QCOMPARE(clock.advance(now + 530ms, 0, 0), 0);
+    clock.reset(now);
+    QCOMPARE(clock.advance(now + 19ms, 480, 480), 0);
+    QCOMPARE(clock.advance(now + 20ms, 480, 480), 0);
+    QCOMPARE(clock.advance(now + 70ms, 480, 480), 2);
+}
 
 void TestRuntimeRecoveryPolicy::testQueueDrainPreservesVideoCadence() {
     versus::video::CaptureClock clock;

@@ -33,6 +33,14 @@ These runs used the Windows Release executable with packaged dependencies, synth
 - **Transparency.** With a receiver advertising dual-track support, Chrome decoded 26 frames each of H.264 color and VP9 alpha before the three interruptions. Both counters reached 311 eight seconds after the third interruption.
 - **HEVC.** With hardware decoding enabled in Chrome, removing the temporary encoder after startup previously left the receiver stuck at 33 frames. With the fix, Auto tried the other HEVC options. With the helper still unavailable, both Auto and explicit NVENC reported the failure and exited with code 3. The local TITAN RTX could not exercise hardware AV1 encoding.
 
+## Repeated audio interruptions
+
+A local Chunkcast relay received audio-only streams from the packaged Windows app. The synthetic ASIO driver supplied stereo tones in 10 ms blocks. The previous sender waited 250 ms before sending silence and omitted that waiting time from the audio timeline on every outage.
+
+- Nine device interruptions during roughly 46 seconds of broadcasting produced 44.0 seconds of decoded audio before the fix and 45.6 seconds afterward. Each stream used one relay connection. The sender publishes complete 400 ms clusters, so the final partial cluster can be missing at shutdown.
+- With 120 ms of samples omitted every second, the first attempt at a fix still produced only 20.8 seconds in a 24-second stream. Accounting for short gaps brought that to 23.6 seconds. Separate runs with 40 ms and 120 ms omissions each delivered 13.2 seconds over about 13.5 seconds with no unexpected driver drops.
+- The publisher gives late callbacks 5 ms to join the batch when it detects a possible gap. It counts samples already received and pads missing time in 20 ms steps. It keeps the two-second catch-up limit. A 65 ms delay once per second followed by a burst of queued samples produced no silent stretches and no dropped blocks. With 120 ms bursts, the ASIO queue sometimes dropped blocks before the publisher saw them.
+
 ## Audio selection and routing
 
 For [#34](https://github.com/steveseguin/game-capture/issues/34) and [#32](https://github.com/steveseguin/game-capture/issues/32), the GUI started with the old combination of a saved input, enabled microphone and primary source set to none. It showed the selected microphone as primary. Clearing the device, choosing the default input, then switching to the named interface kept the source selector in sync. Choosing **No audio** cleared the device and persisted the disabled state.

@@ -2,6 +2,7 @@
 #include <opus.h>
 
 #include "chunkcast.h"
+#include "versus/output/chunkcast_audio_clock.h"
 #include "chunkcast_wire.h"
 #include "matroska_stream.h"
 
@@ -215,7 +216,7 @@ struct Chunkcast::Impl {
     std::map<QString, RelayResume> resumes;
     bool relayLiveDuringResume = false;
     Audio audio;
-    Clock::time_point nextSilence{};
+    detail::ChunkcastAudioClock audioClock;
     Clock::time_point lastKeyframe{}, heartbeat{}, connected{}, lastFeedback{};
     bool relayActive = false, live = false;
 
@@ -405,7 +406,7 @@ struct Chunkcast::Impl {
         if (type == "welcome" && peerId.isEmpty()) {
             peerId = msg["peerId"].toString();
             connected = lastFeedback = Clock::now();
-            nextSilence = connected + 250ms;
+            audioClock.reset(connected);
             signalRelay({{"type", "mesh-capacity"}, {"topologyMode", "server-assigned"},
                          {"seedRole", "publisher"}, {"maxDownstreamPeers", maxPeers}});
             { std::lock_guard lock(mutex); peerOffline = false; accepting = true; }
@@ -625,31 +626,32 @@ struct Chunkcast::Impl {
     }
 
     void pumpMedia() {
+        constexpr int bytesPerFrame = 2 * sizeof(float);
         std::deque<QByteArray> queue;
         {
             std::unique_lock lock(mutex);
             wake.wait_for(lock, 10ms, [&]{ return !pending.empty() || stopping || state.state == State::Error; });
             if (state.state == State::Error || stopping) return;
+            // A delayed device can release several callbacks back-to-back.
+            // Let the rest arrive before treating the first as a dropout.
+            if (audioOnly && !peerId.isEmpty() && !pending.empty() &&
+                audioClock.mayHaveGap(Clock::now(), pendingBytes / bytesPerFrame)) {
+                wake.wait_for(lock, 5ms, [&]{ return stopping || state.state == State::Error; });
+                if (state.state == State::Error || stopping) return;
+            }
             queue.swap(pending);
             pendingBytes = 0;
         }
         if (audioOnly && !peerId.isEmpty()) {
-            // Without a video clock, keep the audio stream alive while the
-            // selected input is unavailable. Never substitute another device.
-            const auto now = Clock::now();
-            if (!queue.empty()) {
-                nextSilence = now + 250ms;
-            } else if (now >= nextSilence) {
-                static const QByteArray silence(960 * 2 * sizeof(float), char(0));
-                // Timer delays can span several frames. Keep the 48 kHz
-                // clock through brief stalls, with at most five 400 ms
-                // clusters of catch-up after a longer suspension.
-                nextSilence = std::max(nextSilence, now - 2s + 20ms);
-                while (nextSilence <= now) {
-                    queue.push_back(silence);
-                    nextSilence += 20ms;
-                }
+            int64_t frames = 0, largestBlock = 0;
+            for (const auto &bytes : queue) {
+                const int64_t block = bytes.size() / bytesPerFrame;
+                frames += block;
+                largestBlock = std::max(largestBlock, block);
             }
+            const int missing = audioClock.advance(Clock::now(), frames, largestBlock);
+            static const QByteArray silence(960 * bytesPerFrame, char(0));
+            for (int i = 0; i < missing; ++i) queue.push_front(silence);
         }
         for (const auto &bytes : queue) {
             if (peerId.isEmpty() && (audioOnly || bytes.mid(4, 4) != "ftyp")) continue;
