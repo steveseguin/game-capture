@@ -18,6 +18,8 @@ Please include GPU, driver version, Windows build and which display was captured
 
 ## ASIO on a physical interface
 
+> **December 23, 2026 update.** The [final 0.2.69 hardware report](https://github.com/steveseguin/game-capture/issues/22#issuecomment-7987037842) verified six physical ASIO inputs at 48 kHz on Scarlett 16i16 and Fireface UCX with Chromium. See the [current acceptance record](multichannel-acceptance.md#windows-asio-hardware-and-routing) for later builds and remaining checks. The original RC 1 checklist follows.
+
 RC 1 opened two native Focusrite ASIO inputs on a Scarlett Solo 3rd Gen. Both inputs were unplugged. The 300 Hz and 500 Hz loopback check covered repeated and muted slots. We still need a signal on each of six independent physical inputs.
 
 1. Select the ASIO device and six-channel Opus. Open **Route inputs and check levels** and start preview. Check that the displayed driver input names match the interface.
