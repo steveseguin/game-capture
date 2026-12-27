@@ -16,6 +16,12 @@ Windows verified the timestamped Authenticode signatures from Steve Seguin on th
 | `game-capture.exe` | `bef95f78ca50af8bf5b0b261324291950f48d75dea6ddba13f29c2661d05b80e` |
 | `release-artifact-manifest.json` | `e73a67ceee1ec03f1c6d2f001917f804262962a7ce216f939b0c92548b3aaace` |
 
+## Public downloads and updates
+
+After publication, fresh downloads of all nine assets matched the reviewed hashes. Windows verified the timestamped signatures on the installer and portable executable under both filenames, and on the app extracted from the public ZIP. That copy streamed H.264 at 60.04 decoded fps in Chrome and recovered 72/72 packets across six bursts without a freeze. The live download page showed all three Windows links at 375 and 1440 pixels wide. Each link was keyboard-focusable.
+
+The public 0.2.70 app offered the update and opened the Releases page in the default browser. The 0.2.71 app identified itself as current with the previous release's cached result, on a live check and after restart.
+
 ## Installation and playback
 
 The [installation workflow](https://github.com/steveseguin/game-capture/actions/runs/52074853815/job/161017761129) checked a fresh install and upgrade from the published 0.2.70 setup, including executable identity, launch, diagnostics, shutdown and removal. Two other Windows hosts ran software encoding from the signed ZIP for 30 minutes each. [Single-stream playback](https://github.com/steveseguin/game-capture/actions/runs/52074853815/job/161018044916) passed 100 iterations. [Dual-quality playback](https://github.com/steveseguin/game-capture/actions/runs/52074853815/job/161018044975) passed 307 viewer cycles. Each batch finished on its first attempt.
