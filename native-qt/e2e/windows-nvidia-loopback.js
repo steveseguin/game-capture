@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] [--cpu-viewer] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss | --fec-loss=tail|media|parity [--fec-drops=12] | --burst-loss=PACKETS [--withhold-ms=380]] [--viewer-buffer-ms=800] [--bitrate-kbps=12000] [--video-pacing]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--cpu-viewer] [--motion [--no-trace] | --camera-id=ID | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss | --fec-loss=tail|media|parity [--fec-drops=12] | --burst-loss=PACKETS [--withhold-ms=380]] [--viewer-buffer-ms=800] [--bitrate-kbps=12000] [--video-pacing]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -21,7 +21,6 @@ const title = 'CaptureLoopback' + randomUUID().slice(0, 8);
 
 const motion = process.argv.includes('--motion');
 const cpuViewer = process.argv.includes('--cpu-viewer');
-assert(!cpuViewer || motion, 'Use --cpu-viewer only for the window motion comparison');
 const noTrace = process.argv.includes('--no-trace');
 assert(!noTrace || motion, 'Use --no-trace only for the window motion comparison');
 const delayedNack = process.argv.includes('--delayed-nack');
@@ -50,6 +49,8 @@ assert(!noTrace || !lossModes, 'Run the loss probe separately');
 assert(!withholdMs || burstPackets, 'Use --withhold-ms with --burst-loss');
 assert(lossModes || viewerBuffer === 800, 'Use --viewer-buffer-ms with a loss pattern');
 const spout = process.argv.find(arg => arg.startsWith('--spout-sender='));
+const camera = process.argv.find(arg => arg.startsWith('--camera-id='));
+if (camera) assert(!spout && !motion && camera.length > 12, 'Use a single camera by exact ID');
 const timestamps = process.argv.includes('--timestamps');
 const colorBars = process.argv.includes('--color-bars');
 if (colorBars) assert(spout && !timestamps, 'Color bars require a local Spout sender with --pattern=color-bars');
@@ -100,7 +101,8 @@ async function run(browser, index, source, renderer) {
   const uuid = 'localreceiver';
   const log = fs.openSync(path.join(directory, 'publisher.log'), 'w');
   const trace = path.join(directory, 'frames.csv');
-  const input = spout ? [spout, '--source=spout'] : ['--window=' + title, '--source=window'];
+  const input = camera ? [camera, '--source=camera'] :
+    spout ? [spout, '--source=spout'] : ['--window=' + title, '--source=window'];
   const app = spawn(publisher, ['--headless', ...input, '--audio-source=none', ...(fecLoss ? ['--video-fec'] : []), ...(paced ? ['--video-pacing'] : []),
     '--resolution=' + resolution, '--fps=' + rate, '--bitrate-kbps=' + bitrate, '--video-encoder=' + encoder,
     '--video-codec=' + videoCodec, '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
@@ -239,6 +241,16 @@ async function run(browser, index, source, renderer) {
     const packetPts = rows.filter(row => row[0] === 'packet').map(row => row[3]);
     const packets = new Set(packetPts);
     const freshSubmits = submits.filter((row, i) => Number(row[2]) > 0 && row[2] !== submits[i-1]?.[2]);
+    // Use each trace stage's own monotonic timestamps. A long capture
+    // stall can coexist with full-rate output from a cached picture.
+    function cadence(stage) {
+      const times = rows.filter(r => r[0] === stage).map(r => Number(r[1]));
+      const span = times.at(-1) - times[0];
+      const gaps = times.slice(1).map((now, i) => (now - times[i]) / 10000);
+      return { count: times.length, fps: span > 0 ? (times.length - 1) * 1e7 / span : null,
+        gapMaxMs: gaps.reduce((max, gap) => Math.max(max, gap), 0),
+        gapsOver50Ms: gaps.filter(gap => gap > 50).length };
+    }
     const captureAge = freshSubmits.map(row => (Number(row[1]) - Number(row[2])) / 10000);
     const captures = rows.filter(row => row[0] === 'capture');
     const published = new Map(captures.map(row => [row[2], Number(row[1])]));
@@ -290,7 +302,9 @@ async function run(browser, index, source, renderer) {
     const replacement = logs.indexOf("[VideoEncoder] Replacing warmed Media Foundation encoder '" + active + "' before live input");
     const liveStart = Math.max(0, replacement);
     const refusal = '[MFEncoder] Async input backpressure';
-    const stats = { ...(repair && {repair}), index, encoder, active, codec, rate, bitrate, paced, source: spout ? 'spout' : 'window', fps, freshFps, tail,
+    const stats = { ...(repair && {repair}), index, encoder, active, codec, rate, bitrate, paced, cpuViewer, source: camera ? 'camera' : spout ? 'spout' : 'window', fps, freshFps, tail,
+      cadence: Object.fromEntries(['capture-arrival', 'capture', 'submit', 'packet', 'sent']
+        .map(stage => [stage, cadence(stage)])),
       ...(timing && { captureStamps: captured.length, repeatedCaptures: repeats(captured),
         submitStamps: submitted.length, repeatedSubmissions: repeats(submitted),
         observations: timing.observations, decodedStamps: timing.ages.length,
@@ -348,11 +362,10 @@ async function run(browser, index, source, renderer) {
       assert.equal(active, { h264: 'H264 Encoder MFT', h265: 'FFmpeg libkvazaar',
         av1: 'FFmpeg libaom-av1', vp9: 'FFmpeg libvpx-vp9' }[videoCodec]);
     } else if (encoder === 'nvenc' || encoder === 'auto') {
-      assert(active === 'NVIDIA H.264 Encoder MFT' && logs.includes("Async MFT mode enabled for 'NVIDIA H.264 Encoder MFT'"),
-        'NVIDIA MFT unavailable or fell back to another encoder');
-      assert.equal(stats.incompleteDrains, 0, 'NVIDIA drain timed out');
-      assert.equal(stats.drains, 2, 'Expected complete drains at warm-up and shutdown');
-      assert.equal(stats.shutdowns, 2, 'Expected two completed NVIDIA activation shutdowns');
+      assert.equal(active, 'FFmpeg h264_nvenc');
+      assert(!logs.includes('Trying hardware encoder: NVIDIA H.264 Encoder MFT'),
+        'Unsafe NVIDIA MFT activation');
+      assert(stats.warmupFrame <= 3, 'NVENC warm-up queued extra frames');
     } else {
       const suffix = encoder === 'ffmpeg_nvenc' ? 'nvenc' : encoder;
       assert.equal(active, 'FFmpeg ' + (videoCodec === 'h265' ? 'hevc' : videoCodec) + '_' + suffix);
@@ -396,6 +409,7 @@ async function run(browser, index, source, renderer) {
         pictures.distinct > 0, 'No readable motion markers');
       assert(stats.viewerMotionFps >= rate * .75, 'Too few distinct pictures sampled in viewer');
     }
+    if (camera) assert(freshFps >= 10, 'Camera stopped delivering frames');
     if (motion || spout) assert(freshFps >= rate * 5 / 6, 'Too few distinct captures for the motion benchmark');
     if (spout) {
       assert(stats.captureToSubmitP50 < 1000 / rate, 'Spout capture is queued for an extra frame');
@@ -416,7 +430,7 @@ async function run(browser, index, source, renderer) {
 }
 
 (async () => {
-  const source = spout ? null : await chromium.launch({ channel: motion ? 'chromium' : 'chrome', headless: false,
+  const source = spout || camera ? null : await chromium.launch({ channel: motion ? 'chromium' : 'chrome', headless: false,
     args: ['--window-size=960,600', '--disable-renderer-backgrounding', '--disable-background-timer-throttling',
       '--disable-backgrounding-occluded-windows'] });
   let browser;

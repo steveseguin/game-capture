@@ -47,6 +47,7 @@ struct CaptureResult {
     uint32_t channels = 2;
     std::string error;
     std::vector<std::string> inputNames;
+    bool pending = false; // ASIO worker is waiting for this exact driver to return.
 };
 
 enum class InputState { Reopening, Reopened, Stalled, Resumed, Failed, RateMismatch, RateRecovered };

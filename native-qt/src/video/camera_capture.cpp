@@ -21,6 +21,10 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <dshow.h>
+#include <QCoreApplication>
+#include <QFileInfo>
+#include <QProcess>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -95,6 +99,50 @@ std::wstring utf8ToWide(const std::string &value) {
     MultiByteToWideChar(
         CP_UTF8, MB_ERR_INVALID_CHARS, value.data(), static_cast<int>(value.size()), result.data(), required);
     return result;
+}
+
+QString cameraFfmpeg() {
+    const auto dir = QCoreApplication::applicationDirPath();
+    const auto bundled = dir + "/ffmpeg/bin/ffmpeg.exe";
+    return QFileInfo::exists(bundled) ? bundled : dir + "/ffmpeg.exe";
+}
+
+// Enumerate monikers without starting cameras. FFmpeg's DirectShow input uses
+// the moniker display name with ':' replaced by '_' as its alternative name.
+void appendDirectShowCameras(std::vector<WindowInfo> &cameras) {
+    if (!QFileInfo::exists(cameraFfmpeg())) return;
+    ComPtr<ICreateDevEnum> devices;
+    ComPtr<IEnumMoniker> enumerator;
+    if (FAILED(CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(devices.GetAddressOf()))) ||
+        devices->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &enumerator, 0) != S_OK) return;
+
+    ComPtr<IBindCtx> context;
+    if (FAILED(CreateBindCtx(0, &context))) return;
+    ComPtr<IMoniker> moniker;
+    while (enumerator->Next(1, moniker.ReleaseAndGetAddressOf(), nullptr) == S_OK) {
+        ComPtr<IPropertyBag> properties;
+        if (FAILED(moniker->BindToStorage(context.Get(), nullptr, IID_PPV_ARGS(properties.GetAddressOf())))) continue;
+        VARIANT value{};
+        const auto hr = properties->Read(L"FriendlyName", &value, nullptr);
+        WindowInfo info;
+        if (SUCCEEDED(hr) && value.vt == VT_BSTR) info.name = wideToUtf8(value.bstrVal);
+        VariantClear(&value);
+        if (info.name.empty()) continue;
+        LPOLESTR display = nullptr;
+        if (FAILED(moniker->GetDisplayName(context.Get(), nullptr, &display))) continue;
+        auto alternative = wideToUtf8(display);
+        CoTaskMemFree(display);
+        if (!alternative.starts_with("@device:")) continue;
+        std::replace(alternative.begin(), alternative.end(), ':', '_');
+        info.id = "dshow:" + alternative;
+        info.executableName = "DirectShow video input";
+        // Prefer Media Foundation when both backends advertise the same
+        // camera. Keep separate same-name DirectShow-only devices selectable.
+        if (std::none_of(cameras.begin(), cameras.end(), [&](const WindowInfo &other) {
+                return other.id == info.id || (!other.id.starts_with("dshow:") && other.name == info.name);
+            })) cameras.push_back(std::move(info));
+    }
 }
 
 class ScopedComApartment {
@@ -500,6 +548,7 @@ class CameraCapture::Impl {
             }
         }
         CoTaskMemFree(devices);
+        appendDirectShowCameras(cameras);
 
         std::stable_sort(cameras.begin(), cameras.end(), [](const auto &left, const auto &right) {
             return left.name < right.name;
@@ -692,6 +741,71 @@ class CameraCapture::Impl {
         return true;
     }
 
+    void captureDirectShow(const std::string &id, int width, int height, const FrameCallback &callback,
+                           const std::function<void(bool)> &report) {
+        if (!id.starts_with("dshow:@device_") || width < 1 || height < 1 || width > 8192 || height > 8192) {
+            setLastError("Invalid DirectShow camera or frame size");
+            report(false);
+            return;
+        }
+        // Use only the packaged decoder and the exact video moniker. No shell,
+        // default camera fallback or audio endpoint is involved.
+        QProcess reader;
+        reader.setStandardErrorFile(QProcess::nullDevice());
+        reader.setStandardInputFile(QProcess::nullDevice());
+        reader.start(cameraFfmpeg(), {"-nostdin", "-loglevel", "error", "-f", "dshow",
+            "-i", "video=" + QString::fromStdString(id.substr(6)), "-an",
+            "-vf", QString("scale=%1:%2:flags=fast_bilinear").arg(width).arg(height),
+            "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"});
+        if (!reader.waitForStarted(2000)) {
+            setLastError("Could not start the bundled FFmpeg DirectShow reader");
+            report(false);
+            return;
+        }
+        bool started = false;
+        capturing_.store(true);
+        const qint64 bytes = qint64(width) * height * 4;
+        while (capturing_.load() && reader.state() == QProcess::Running) {
+            CapturedFrame frame;
+            frame.width = width;
+            frame.height = height;
+            frame.stride = width * 4;
+            frame.format = CapturedFrame::Format::BGRA;
+            frame.data.resize(bytes);
+            qint64 offset = 0;
+            while (capturing_.load() && offset < bytes) {
+                if (!reader.bytesAvailable() && !reader.waitForReadyRead(50)) {
+                    if (reader.state() != QProcess::Running) break;
+                    continue;
+                }
+                const auto count = reader.read(reinterpret_cast<char *>(frame.data.data()) + offset, bytes - offset);
+                if (count <= 0) break;
+                offset += count;
+            }
+            if (offset != bytes || !capturing_.load()) break;
+            frame.timestamp = steadyTimestamp100ns();
+            if (!started) {
+                started = true;
+                setLastError({});
+                report(true);
+                spdlog::info("[CameraCapture] DirectShow started {}x{}", width, height);
+            }
+            try {
+                if (callback) callback(std::move(frame));
+            } catch (...) {
+                spdlog::warn("[CameraCapture] DirectShow frame callback failed");
+            }
+        }
+        if (capturing_.exchange(false))
+            setLastError(started ? "DirectShow camera stopped" :
+                "No video from the selected DirectShow camera. Check the source and camera permissions.");
+        if (!started) report(false);
+        if (reader.state() != QProcess::NotRunning) {
+            reader.kill();
+            reader.waitForFinished(1500);
+        }
+    }
+
     void captureLoop(const std::string &deviceId,
                      int requestedWidth,
                      int requestedHeight,
@@ -710,6 +824,11 @@ class CameraCapture::Impl {
             spdlog::warn("[CameraCapture] {}", message);
             reportInitialization(false);
         };
+
+        if (deviceId.starts_with("dshow:")) {
+            captureDirectShow(deviceId, requestedWidth, requestedHeight, callback, reportInitialization);
+            return;
+        }
 
         ScopedComApartment apartment;
         if (!apartment.usable()) {

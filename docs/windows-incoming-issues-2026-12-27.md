@@ -1,0 +1,50 @@
+# Windows follow-up after 0.2.71
+
+These are local Windows x64 Release builds staged with the packaged runtime, Qt plugins and bundled FFmpeg. They retain the 0.2.71 version number. No public release was made. The local WebRTC receiver was Chrome on the same machine, with host ICE and loopback signaling. The console display was 1600×900 at 60 Hz on Intel graphics. The encoder was a TITAN RTX.
+
+## Audio selection and routing
+
+For [#34](https://github.com/steveseguin/game-capture/issues/34) and [#32](https://github.com/steveseguin/game-capture/issues/32), the GUI started with the old combination of a saved input, enabled microphone and primary source set to none. It showed the selected microphone as primary. Clearing the device, choosing the default input, then switching to the named interface kept the source selector in sync. Choosing **No audio** cleared the device and persisted the disabled state.
+
+The packaged routing dialog opened a temporary six-input ASIO driver. Named inputs, live meters and the saved routes survived the following checks in separate settings directories.
+
+| Mode | Route after restart | Meter readings before stopping preview |
+|---|---|---|
+| Mono | 2 | 47 |
+| Stereo | 2, 1 | 47, 47 |
+| Six channels | 2, 1, None, None, 1, 2 | 47, 47, 0, 0, 47, 47 |
+
+Selecting None zeroed the meter and restoring a channel brought it back. Stopping preview cleared the meters. To repeat, run `native-qt/e2e/windows-input-routing.py` with `--publisher`, `--reports`, `--device` and `--channels 1`, `2` or `6`. Use an isolated desktop and a known signal on the first two inputs for `--expect-signal`.
+
+Reopening the saved **No audio** settings with a named Spout sender and using **Test stream** returned **Audio off** and 59.9 decoded fps. The publisher logged that capture was disabled and never opened a microphone.
+
+For [#33](https://github.com/steveseguin/game-capture/issues/33), an earlier candidate used a local ASIO fixture with six distinct 300–800 Hz tones at 48 kHz. The publisher started with the driver unavailable. Chrome received no audio packets until the fixture came online. Chrome with stereo negotiated decoded 800 Hz on the left and 600 Hz on the right using map 6,4. The fixture then requested a reset and became unavailable again. The packet count held at 1,350 across 9.5 seconds of the outage. The driver reopened about 14.8 seconds after the reset, and both tones returned to the correct sides in the same session. The two active periods logged 675 and 3,138 callbacks with no dropped blocks. A separate mono run mapped input 3 and decoded 500 Hz on both sides. With the final retry timing, the same check passed again. The second reopen took 12.8 seconds from reset, including 11.5 seconds of forced absence. The two periods had 703 and 3,350 callbacks and no dropped blocks. The temporary driver registration was removed after each run.
+
+This exercises driver open failures and reset callbacks. USB power cycling, real interface clocks and native OBS audio reception still require hardware checks. The [physical hardware record](multichannel-acceptance.md#windows-asio-hardware-and-routing) covers the community results on earlier binaries.
+
+## Camera and encoding
+
+For [#35](https://github.com/steveseguin/game-capture/issues/35), the original Media Foundation list contained one C920. The candidate listed the C920 once plus OBS Virtual Camera. Selecting the virtual camera by its exact DirectShow ID delivered 1280×720 to Chrome at about 30 fps without receiver drops or packet loss. This used the installed virtual camera's standby feed. Median capture-to-submit delay fell from 57 ms to 16 ms after retiring stale queued camera frames. The local command is `node native-qt/e2e/windows-nvidia-loopback.js <exe> <reports> 1 6 --camera-id=<id> --fps=30 --resolution=1280x720 --cases=nvenc.h264`.
+
+For [#20](https://github.com/steveseguin/game-capture/issues/20), Auto and NVIDIA both selected FFmpeg h264_nvenc without activating the NVIDIA H.264 Media Foundation transform. No crash occurred in ten initial and six follow-up launches with a 1080p60 Spout source. Several runs failed cadence checks. Four further alternating Auto/NVIDIA launches with GPU acceleration disabled in the receiver delivered 59.94–60.04 decoded fps and 59.36–59.60 fresh submissions per second with no receiver drops. The reporter's RTX 2080 Ti and OBS lock state after a crash remain unverified.
+
+## Loss and capture timing
+
+The following [#29](https://github.com/steveseguin/game-capture/issues/29) runs used the 1080p60 detail pattern at 12 Mbps. The burst runs dropped 12 packets every two seconds for ten seconds with a 400 ms viewer target. The FEC probes used eight seconds of loss and the harness's 200 ms target. The relay permits retries. The parity probe dropped two parity packets then switched to media drops when the publisher paused FEC. The CPU viewer option disables GPU acceleration in the receiving Chrome process.
+
+| Run | Packets returned | Viewer freezes | Decoded fps | Fresh submissions/s |
+|---|---|---|---|---|
+| H.264 burst, default viewer | 60/60 | 4 | 51.11 | 41.58 |
+| H.265 burst, default viewer | 60/60 | 0 | 58.99 | 59.50 |
+| H.264 burst, CPU viewer | 60/60 | 0 | 60.05 | 57.56 |
+| H.264 FEC media drops, default viewer | 20/20 | 0 | 59.94 | 59.66 |
+| H.264 FEC parity drops, default viewer | 20/20 | 1 | 54.11 | 59.73 |
+| H.264 FEC parity drops, CPU viewer | 20/20 | 2 | 51.65 | 12.20 |
+| H.265 burst, default viewer, repeat | 60/60 | 2 | 58.08 | 59.67 |
+| H.264 FEC parity drops, CPU viewer, repeat | 20/20 | 1 | 54.27 | 59.72 |
+
+The first H.264 burst run had a 476 ms capture gap. H.265 dropped 13 decoded pictures on the default viewer. The CPU viewer rejected H.265 and setup timed out after fallback, so it produced no HEVC measurement. Its subsequent parity run used the same Spout sender and had low capture cadence after that abrupt stop. The last two runs used a fresh Spout sender and the relinked build. Both captured 60 frames/s with no capture gap over 22 ms. HEVC still froze for 448 ms in total and the parity run froze for 893 ms. The two viewer configurations ran on successive builds with different Spout retry timing. These observations do not isolate GPU contention or establish that the new FEC guard reduces freezes. Leave FEC off by default. Feedback now pauses new parity for five seconds during heavy repair demand while retries continue. Sustained burst loss and playback stalls remain open.
+
+For [#26](https://github.com/steveseguin/game-capture/issues/26), `windows-nvidia-loopback.js` reports callback, capture, submission, packet and send rates over each stage's own timestamps, plus maximum gaps and counts over 50 ms. With `--motion --cpu-viewer`, the source drew 56.55 times/s. Windows Graphics Capture delivered 153 frames at 12.20/s with a maximum gap of 173 ms. The publisher accepted every arrival and read 153 different markers. There were 140 picture changes in 670 submissions. Chrome decoded 59.48 fps with zero packet loss and displayed 12.23 measured changes/s. This reproduces the low input cadence before encoding. See the earlier [active-display comparison](windows-incoming-issues-2026-12-25.md#active-display-follow-up-december-26).
+
+A separate eight-second Windows Graphics Capture probe with Game Capture closed reproduced the issue on the same foreground WebGL window. The default 16 ms minimum update interval yielded 103 distinct readable markers and a 1 ms interval yielded 102. The page drew about 56 times/s in both runs. This suggests a display or presentation dependency. The exact cause remains open. Changing the encoder or forcing a 1 ms interval would not address the measured bottleneck.

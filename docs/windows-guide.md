@@ -28,6 +28,8 @@ Updates are never downloaded or installed automatically.
 
 ## Camera / Webcam Sources
 
+The next Windows build also lists DirectShow-only sources such as OBS Virtual Camera. Start the virtual camera in OBS, then refresh the available sources. The bundled FFmpeg reader captures video only. Media Foundation keeps priority for cameras listed by both systems.
+
 1. Set `Video Source` to `Camera / Webcam`.
 2. Choose the camera, resolution, frame rate, and `Microphone / Input` device.
 3. Paste a Stream ID or VDO.Ninja URL, then go live.
@@ -45,19 +47,23 @@ For headless publishing, use `--audio-bitrate-kbps=128 --audio-channels=mono` (o
 
 Use the app's generated share link to preserve the selected channel mode in browser playback. Its `stereo` parameter configures the receiver; `ab=510` allows the receiver to accept the supported bitrate range, while the publisher sends at your selected bitrate. Older links may play stereo streams as mono.
 
-### Route a Windows audio interface to six channels
+### Route a Windows audio interface
 
 Select one **Microphone / Input** device. Shared Windows inputs use the channel count shown in Windows Sound settings. **ASIO** entries open the installed driver directly at its current rate and preferred buffer size. Listing the devices leaves them closed. To send only the interface, choose **Selected microphone/input** under **Audio Source**.
 
-1. Open **Show advanced settings → Audio encoding** and select **6 channels (experimental)**.
+**Changes on main after 0.2.71.** Choosing **No audio** clears the microphone in the Windows app. Selecting a device while audio is off changes the primary source to **Selected microphone/input**. Selecting an input alongside system or app audio still mixes the two.
+
+Mono and stereo now have one and two routing slots respectively. For a multichannel interface the default is input 1 for mono or inputs 1 and 2 for stereo. Check your routing before going live if you previously relied on all inputs being mixed. Maps are saved separately per device and channel mode. Existing six-channel maps are retained.
+
+1. Open **Show advanced settings → Audio encoding** and select the channel count.
 2. Open **Route inputs and check levels**. Each row sends one device input to one output. Select **None** for silence. You can use the same input on more than one row.
 3. In 0.2.71, the dialog opens the selected input for local preview automatically. Choose inputs by number or by the name supplied by the ASIO driver. Click **Stop preview** to release the device. Missing inputs stay silent.
-4. Check one input at a time using the six peak meters. Preview shows levels before stream gain and mute. If all selected ASIO inputs stay below −60 dB for three seconds, preview suggests checking the signal path.
+4. Check one input at a time using the preview meters. Preview shows levels before stream gain and mute. If all selected ASIO inputs stay below −60 dB for three seconds, preview suggests checking the signal path.
 5. Click **OK** to save this device's routing. Switching to stereo leaves the six-channel map saved. Game or system audio mixes separately. In 0.2.71, the six live meters under **Audio Sources** show the mixed output after gain, mute and limiting.
 
-For headless use, find the device ID with `--list-sources=audio-inputs`. Add `--audio-source=none --microphone-device="<device ID>" --audio-channels=6 --microphone-map=7,8,1,2,3,4` to your publishing command. This puts inputs 7 and 8 on the first two channels and inputs 1 through 4 on the remaining channels. The six comma-separated numbers each accept 0 through 256. Omitting the map keeps the original channel order.
+For headless use, find the device ID with `--list-sources=audio-inputs`. Add `--audio-source=none --microphone-device="<device ID>" --audio-channels=6 --microphone-map=7,8,1,2,3,4` to your publishing command. The explicit device enables microphone capture separately from app audio. Use one number per output, from 0 (silence) through 256. On main, use `--audio-channels=2 --microphone-map=7,8` for stereo or `--audio-channels=1 --microphone-map=3` for mono.
 
-ASIO input is experimental. It uses the [cwASIO](https://github.com/s13n/cwASIO/tree/a7f1080f3b38df6cd750ffc042f883a24d17ad5d) interface headers and supports little-endian 16-, 24- and 32-bit integer or 32-bit float inputs. Drivers registered for the computer or the current Windows user appear once per driver ID. A registered driver may be listed while its hardware is unplugged. If the meters stay dark, check the selected inputs in the driver's control panel. For example, ASIO4ALL can be listening to an unused Line In while Windows audio plays through Digital Output. When a running driver requests a reset or changes its rate or buffer size, Game Capture tries to reopen that same driver. Expect a brief audio interruption. If the driver stops delivering buffers without a reset, you’ll see a warning. Check the interface and restart capture if needed. An unavailable selected device stays off. The app does not substitute the default microphone.
+ASIO input is experimental. It uses the [cwASIO](https://github.com/s13n/cwASIO/tree/a7f1080f3b38df6cd750ffc042f883a24d17ad5d) interface headers and supports little-endian 16-, 24- and 32-bit integer or 32-bit float inputs. Drivers registered for the computer or the current Windows user appear once per driver ID. A registered driver may be listed while its hardware is unplugged. If the meters stay dark, check the selected inputs in the driver's control panel. For example, ASIO4ALL can be listening to an unused Line In while Windows audio plays through Digital Output. When a running driver requests a reset or changes its rate or buffer size, Game Capture tries to reopen that same driver. Expect a brief audio interruption. If the driver stops delivering buffers without a reset, you’ll see a warning. Check the interface and restart capture if needed. On main, an ASIO driver that fails to open at startup or after a reset is retried until capture stops. Sound can resume automatically when the interface returns. The app does not substitute the default microphone.
 
 **ASIO rate warning.** A driver can keep the meters moving while delivering too few audio samples. If preview or the live audio banner reports an unexpected rate, stop capture and close other apps using the interface. Set the buffer size and sample rate in the driver's control panel, then reopen preview and check the sound. The warning clears when the rate stabilizes. Game Capture leaves the driver's settings alone.
 
@@ -169,7 +175,7 @@ Browser transparency requires **Game Capture 0.2.68+** and **VDO.Ninja v31.5+**.
 
 ### Codec compatibility and performance
 
-If **Go Live** crashes with H.264 and Auto or NVIDIA, open **Show advanced settings** and change **Encoder** to **FFmpeg NVENC (Advanced)**. This uses the NVIDIA GPU through FFmpeg and bypasses the Windows Media Foundation encoder. Include your GPU model and driver version in the issue. Share logs and crash dumps privately.
+On main, H.264 Auto and NVIDIA use FFmpeg when selecting NVIDIA hardware to avoid the reported Media Foundation warm-up crash. Auto can try another encoder if NVENC fails. On 0.2.71, if **Go Live** crashes with H.264 and Auto or NVIDIA, open **Show advanced settings** and change **Encoder** to **FFmpeg NVENC (Advanced)**. Include your GPU model and driver version in the issue. Share logs and crash dumps privately.
 
 The OBS plugin v1.1.68 native receiver supports H.264 and VP9. HEVC/AV1 encoding availability does not imply that this receiver can play them. Hardware codec support depends on the GPU and driver; check the selected encoder and runtime log instead of assuming a hardware path is active.
 
@@ -193,7 +199,7 @@ These VDO.Ninja options are off by default. **Prefer newest frame** is also avai
 | Protect audio | Limit video resends and combine repeated keyframe requests when audio breaks up. Some video may take longer to recover. | `--protect-audio` |
 | Per-viewer quality | Switch a struggling direct H.264 viewer to 360p while others stay at full quality. With one viewer, this only activates under severe loss. Requires a stream above 360p and 2 Mbps. On Windows the extra encoder adjusts its bitrate as the connection changes. It uses extra CPU. | `--viewer-fallback` |
 | Adaptive bitrate | Let a compatible Windows H.264 encoder lower its target during sustained congestion across all high-quality viewers, then restore it gradually. | `--adaptive-bitrate` |
-| Video FEC | Send extra recovery packets to compatible H.264 viewers during light loss. Allow extra upload bandwidth. If a viewer asks for a missing recovery packet, Game Capture pauses new recovery packets for that viewer for five seconds. Retransmissions continue. See the [0.2.71 results](release-0.2.71-windows-validation.md). | `--video-fec` |
+| Video FEC | Send extra recovery packets to compatible H.264 viewers during light loss. Allow extra upload bandwidth. If a viewer asks for a missing recovery packet, Game Capture pauses new recovery packets for that viewer for five seconds. On main, a burst of retransmission requests can trigger the same pause. Retransmissions continue. Leave FEC off unless playback measurements on your link show a benefit. See the [0.2.71 results](release-0.2.71-windows-validation.md). | `--video-fec` |
 
 New streaming sessions default to **4,000 kbps video**. The encoder ceiling follows the selected target instead of allowing an extra 4,000 kbps. Saved bitrate choices and explicit CLI/API overrides are retained. This is a video encoding target, not a total upload cap: audio, transport headers, retransmissions and extra VDO.Ninja viewers add traffic. Independent Studio recording keeps its separate quality settings. Higher streaming bitrates remain in advanced settings.
 

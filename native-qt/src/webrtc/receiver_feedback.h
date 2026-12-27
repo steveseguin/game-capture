@@ -67,7 +67,12 @@ class ReceiverFeedback {
         shortPackets_ += packets;
         if (now - shortStartMs_ >= 125) {
             const bool heavy = shortRequests_ >= 5 && shortRequests_ * 100 >= shortPackets_ * 15;
-            if (heavy && previousHeavy_) surgeUntilMs_ = now + 350;
+            if (heavy && previousHeavy_) {
+                surgeUntilMs_ = now + 350;
+                // Do not add parity to a sustained burst while the slower
+                // receiver-report window still indicates light loss.
+                fecPausedUntilMs_ = now + 5000;
+            }
             previousHeavy_ = heavy;
             shortStartMs_ = now;
             shortPackets_ = shortRequests_ = 0;
@@ -104,6 +109,10 @@ class ReceiverFeedback {
         std::lock_guard lock(mutex_);
         ++requests_;
         ++shortRequests_;
+        // Protect isolated drops only. Several losses in one short window
+        // can exceed the single-XOR repair capacity and compete with retries.
+        if (sample_.fecActive && shortRequests_ >= 5 && shortRequests_ * 100 >= shortPackets_ * 4)
+            fecPausedUntilMs_ = mediaTime100ns() / 10000 + 5000;
         if (limit && bytes > repairBudget_) {
             ++limited_;
             return false;

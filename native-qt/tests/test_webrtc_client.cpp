@@ -1528,6 +1528,15 @@ void TestWebRtcClient::testVideoFecCoverage() {
     }
 
     QVERIFY(feedback->videoStats().fecActive);
+    auto burst = std::make_shared<ReceiverFeedback>();
+    burst->videoSent(12000, 10);
+    QTest::qSleep(1050);
+    burst->received(block);
+    burst->videoSent(12000, 10);
+    QVERIFY(burst->videoStats().fecActive);
+    for (int i = 0; i < 5; ++i) QVERIFY(burst->allowRepair(1200, false));
+    QVERIFY(!burst->videoStats().fecActive);
+    QCOMPARE(burst->videoStats().retransmissions, uint64_t(5));
     feedback->parityRequested();
     QVERIFY(!feedback->videoStats().fecActive);
     QVERIFY(feedback->allowRepair(1200, false));

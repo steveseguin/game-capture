@@ -275,7 +275,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
         bool firstRead = true;
         unsigned slowReads = 0;
         std::chrono::steady_clock::time_point retryDirectAt{};
-        auto retryDelay = std::chrono::seconds(5);
+        auto retryDelay = std::chrono::seconds(1);
         std::deque<std::chrono::steady_clock::time_point> bufferedReads;
         SpoutReadTiming readTiming;
         const std::string requestedSenderName = impl_->activeSenderName;
@@ -451,7 +451,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 if (cpuShare) spdlog::info("[SpoutCapture] Using DX11 staging readback");
                 firstRead = true;
                 retryDirectAt = {};
-                retryDelay = std::chrono::seconds(5);
+                retryDelay = std::chrono::seconds(1);
                 bufferedReads.clear();
                 slowReads = 0;
                 lastSenderFrame = -1;
@@ -512,13 +512,17 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 pictureTime = bufferedReads.front();
                 bufferedReads.pop_front();
             } else if (canBuffer) {
-                if (lastFreshFrame - readStart > capturePeriod / 3) slowReads += 2;
+                // A blocked texture can hold the sender as well. Switch on
+                // the first multi-frame stall, but recheck a transient startup
+                // stall quickly before backing off on a persistently slow GPU.
+                if (lastFreshFrame - readStart > capturePeriod * 2) slowReads = 6;
+                else if (lastFreshFrame - readStart > capturePeriod / 3) slowReads += 2;
                 else if (slowReads) --slowReads;
                 if (slowReads >= 6) {
                     // Recover from transient stalls, but back off on devices
                     // that cannot sustain direct reads at this resolution.
                     if (lastFreshFrame - retryDirectAt > std::chrono::minutes(1))
-                        retryDelay = std::chrono::seconds(5);
+                        retryDelay = std::chrono::seconds(1);
                     retryDirectAt = lastFreshFrame + retryDelay;
                     retryDelay = std::min(retryDelay * 2, std::chrono::seconds(60));
                 }

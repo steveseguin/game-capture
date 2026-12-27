@@ -261,7 +261,7 @@ int main(int argc, char *argv[]) {
     std::array<uint8_t, 3> alphaBackgroundColor = {0, 255, 0};
     bool includeMicrophone = false;
     std::string microphoneDeviceId;
-    std::optional<versus::audio::InputMap> microphoneMap;
+    std::optional<std::string> microphoneMapText;
 #ifdef __linux__
     std::string communicationsOutputDeviceId;
     uint32_t audioProcessId = 0;
@@ -530,11 +530,7 @@ int main(int argc, char *argv[]) {
         } else if (arg == "--include-microphone" || arg == "--include-mic") {
             includeMicrophone = true;
         } else if (arg.starts_with("--microphone-map=")) {
-            microphoneMap = versus::audio::parseInputMap(arg.substr(17));
-            if (!microphoneMap) {
-                std::fputs("Use --microphone-map=1,2,3,4,5,6 with six inputs from 1 to 256 or 0 for silence.\n", stderr);
-                return 2;
-            }
+            microphoneMapText = arg.substr(17);
 #ifdef __linux__
         } else if (arg.starts_with("--communications-output-device=")) {
             communicationsOutputDeviceId = arg.substr(std::string("--communications-output-device=").size());
@@ -1120,9 +1116,11 @@ int main(int argc, char *argv[]) {
     }
     core.setVideoSourceMode(videoSourceMode);
     core.setIncludeMicrophone(includeMicrophone);
-    if (microphoneMap && (!headless || audioChannels != 6 || microphoneDeviceId == "none" ||
+    const auto microphoneMap = microphoneMapText
+        ? versus::audio::parseInputMap(*microphoneMapText, audioChannels) : std::nullopt;
+    if (microphoneMapText && (!microphoneMap || !headless || microphoneDeviceId == "none" ||
         (!includeMicrophone && audioSourceMode != versus::app::AudioSourceMode::DefaultMicrophone))) {
-        spdlog::error("--microphone-map requires --headless, --audio-channels=6 and an enabled microphone/input");
+        spdlog::error("--microphone-map requires --headless, an enabled input and one value (0-256) per output channel");
         return 2;
     }
     core.setMicrophoneDeviceId(microphoneDeviceId, microphoneMap);

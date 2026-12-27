@@ -1204,6 +1204,11 @@ void MainWindow::loadPersistedSettings() {
                 audioSourceSelect_->currentData().toString();
         }
     }
+#ifdef _WIN32
+    // Preserve an older mic-only configuration, but show its real source.
+    if (includeMicrophoneCheck_->isChecked() && audioSourceSelect_->currentData() == "none")
+        restoreComboByData(audioSourceSelect_, QString("default-microphone"));
+#endif
     const bool microphoneSelected = includeMicrophoneCheck_->isChecked() || audioSourceSelect_->currentData().toString() == "default-microphone";
     refreshMicrophoneDevices(microphoneSelected ? settings.value("audio/microphoneDeviceId", "").toString() : QString("none"));
     microphoneMuteButton_->setChecked(settings.value("audio/microphoneMuted", false).toBool());
@@ -1812,21 +1817,18 @@ void MainWindow::setupUI() {
                     }
                 }
             }
-            if ((sourceMode == "spout"
+            if ((sourceMode == "spout" || sourceMode == "camera"
 #ifdef __APPLE__
-             || sourceMode == "syphon"
+                 || sourceMode == "syphon"
 #endif
-            ) && audioMode == "selected-window") {
-                const int noAudioIndex = audioSourceSelect_->findData("none");
-                if (noAudioIndex >= 0) {
-                    audioSourceSelect_->setCurrentIndex(noAudioIndex);
-                }
-            } else if (sourceMode == "camera" &&
-                       (audioMode == "selected-window" || audioMode == "none")) {
-                const int microphoneIndex = audioSourceSelect_->findData("none");
-                if (microphoneIndex >= 0) {
-                    audioSourceSelect_->setCurrentIndex(microphoneIndex);
-                }
+                ) && audioMode == "selected-window") {
+                QString replacement = "none";
+#ifdef _WIN32
+                if (includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked())
+                    replacement = "default-microphone";
+#endif
+                const int index = audioSourceSelect_->findData(replacement);
+                if (index >= 0) audioSourceSelect_->setCurrentIndex(index);
             }
         }
         if (isLive_ && chunkcastSelected() && !publishedWithAudio_)
@@ -2428,7 +2430,11 @@ void MainWindow::setupUI() {
     audioChannelsSelect_->addItem("Mono (1 channel)", 1);
     audioChannelsSelect_->addItem("6 channels (experimental)", 6);
     audioChannelsSelect_->setToolTip(
+#ifdef _WIN32
+        "Device input defaults to 1 and 2 for stereo or 1 for mono. Use Route inputs to choose other channels. "
+#else
         "Stereo preserves left/right separation. Mono combines both channels. "
+#endif
         "Six-channel mode defaults to the first six device channels. Missing channels are silent. "
         "Compatible viewers receive six channels; other viewers receive a stereo mix. Changes apply on the next stream.");
     installComboWheelGuard(audioChannelsSelect_);
@@ -2436,7 +2442,7 @@ void MainWindow::setupUI() {
 #ifdef _WIN32
     inputRoutingButton_ = new QPushButton("Route inputs and check levels...", this);
     inputRoutingButton_->setObjectName("inputRoutingButton");
-    inputRoutingButton_->setToolTip("Select a microphone or ASIO interface above, then map its inputs to six channels.");
+    inputRoutingButton_->setToolTip("Select a microphone or ASIO interface above, then map its inputs to the selected output channels.");
     audioEncodingForm->addRow(inputRoutingButton_);
     connect(inputRoutingButton_, &QPushButton::clicked, this, &MainWindow::editInputRouting);
 #endif
@@ -2459,6 +2465,10 @@ void MainWindow::setupUI() {
     connect(microphoneDeviceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
         const bool enabled = microphoneDeviceSelect_->currentData().toString() != "none";
         includeMicrophoneCheck_->setChecked(enabled);
+#ifdef _WIN32
+        if (enabled && audioSourceSelect_->currentData() == "none")
+            audioSourceSelect_->setCurrentIndex(audioSourceSelect_->findData("default-microphone"));
+#endif
         if (!enabled && audioSourceSelect_->currentData().toString() == "default-microphone")
             audioSourceSelect_->setCurrentIndex(audioSourceSelect_->findData("none"));
         microphoneMuteButton_->setEnabled(enabled);
@@ -2467,6 +2477,14 @@ void MainWindow::setupUI() {
         savePersistedSettings();
     });
     connect(audioSourceSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this]() {
+#ifdef _WIN32
+        if (loadingPersistedSettings_) return;
+        if (audioSourceSelect_->currentData() == "none") {
+            microphoneDeviceSelect_->setCurrentIndex(microphoneDeviceSelect_->findData("none"));
+            includeMicrophoneCheck_->setChecked(false);
+            return;
+        }
+#endif
         if (audioSourceSelect_->currentData().toString() == "default-microphone" &&
             microphoneDeviceSelect_->currentData().toString() == "none")
             microphoneDeviceSelect_->setCurrentIndex(microphoneDeviceSelect_->findData(QString()));
@@ -3520,6 +3538,11 @@ void MainWindow::refreshAudioApplications() {
 }
 #endif
 
+// Keep the original six-slot keys so existing routes survive upgrades.
+static QString inputRouteKey(const QString &id, int channels) {
+    return channels == 6 ? id : QString("channels:%1:").arg(channels) + id;
+}
+
 void MainWindow::refreshMicrophoneDevices(const QString &preferredDeviceId) {
     if (!microphoneDeviceSelect_) {
         return;
@@ -4233,7 +4256,11 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         const QString audioSourceValue = audioSourceSelect_
             ? audioSourceSelect_->currentData().toString()
             : QString("selected-window");
-        const bool includeMicrophone = includeMicrophoneCheck_ ? includeMicrophoneCheck_->isChecked() : false;
+        const bool includeMicrophone =
+#ifdef _WIN32
+            audioSourceValue != "none" &&
+#endif
+            includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked();
 #ifdef __linux__
         const QString communicationsOutputDeviceId = communicationsOutputSelect_->currentData().toString();
         if (audioSourceValue == "communications-output" && communicationsOutputDeviceId.isEmpty()) {
@@ -4246,7 +4273,6 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         const QString microphoneDeviceId = microphoneDeviceSelect_
             ? microphoneDeviceSelect_->currentData().toString()
             : QString();
-        const auto microphoneMap = audio::parseInputMap(inputRoutes_.value(microphoneDeviceId).toString().toStdString());
         const float primaryAudioGain =
             static_cast<float>(primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100) / 100.0f;
         const float microphoneAudioGain =
@@ -4254,6 +4280,8 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         const bool audioLimiterEnabled = audioLimiterCheck_ ? audioLimiterCheck_->isChecked() : true;
         const int audioBitrateKbps = audioBitrateSpin_ ? audioBitrateSpin_->value() : versus::defaults::AudioBitrateKbps;
         const int audioChannels = !chunkcastSelected() && audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
+        const auto microphoneMap = audio::parseInputMap(
+            inputRoutes_.value(inputRouteKey(microphoneDeviceId, audioChannels)).toString().toStdString(), audioChannels);
         const bool externalOutput = outputSelect_->currentData().toString() != "vdo";
 #ifdef __APPLE__
         if (!externalOutput && config.codec == versus::video::VideoCodec::H265 && encoderMode == "software") {
@@ -5207,7 +5235,10 @@ void MainWindow::editInputRouting() {
     const QString id = microphoneDeviceSelect_->currentData().toString();
     if (id == "none" || !audioChannelsSelect_->isEnabled()) return;
     QDialog panel(this);
-    panel.setWindowTitle("Six-channel input routing");
+    const int outputs = audioChannelsSelect_->currentData().toInt();
+    const auto key = inputRouteKey(id, outputs);
+    panel.setWindowTitle(outputs == 6 ? "Six-channel input routing" :
+                         outputs == 2 ? "Stereo input routing" : "Mono input routing");
     auto *grid = new QGridLayout(&panel);
     auto *name = new QLabel(microphoneDeviceSelect_->currentText(), &panel);
     name->setTextFormat(Qt::PlainText);
@@ -5217,9 +5248,9 @@ void MainWindow::editInputRouting() {
     grid->addWidget(new QLabel("Device input"), 1, 1);
     grid->addWidget(new QLabel("Input level"), 1, 2);
     grid->setColumnMinimumWidth(2, 160);
-    const auto map = audio::parseInputMap(inputRoutes_.value(id).toString().toStdString());
-    std::array<QComboBox *, 6> inputs{};
-    std::array<QProgressBar *, 6> levels{};
+    const auto map = audio::parseInputMap(inputRoutes_.value(key).toString().toStdString(), outputs);
+    std::vector<QComboBox *> inputs(outputs);
+    std::vector<QProgressBar *> levels(outputs);
     const bool asio = id.startsWith("asio:");
     auto populate = [&](QComboBox *input, int selected, const audio::CaptureResult *format) {
         const QSignalBlocker block(input);
@@ -5238,7 +5269,7 @@ void MainWindow::editInputRouting() {
         if (selected > count) input->addItem(tr("%1 - Unavailable").arg(selected), selected);
         input->setCurrentIndex(input->findData(selected));
     };
-    for (int i = 0; i < 6; ++i) {
+    for (int i = 0; i < outputs; ++i) {
         auto *input = inputs[i] = new QComboBox(&panel);
         input->setObjectName(QString("inputSlot%1").arg(i + 1));
         input->setAccessibleName(tr("Input for output %1").arg(i + 1));
@@ -5310,7 +5341,7 @@ void MainWindow::editInputRouting() {
                 } else {
                     waiting = true;
                     status->setText(state == audio::InputState::Reopening
-                        ? tr("ASIO reset. Reopening the selected input…")
+                        ? tr("ASIO input unavailable. Retrying the selected interface.")
                         : tr("ASIO stopped sending audio. Check the interface and its clock."));
                 }
                 pending.reset();
@@ -5361,12 +5392,15 @@ void MainWindow::editInputRouting() {
         const auto result = id.isEmpty()
             ? monitor.StartDefaultEndpointStreamCapture(audio::DefaultAudioEndpoint::MultimediaInput, observe)
             : monitor.StartInputDeviceStreamCapture(id.toStdString(), observe, report);
-        if (!result.success) {
+        if (result.pending) {
+            waiting = true;
+            status->setText(tr("ASIO input unavailable. Retrying the selected interface."));
+        } else if (!result.success) {
             preview->setChecked(false);
             status->setText(QString::fromStdString(result.error));
             return;
         }
-        applyFormat(result);
+        if (result.success) applyFormat(result);
         preview->setText("Stop preview");
         refresh.start(80);
     });
@@ -5378,7 +5412,7 @@ void MainWindow::editInputRouting() {
     if (result != QDialog::Accepted) return;
     QStringList selected;
     for (const auto *input : inputs) selected << input->currentData().toString();
-    inputRoutes_.insert(id, selected.join(','));
+    inputRoutes_.insert(key, selected.join(','));
     savePersistedSettings();
 }
 
@@ -5388,9 +5422,9 @@ void MainWindow::updateAudioEncodingControls() {
     const bool vdo = protocol == "vdo", aac = protocol == "srt" || protocol == "udp" || protocol == "rist" || protocol == "rtmp" || protocol.startsWith("rtsp");
     const bool multichannel = audioChannelsSelect_->currentData().toInt() == 6;
     if (inputRoutingButton_) {
-        setFormRowVisible(audioEncodingForm_, inputRoutingButton_, multichannel && protocol != "chunkcast");
-        inputRoutingButton_->setEnabled(audioChannelsSelect_->isEnabled() &&
-            microphoneDeviceSelect_->currentData().toString() != "none");
+        const bool hasInput = microphoneDeviceSelect_->currentData().toString() != "none";
+        setFormRowVisible(audioEncodingForm_, inputRoutingButton_, (multichannel || hasInput) && protocol != "chunkcast");
+        inputRoutingButton_->setEnabled(audioChannelsSelect_->isEnabled() && hasInput);
     }
     // Six-channel mode is Opus only: grey out PCM like RED, and fall back to Opus
     // if PCM was selected. The index change re-enters this slot with the new state.

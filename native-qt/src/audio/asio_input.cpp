@@ -253,33 +253,40 @@ CaptureResult startAsioInput(const std::string &id, WindowAudioCaptureCore::Stre
         bool reported = false;
         try {
             // Recreate the same driver only after its old buffers, COM instance
-            // and callbacks have been released on this apartment. A reset loop
-            // must not spin forever or hold up a user-initiated stop.
+            // and callbacks have been released on this apartment. Keep retrying
+            // while selected, with a bounded, interruptible delay even if the
+            // interface is missing at Go Live or keeps resetting immediately.
             unsigned retries = 0;
+            bool reopening = false;
             while (capturing || !reported) {
                 if (reported) {
-                    if (retries == 0 && status) status(InputState::Reopening, {});
-                    if (retries >= 6) {
-                        if (status) status(InputState::Failed, {});
-                        break;
-                    }
+                    if (!reopening && status) status(InputState::Reopening, {});
+                    reopening = true;
                     // The old driver is already gone. Only back off if the
                     // immediate attempt failed or the device keeps resetting.
-                    const unsigned ticks = retries ? (5u << (retries - 1)) : 0;
-                    for (unsigned i = 0; capturing && i < ticks; ++i)
-                        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    using namespace std::chrono;
+                    const auto delay = milliseconds(retries ? (100u << (retries - 1)) : 0);
+                    const auto deadline = steady_clock::now() + delay;
+                    while (capturing && steady_clock::now() < deadline)
+                        std::this_thread::sleep_until(std::min(deadline, steady_clock::now() + milliseconds(20)));
                     if (!capturing) break;
-                    ++retries;
+                    if (retries < 6) ++retries; // cap backoff at 1.6 seconds
                 }
                 Input input;
                 const auto error = input.open(clsid);
                 if (!error.empty()) {
                     if (!reported) {
-                        capturing = false;
-                        started.set_value({.error = error});
-                        break;
+                        if (!status) {
+                            capturing = false;
+                            started.set_value({.error = error});
+                            break;
+                        }
+                        started.set_value({.error = error, .pending = true});
+                        reported = true;
+                        continue;
                     }
-                    spdlog::warn("[Audio] ASIO reopen attempt {} failed: {}", retries, error);
+                    if (retries < 6)
+                        spdlog::warn("[Audio] ASIO reopen attempt {} failed: {}", retries, error);
                     continue;
                 }
                 if (!reported) {
@@ -288,6 +295,7 @@ CaptureResult startAsioInput(const std::string &id, WindowAudioCaptureCore::Stre
                 } else if (capturing && status) {
                     status(InputState::Reopened, input.format());
                 }
+                reopening = false;
                 const auto opened = std::chrono::steady_clock::now();
                 input.deliver(capturing, callback, status);
                 if (!input.invalidated) break;
@@ -310,7 +318,7 @@ CaptureResult startAsioInput(const std::string &id, WindowAudioCaptureCore::Stre
         CoUninitialize();
     });
     auto opened = result.get();
-    if (!opened.success) worker.join();
+    if (!opened.success && !opened.pending) worker.join();
     return opened;
 }
 } // namespace versus::audio

@@ -375,6 +375,7 @@ if(WIN32)
         runtimeobject
         mf
         mfplat
+        strmiids
         mfreadwrite
         mfuuid
     )
@@ -515,7 +516,7 @@ if(VERSUS_BUILD_TESTS)
     if(WIN32)
         target_link_libraries(versus-lib PUBLIC
             ole32 crypt32 oleaut32 uuid user32 gdi32 shlwapi winmm dwmapi d3d11 dxgi winhttp
-            dbghelp runtimeobject mf mfplat mfreadwrite mfuuid
+            dbghelp runtimeobject mf mfplat mfreadwrite mfuuid strmiids
         )
     endif()
     if(WIN32 AND VERSUS_USE_NVENC)

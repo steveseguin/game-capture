@@ -3225,9 +3225,16 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
                                      const char *role) {
         // Gate the microphone before either primary or additional routing, so
         // live mute also covers fallback-to-primary without muting game audio.
-        const auto map = audioOutputChannels_.load() == 6 ? lifecycleState.microphoneMap : std::nullopt;
-        const auto gatedCallback = [this, callback, map](audio::StreamChunk &&chunk) {
-            if (map) audio::routeInputChannels(chunk, *map);
+        const auto outputs = audioOutputChannels_.load();
+        const auto map = lifecycleState.microphoneMap;
+        const auto gatedCallback = [this, callback, map, outputs](audio::StreamChunk &&chunk) {
+            if (map) audio::routeInputChannels(chunk, *map, outputs);
+#ifdef _WIN32
+            // Never fold unrelated interface inputs (including loopback) into
+            // a microphone feed. Keep single-channel mics centered by default.
+            else if (outputs < 6 && chunk.channels > outputs)
+                audio::routeInputChannels(chunk, {1, 2}, outputs);
+#endif
             if (microphoneMuted_.load(std::memory_order_relaxed))
                 std::fill(chunk.samples.begin(), chunk.samples.end(), 0.0f);
             callback(std::move(chunk));
@@ -3235,14 +3242,16 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         const std::string requestedLabel = resolveMicrophoneLabel();
         audio::CaptureResult micResult;
         if (!microphoneDeviceId.empty()) {
-            auto onStatus = [map, setActiveMicrophoneSource, reportInputWarning](
+            auto onStatus = [map, requestedLabel, setActiveMicrophoneSource, reportInputWarning](
                                 audio::InputState state, const audio::CaptureResult &format) {
                 std::string message;
                 switch (state) {
                     case audio::InputState::Reopening:
-                        message = "ASIO reset. Reopening the selected input.";
+                        setActiveMicrophoneSource("none");
+                        message = "ASIO input unavailable. Retrying the selected interface.";
                         break;
                     case audio::InputState::Reopened:
+                        setActiveMicrophoneSource(requestedLabel);
                         message = "ASIO reopened at " + std::to_string(format.sampleRate) + " Hz with " +
                                   std::to_string(format.channels) + " inputs.";
                         if (map && *std::max_element(map->begin(), map->end()) > format.channels)
@@ -3282,6 +3291,10 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
             };
             micResult = microphoneAudioCapture_.StartInputDeviceStreamCapture(
                 microphoneDeviceId, gatedCallback, std::move(onStatus));
+            if (micResult.pending) {
+                spdlog::warn("[Audio] {} ASIO input unavailable, retrying: {}", role, micResult.error);
+                return true;
+            }
             if (!micResult.success) {
                 spdlog::warn("[Audio] {} microphone capture device='{}' failed: {}; selected input remains off",
                              role,
@@ -9113,13 +9126,13 @@ void VersusApp::startEncodeThread() {
         video::CaptureClock videoClock;
 #endif
 #ifdef _WIN32
-        // Spout often fills both capture slots while the encoder starts.
-        // Follow the sender phase so this delay does not persist for the session.
-        const bool followSpout = sourceMode == VideoSourceMode::Spout;
+        // Both device sources can fill the queue during encoder startup.
+        // Follow their capture phase so an old frame does not stay queued.
+        const bool followDevice = sourceMode == VideoSourceMode::Spout || sourceMode == VideoSourceMode::Camera;
         std::unique_ptr<void, decltype(&CloseHandle)> freshEvent(
-            followSpout ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr, &CloseHandle);
+            followDevice ? CreateEventW(nullptr, FALSE, FALSE, nullptr) : nullptr, &CloseHandle);
 #else
-        constexpr bool followSpout = false;
+        constexpr bool followDevice = false;
 #endif
         using Clock = std::chrono::steady_clock;
         video::detail::FrameWaiter frameWaiter;
@@ -9136,7 +9149,7 @@ void VersusApp::startEncodeThread() {
             std::shared_ptr<const video::CapturedFrame> frame;
             bool freshCapture = false;
             frameWaiter.waitUntil(scheduledFrameDue);
-            const bool directSpout = followSpout && !externalOutput_.load();
+            const bool directDevice = followDevice && !externalOutput_.load();
             {
                 std::unique_lock<std::mutex> lock(encodeNotifyMutex_);
                 // Independent capture/output clocks can straddle a compositor
@@ -9148,7 +9161,7 @@ void VersusApp::startEncodeThread() {
                     // but keep the original phase limit and slow-source timing.
                     const auto grace = std::min<std::chrono::nanoseconds>(
                         frameInterval / 4, std::chrono::milliseconds(4));
-                    const auto waitBudget = directSpout && freshStreak >= 3
+                    const auto waitBudget = directDevice && freshStreak >= 3
                         ? std::min<std::chrono::nanoseconds>(frameInterval * 2 / 5, std::chrono::milliseconds(7))
                         : grace;
                     const auto graceDeadline = scheduledFrameDue + waitBudget;
@@ -9174,7 +9187,7 @@ void VersusApp::startEncodeThread() {
                     // capture arrives. A timeout must not shift the clock:
                     // paused sources still need full-rate cached output.
                     if (encodeFrameReady_ && encodeThreadRunning_.load()) {
-                        scheduledFrameDue = directSpout ? std::min(Clock::now(), scheduledFrameDue + grace)
+                        scheduledFrameDue = directDevice ? std::min(Clock::now(), scheduledFrameDue + grace)
                                                         : Clock::now();
                     }
                 }
@@ -9193,11 +9206,11 @@ void VersusApp::startEncodeThread() {
                     const auto now = outputFrameTimestamp100ns(Clock::now());
                     const auto interval100ns = frameInterval.count() / 100;
                     const bool lowDelay = mode == FrameQueueMode::LowDelay ||
-                                          (mode == FrameQueueMode::Normal && directSpout);
+                                          (mode == FrameQueueMode::Normal && directDevice);
                     // After a repeated slot, a stalled read can leave a full
-                    // interval of Spout backlog. Retire it only when the next
+                    // interval of device backlog. Retire it only when the next
                     // picture is already available.
-                    const auto maxAge = directSpout ? interval100ns : interval100ns * 3 / 2;
+                    const auto maxAge = directDevice ? interval100ns : interval100ns * 3 / 2;
                     if (lowDelay && pendingVideoFrames_.size() > 1 &&
                         now - pendingVideoFrames_.front()->published100ns > maxAge) {
                         pendingVideoFrames_.pop_front();
@@ -9213,9 +9226,9 @@ void VersusApp::startEncodeThread() {
                         // Move the next slot toward a regularly arriving source
                         // in small steps. Keep current PTS and cached repeats on
                         // their existing clock, including after encoder stalls.
-                        // Spout publishes on a paced thread. Leave 100 us of
+                        // Device frames arrive on a paced thread. Leave 100 us of
                         // slack and absorb isolated jitter in the grace wait.
-                        const int64_t margin = directSpout ? 1000 : lowDelay ? interval100ns / 3 : 40000;
+                        const int64_t margin = directDevice ? 1000 : lowDelay ? interval100ns / 3 : 40000;
                         if ((lowDelay || mode == FrameQueueMode::LatestOnly) &&
                             age > margin && age < interval100ns * (lowDelay ? 2 : 1)) {
                             earlyFrames = std::min(earlyFrames + 1, 3);

@@ -70,6 +70,25 @@ class TestAudioFormatConverter : public QObject {
     void testStreamingResamplingIsIndependentOfChunkBoundaries();
     void testStreamingResamplingIsIndependentOfChunkBoundaries_data();
     void testSixChannelsPreserveIdentityAcrossChunks();
+    void testSmallInputMaps() {
+        using namespace versus::audio;
+        QVERIFY(!parseInputMap("2,1", 1));
+        QVERIFY(!parseInputMap("1", 2));
+        QVERIFY(!parseInputMap("1,257", 2));
+        QVERIFY(!parseInputMap("1,2,3", 3));
+        const StreamChunk original{{.1f,.2f,.3f,.4f,.5f,.6f,.7f,.8f}, 48000, 4};
+        auto stereo = original;
+        routeInputChannels(stereo, parseInputMap("4,2", 2).value(), 2);
+        QCOMPARE(stereo.channels, 2u);
+        QCOMPARE(stereo.samples, std::vector<float>({.4f,.2f,.8f,.6f}));
+        auto mono = original;
+        routeInputChannels(mono, parseInputMap("3", 1).value(), 1);
+        QCOMPARE(mono.channels, 1u);
+        QCOMPARE(normalizeAudioForOpus(mono, nullptr, 2), std::vector<float>({.3f,.3f,.7f,.7f}));
+        auto silent = original;
+        routeInputChannels(silent, parseInputMap("5,0", 2).value(), 2);
+        QCOMPARE(silent.samples, std::vector<float>(4, 0.f));
+    }
     void testRouteInterfaceInputs() {
         using namespace versus::audio;
         const auto map = parseInputMap("8,7,0,2,2,1");

@@ -1497,7 +1497,8 @@ class VideoEncoder::Impl {
         lastEncodeFailureKind_.store(EncodeFailureKind::None, std::memory_order_relaxed);
         activeCodec_.store(VideoCodec::H264, std::memory_order_relaxed);
 
-        // Use the vendor FFmpeg pipeline for explicit Intel/AMD selection.
+        // Explicit hardware requests use the vendor FFmpeg pipeline. NVIDIA's
+        // async H.264 MFT can crash after warm-up shutdown, even after drain.
         // The generic Windows H.264 MFT is not proof of a vendor encoder;
         // AMD AMF is exposed by FFmpeg even when no AMD MFT is registered.
         const bool requireExternalFfmpeg =
@@ -1549,6 +1550,7 @@ class VideoEncoder::Impl {
         mfStarted_ = true;
 
         const auto candidates = orderedEncoderCandidates();
+        bool autoNvencAttempted = false;
         bool autoAmfAttempted = false;
         const auto tryAutoAmf = [&]() {
             if (autoAmfAttempted) return false;
@@ -1568,6 +1570,15 @@ class VideoEncoder::Impl {
             // AMD drivers can provide AMF without registering a hardware MFT.
             // Preserve working MFTs, but try AMF before spending CPU in software.
             if (!candidate.hardware && tryAutoAmf()) return true;
+            // Keep Auto's adapter order, replacing NVIDIA before ActivateObject.
+            // Failure must continue to other vendors/software, never the unsafe MFT.
+            if (matchesPreferredHardware(candidate.name, HardwareEncoder::NVENC)) {
+                if (!autoNvencAttempted && !config_.explicitEncoderSelection) {
+                    autoNvencAttempted = true;
+                    if (initializeAutoVendor(HardwareEncoder::NVENC)) return true;
+                }
+                continue;
+            }
             resetCurrentTransform();
             shutdownCurrentActivation();
             spdlog::info("[VideoEncoder] Trying {} encoder: {}",
@@ -1717,18 +1728,22 @@ class VideoEncoder::Impl {
             }
         }
         if (!hasAmd) return false;
+        return initializeAutoVendor(HardwareEncoder::AMF);
+    }
 
+    bool initializeAutoVendor(HardwareEncoder vendor) {
         resetCurrentTransform();
         shutdownCurrentActivation();
         const auto previousHardware = config_.preferredHardware;
-        config_.preferredHardware = HardwareEncoder::AMF;
-        spdlog::info("[VideoEncoder] Auto: no usable hardware MFT; trying AMD AMF before software");
+        config_.preferredHardware = vendor;
+        const char *name = vendor == HardwareEncoder::NVENC ? "NVIDIA NVENC" : "AMD AMF";
+        spdlog::info("[VideoEncoder] Auto: trying FFmpeg {}", name);
         if (initializeExternalFfmpegNvenc()) {
             initialized_ = true;
             usingHardware_ = externalUsingHardware_;
             setActiveEncoderName(externalEncoderName_);
             activeCodec_.store(config_.codec, std::memory_order_relaxed);
-            // Retain AMD in the backend configuration through the fresh-process
+            // Retain the vendor in the backend configuration through the fresh-process
             // reset, bitrate changes and restarts. The public request stays Auto.
             if (runWarmupProbeAndPrepareLivePipeline()) {
                 frameCount_ = 0;
@@ -1741,7 +1756,7 @@ class VideoEncoder::Impl {
         usingHardware_ = false;
         setActiveEncoderName("");
         config_.preferredHardware = previousHardware;
-        spdlog::warn("[VideoEncoder] AMD AMF unavailable or unhealthy; Auto will continue with software");
+        spdlog::warn("[VideoEncoder] {} unavailable or unhealthy; continuing Auto selection", name);
         return false;
     }
 
@@ -5256,6 +5271,12 @@ bool VideoEncoder::initialize(const EncoderConfig &config, const CapturedFrame *
     ++configurationRevision_;
     config_ = config;
     requestedConfig_ = config;
+#if defined(_WIN32) && !defined(VERSUS_HAS_FFMPEG)
+    // Bypass the crashing NVIDIA MFT even for explicit H.264. Mark this
+    // attempt so a failed FFmpeg probe is not retried as an MFT fallback.
+    if (config_.explicitEncoderSelection && config_.preferredHardware == HardwareEncoder::NVENC &&
+        config_.codec == VideoCodec::H264) config_.forceFfmpegNvenc = true;
+#endif
     fallbackReason_.clear();
     if (config.packedAlpha && (config.codec != VideoCodec::H264 || config.enableAlpha ||
         config.width < 2 || config.height < 2 || config.width > 1920 || config.height > 1080 ||
@@ -5328,7 +5349,7 @@ bool VideoEncoder::initialize(const EncoderConfig &config, const CapturedFrame *
 
     const EncoderConfig requestedConfig = config;
     if (detail::shouldRetryH264NvencWithFfmpeg(
-            requestedConfig,
+            config_,
             impl_->activeEncoderName(),
             initialized_ && impl_->isHardwareEncoder())) {
         const std::string mediaFoundationEncoder = impl_->activeEncoderName();

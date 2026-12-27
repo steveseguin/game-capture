@@ -94,11 +94,12 @@ bool convertInterleavedAudioToFloat(const uint8_t *data,
     return true;
 }
 
-std::optional<InputMap> parseInputMap(std::string_view value) {
+std::optional<InputMap> parseInputMap(std::string_view value, uint32_t outputs) {
+    if (outputs != 1 && outputs != 2 && outputs != 6) return std::nullopt;
     InputMap map{};
-    for (size_t i = 0; i < map.size(); ++i) {
+    for (size_t i = 0; i < outputs; ++i) {
         const size_t end = value.find(',');
-        if ((i + 1 == map.size()) != (end == std::string_view::npos)) return std::nullopt;
+        if ((i + 1 == outputs) != (end == std::string_view::npos)) return std::nullopt;
         const auto token = value.substr(0, end);
         if (token.empty()) return std::nullopt;
         const auto result = std::from_chars(token.data(), token.data() + token.size(), map[i]);
@@ -109,16 +110,16 @@ std::optional<InputMap> parseInputMap(std::string_view value) {
     return map;
 }
 
-void routeInputChannels(StreamChunk &chunk, const InputMap &map) {
-    if (chunk.channels == 0) return;
+void routeInputChannels(StreamChunk &chunk, const InputMap &map, uint32_t outputs) {
+    if (chunk.channels == 0 || (outputs != 1 && outputs != 2 && outputs != 6)) return;
     const size_t frames = chunk.samples.size() / chunk.channels;
-    std::vector<float> routed(frames * map.size());
-    for (size_t ch = 0; ch < map.size(); ++ch) {
+    std::vector<float> routed(frames * outputs);
+    for (size_t ch = 0; ch < outputs; ++ch) {
         if (!map[ch] || map[ch] > chunk.channels) continue;
         for (size_t i = 0; i < frames; ++i)
-            routed[i * map.size() + ch] = sanitizeFloat(chunk.samples[i * chunk.channels + map[ch] - 1]);
+            routed[i * outputs + ch] = sanitizeFloat(chunk.samples[i * chunk.channels + map[ch] - 1]);
     }
-    chunk.channels = uint32_t(map.size());
+    chunk.channels = uint32_t(outputs);
     chunk.samples.swap(routed);
 }
 

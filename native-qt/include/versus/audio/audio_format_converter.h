@@ -31,8 +31,8 @@ bool convertInterleavedAudioToFloat(const uint8_t *data,
 
 // Six output slots, one-based device inputs. Zero explicitly mutes a slot.
 using InputMap = std::array<uint32_t, 6>;
-std::optional<InputMap> parseInputMap(std::string_view value);
-void routeInputChannels(StreamChunk &chunk, const InputMap &map);
+std::optional<InputMap> parseInputMap(std::string_view value, uint32_t outputs = 6);
+void routeInputChannels(StreamChunk &chunk, const InputMap &map, uint32_t outputs = 6);
 
 // One state per capture stream. Retains interpolation phase across packet boundaries.
 struct AudioResamplerState {
