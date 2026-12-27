@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] [--cpu-viewer] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss | --fec-loss=tail|media|parity | --burst-loss=PACKETS [--withhold-ms=380]] [--viewer-buffer-ms=800] [--bitrate-kbps=12000] [--video-pacing]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] [--cpu-viewer] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss | --fec-loss=tail|media|parity [--fec-drops=12] | --burst-loss=PACKETS [--withhold-ms=380]] [--viewer-buffer-ms=800] [--bitrate-kbps=12000] [--video-pacing]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -36,6 +36,9 @@ function integerOption(name, fallback, min, max) {
   assert(/^\d+$/.test(value) && +value >= min && +value <= max, 'Invalid --' + name);
   return +value;
 }
+const fecDrops = integerOption('fec-drops', 12, 1, 500);
+assert(!process.argv.some(s => s.startsWith('--fec-drops=')) || ['media','parity'].includes(fecLoss),
+  'Use --fec-drops with --fec-loss=media or --fec-loss=parity');
 const burstPackets = integerOption('burst-loss', 0, 1, 100);
 const withholdMs = integerOption('withhold-ms', 0, 0, 1000);
 const bitrate = integerOption('bitrate-kbps', 12000, 250, 100000);
@@ -83,7 +86,7 @@ async function run(browser, index, source, renderer) {
   const interval = fecTail ? 145 : fecLoss ? 100 : 3000;
   const relay = lossModes > 0 && require('./udp-loss-relay').create(delayedNack
     ? {probeSsrc:2222222, feedbackDelay:450, interval:1500}
-    : {probeSsrc:2222222, pathDelay:45, interval, fecLoss, burstPackets, withholdMs: retryLoss ? 380 : withholdMs});
+    : {probeSsrc:2222222, pathDelay:45, interval, fecLoss, fecDrops, burstPackets, withholdMs: retryLoss ? 380 : withholdMs});
   let socket;
   server.on('connection', ws => {
     socket = ws;
@@ -367,7 +370,11 @@ async function run(browser, index, source, renderer) {
       assert.equal(repair?.repaired, repair?.dropped, 'Missing video retransmission');
       if (retryLoss) assert(repair?.withheldRetries > 0, 'No early retries to withhold');
       if (fecLoss) {
-        assert.equal(repair?.dropped, 8 + 12, 'Missing FEC comparison packets');
+        assert.equal(repair?.dropped, 8 + fecDrops, 'Missing FEC comparison packets');
+        if (fecLoss === 'parity') {
+          assert(repair.parityDrops > 0, 'No parity packet dropped');
+          assert.equal(repair.parityDrops + (repair.fallbackDrops ?? 0), fecDrops);
+        }
         assert.equal(stats.freezes, 0, 'Viewer froze during FEC comparison');
       } else if (burstPackets) {
         assert(repair?.dropped >= Math.floor(+seconds / 2) * burstPackets, 'Missing scheduled packet bursts');

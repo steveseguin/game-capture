@@ -2,7 +2,7 @@
 // Test-only ICE candidate relay. Restrict destinations and senders to this host.
 // The encrypted DTLS/SRTP payload is forwarded unchanged; only RTP is dropped.
 const dgram=require('dgram'),os=require('os');
-exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,withholdMs=0,burstPackets=0,fecLoss}={}) {
+exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,withholdMs=0,burstPackets=0,fecLoss,fecDrops=12}={}) {
   const local=new Set(Object.values(os.networkInterfaces()).flat().filter(a=>a.family==='IPv4').map(a=>a.address));
   const relays=new Map();let percent=0,closed=false;
   async function candidate(value,uuid,session) {
@@ -30,14 +30,19 @@ exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,with
           if(!percent)return false;
           // Trigger light-loss protection with a short, repairable burst.
           if(prime){--prime;lastDrop=count;return 'retry';}
-          if((data[1]&127)!==116||count-lastDrop<interval)return false;
+          if(count-lastDrop<interval)return false;
+          // Keep the loss count comparable when the publisher sends plain H.264.
+          const fallback=fecLoss==='parity'&&targets>0&&(data[1]&127)===96;
+          if((data[1]&127)!==116&&!fallback)return false;
           if(fecLoss==='tail') {
             // Block all retries of a 1-9 fragment tail after a full 16-packet group.
             if(!marker||fragments<=16||fragments%16===0||fragments%16>9)return false;
           } else {
-            // Compare an equal number of missing media or parity packets.
-            // Allow normal retransmission in both arms of this comparison.
-            if(marker||parity!==(fecLoss==='parity')||targets>=12)return false;
+            // Allow normal retransmission for all comparison drops.
+            if(marker||(!fallback&&parity!==(fecLoss==='parity'))||targets>=fecDrops)return false;
+            const s=r.ssrc[probeSsrc];
+            if(fallback)s.fallbackDrops=(s.fallbackDrops||0)+1;
+            else if(parity)s.parityDrops=(s.parityDrops||0)+1;
           }
           ++targets;
           lastDrop=count;

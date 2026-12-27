@@ -1487,10 +1487,12 @@ void TestWebRtcClient::testVideoFecCoverage() {
         config->sequenceNumber = uint16_t(base + count);
         encoder.outgoing(packets, {});
         QCOMPARE(packets.size(), count + (count + 6) / 16);
+        QVERIFY(!VideoFec::isParity(packets.front()));
         if (count < 10) continue;
         size_t covered = 0;
         for (size_t k = count; k < packets.size(); ++k) {
             const auto *data = reinterpret_cast<const uint8_t *>(packets[k]->data());
+            QVERIFY(VideoFec::isParity(packets[k]));
             QCOMPARE(data[12], 117);
             const auto *fec = data + 13;
             QCOMPARE(uint16_t(fec[2] * 256 + fec[3]), uint16_t(base + covered));
@@ -1524,6 +1526,16 @@ void TestWebRtcClient::testVideoFecCoverage() {
         }
         QCOMPARE(covered, count);
     }
+
+    QVERIFY(feedback->videoStats().fecActive);
+    feedback->parityRequested();
+    QVERIFY(!feedback->videoStats().fecActive);
+    QVERIFY(feedback->allowRepair(1200, false));
+    rtc::message_vector plain;
+    for (int i = 0; i < 16; ++i) plain.push_back(recoveryPacket(uint16_t(i), 1200));
+    encoder.outgoing(plain, {});
+    QCOMPARE(plain.size(), size_t(16));
+    QCOMPARE(uint8_t((*plain.front())[1]) & 127, 96);
 }
 
 void TestWebRtcClient::testDirectVideoHistory() {

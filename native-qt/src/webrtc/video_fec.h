@@ -18,6 +18,12 @@ class VideoFec final : public rtc::MediaHandler {
              std::shared_ptr<ReceiverFeedback> feedback, std::function<bool()> enabled)
         : config_(std::move(config)), feedback_(std::move(feedback)), enabled_(std::move(enabled)) {}
 
+    static bool isParity(const rtc::message_ptr &packet) {
+        // Only this packetizer emits fixed-header RED with a single ULPFEC block.
+        return packet->size() >= 27 && (*packet)[0] == rtc::byte{0x80} &&
+               (*packet)[1] == rtc::byte{116} && (*packet)[12] == rtc::byte{117};
+    }
+
     static bool accepted(const std::string &sdp) {
         std::istringstream input(sdp);
         std::string line;

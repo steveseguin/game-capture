@@ -63,6 +63,7 @@ class VideoNackResponder final : public rtc::MediaHandler {
     }
     void incoming(rtc::message_vector &messages, const rtc::message_callback &send) override {
         responder_.incoming(messages, [&](rtc::message_ptr packet) {
+            if (VideoFec::isParity(packet)) feedback_->parityRequested();
             if (feedback_->allowRepair(packet->size(), limit_)) send(std::move(packet));
         });
     }

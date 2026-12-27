@@ -38,6 +38,7 @@ class ReceiverFeedback {
         result.repairsLimited = limited_;
         result.fecPackets = fecPackets_;
         const int64_t now = mediaTime100ns() / 10000;
+        if (now < fecPausedUntilMs_) result.fecActive = false;
         result.repairSurge = surgeUntilMs_ > now;
         if (now - windowMs_ > 2000) {
             result.sampled = result.congested = result.fecActive = false;
@@ -111,6 +112,13 @@ class ReceiverFeedback {
         ++retransmissions_;
         return true;
     }
+    // Parity shares the media sequence space. When the receiver asks for
+    // missing parity, stop introducing new parity gaps for this viewer.
+    // Continue normal retransmission, including the requested parity.
+    void parityRequested() {
+        std::lock_guard lock(mutex_);
+        fecPausedUntilMs_ = mediaTime100ns() / 10000 + 5000;
+    }
     void protectedPackets(size_t count) {
         std::lock_guard lock(mutex_);
         fecPackets_ += count;
@@ -135,7 +143,7 @@ class ReceiverFeedback {
     bool previousHeavy_ = false;
     VideoTransportStats sample_;
     double previousRtt_ = -1;
-    int64_t videoReportMs_ = 0;
+    int64_t videoReportMs_ = 0, fecPausedUntilMs_ = 0;
     double rttMs_ = -1, lossPercent_ = -1;
 };
 } // namespace versus::webrtc
