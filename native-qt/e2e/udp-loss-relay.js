@@ -2,7 +2,7 @@
 // Test-only ICE candidate relay. Restrict destinations and senders to this host.
 // The encrypted DTLS/SRTP payload is forwarded unchanged; only RTP is dropped.
 const dgram=require('dgram'),os=require('os');
-exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,withholdMs=0}={}) {
+exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,withholdMs=0,burstPackets=0}={}) {
   const local=new Set(Object.values(os.networkInterfaces()).flat().filter(a=>a.family==='IPv4').map(a=>a.address));
   const relays=new Map();let percent=0,closed=false;
   async function candidate(value,uuid,session) {
@@ -16,6 +16,22 @@ exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,with
       const socket=dgram.createSocket('udp4');
       const r={uuid,session,host,port,socket,rtp:0,dropped:0,forwarded:0,lastRtpMs:0,ssrc:{},errors:[]};
       const missing=new Map();
+      // Use a time schedule for bitrate comparisons. A packet-count interval
+      // would inject twice as many losses when the bitrate doubles.
+      let nextBurst, remaining=0;
+      function dropProbe(count) {
+        if(!percent)return false;
+        if(!burstPackets)return count%interval<percent;
+        const now=performance.now();
+        nextBurst??=now+800;
+        if(now>=nextBurst) {
+          nextBurst+=2000;
+          remaining=burstPackets;
+        }
+        if(!remaining)return false;
+        --remaining;
+        return true;
+      }
       relays.set(key,r);
       socket.on('error',e=>r.errors.push(String(e)));
       socket.on('message',(data,from)=>{
@@ -42,7 +58,7 @@ exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,with
                 s.repaired=(s.repaired||0)+1;
                 s.maxDistance=Math.max(s.maxDistance||0,s.received-lost.index);
                 s.maxAge=Math.max(s.maxAge||0,Date.now()-lost.time);
-              } else if(percent>0&&s.received%interval<percent) {
+              } else if(dropProbe(s.received)) {
                 missing.set(seq,{index:s.received,time:Date.now()});
                 r.dropped++;s.dropped++;return;
               }

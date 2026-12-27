@@ -181,6 +181,8 @@ VP9 alpha is CPU-encoded and software-heavy because Game Capture encodes both th
 
 ## Streaming defaults, direct receivers and microphones
 
+For audio dropouts during a VDO.Ninja video stream, try adding `&buffer=400` to the **viewer** URL and reload it. Replace any existing `buffer` value. Try `&buffer=200` if monitoring delay matters and losses are brief. In [local loss experiments](windows-packet-loss-2026-12-27.md) with Chrome 143 and the Windows candidate after 0.2.70, both settings recovered short audio bursts. At 12 Mbps, 400 ms kept audio intact during combined audio and video loss where 200 ms left gaps. Video still froze. Rehearse with your actual connection and publisher version.
+
 If viewers see glitches during sudden scene changes, try **Advanced > Video pacing** for VDO.Ninja. This optional setting spreads video packets over a few milliseconds and can add delay. Use `--video-pacing` for headless publishing. Hover over the live media stats for reported loss, resends and pacing delay.
 
 These VDO.Ninja options are off by default. **Prefer newest frame** is also available for Chunkcast video. Each destination remembers its own setting. With `--chunkcast-audio-only`, the CLI warns and ignores `--fresh-frames` so existing scripts keep streaming. The MCP planner rejects this combination before launch.

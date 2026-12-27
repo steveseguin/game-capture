@@ -41,6 +41,15 @@ let browser, signal, server, app, source;
 const hosted = opts.hosted === 'true';
 const repair = opts['audio-nack'] === 'true';
 assert(!repair || !hosted, 'Controlled loss requires local peers');
+const siteViewer = opts['vdo-viewer'] === 'true';
+const viewerBuffer = Number(opts['viewer-buffer-ms'] ?? 400);
+const burst = Number(opts['audio-loss-burst'] ?? 1);
+assert(!siteViewer || !('native-multiopus' in opts), 'The site viewer selects its own audio payload');
+assert(!siteViewer || (repair && opts['synthetic-capture'] === 'true'),
+  'The VDO.Ninja loss comparison requires synthetic capture and local --audio-nack=true');
+assert(Number.isInteger(viewerBuffer) && viewerBuffer >= 0 && viewerBuffer <= 4000);
+assert(Number.isInteger(burst) && burst >= 1 && burst <= 10);
+assert(repair || (!('audio-loss-burst' in opts) && !('viewer-buffer-ms' in opts)), 'Loss options require --audio-nack=true');
 const relay = repair && require('./udp-loss-relay').create({probeSsrc:3333333, pathDelay:45});
 const mappedDevice = opts['mapped-device'];
 const left = Number(opts['first-input'] || 1);
@@ -66,6 +75,7 @@ const streamId = 'sixchannel' + crypto.randomBytes(8).toString('hex');
 const report = { publisher, sha256: crypto.createHash('sha256').update(fs.readFileSync(publisher)).digest('hex'), receivers: [] };
 report.syntheticCapture = opts['synthetic-capture'] === 'true';
 report.hostedVdoNinja = hosted;
+if (repair) report.audioRecovery = { siteViewer, viewerBuffer, burst };
 report.toneProfile = asio || toneProfile;
 report.frequencies = asio === 'jack' ? [...frequencies, 1700, 1900] :
   asio === 'output' ? frequencies.slice(0, 2) : frequencies;
@@ -84,12 +94,16 @@ async function api(route, body) {
     signal = new WebSocketServer({ host: '127.0.0.1', port: 0 });
     await new Promise(r => signal.on('listening', r));
     let socket;
-    const events = [];
+    const events = [], viewers = new Map();
     signal.on('connection', ws => {
       socket = ws;
       ws.on('message', async data => {
         const raw = relay ? await relay.transform(data, true) : data.toString();
-        if (raw) events.push(JSON.parse(raw));
+        if (!raw) return;
+        const message = JSON.parse(raw);
+        const viewer = viewers.get(message.UUID);
+        if (viewer) viewer.send(JSON.stringify({ ...message, UUID: 'localpublisher' }));
+        else events.push(message);
       });
     });
     if (asio) assert(!fs.existsSync(path.join(output, 'stop-reference')), 'Use a new report directory');
@@ -117,17 +131,43 @@ async function api(route, body) {
     browser = await chromium.launch({ channel: 'chrome', headless: true, args: ['--autoplay-policy=no-user-gesture-required'] });
     report.browser = browser.version();
     const peers = [];
-    async function connectHosted(six, label, existingPage) {
-      const page = existingPage || await browser.newPage();
-      if (!existingPage) await page.addInitScript(() => {
+    // Load the public viewer code, but replace signaling locally. Only the
+    // publisher's relayed ICE candidates may reach these two synthetic peers.
+    async function routeViewer(page, uuid) {
+      await page.route('**/*', route => {
+        const request = route.request();
+        return new URL(request.url()).origin === 'https://vdo.ninja' && request.method() === 'GET'
+          ? route.continue() : route.abort();
+      });
+      await page.routeWebSocket('**/*', ws => {
+        ws.onMessage(async raw => {
+          if (typeof raw !== 'string' || !raw.startsWith('{')) return;
+          const message = JSON.parse(raw);
+          if (message.request === 'play' && message.streamID === streamId && !viewers.has(uuid)) {
+            viewers.set(uuid, ws);
+            socket.send(JSON.stringify({ request: 'offerSDP', UUID: uuid, streamID: streamId }));
+          } else if (viewers.get(uuid) === ws && message.description?.type === 'answer') {
+            const answer = { UUID: uuid, session: message.session, description: message.description };
+            socket.send(await relay.transform(JSON.stringify(answer), false));
+          }
+        });
+      });
+    }
+    async function connectViewer(six, label, existingPage) {
+      const page = existingPage || await browser.newPage(siteViewer ? { serviceWorkers: 'block' } : {});
+      if (siteViewer) await routeViewer(page, label);
+      if (!existingPage) await page.addInitScript(localOnly => {
         window.reviewPeers = [];
         window.RTCPeerConnection = new Proxy(window.RTCPeerConnection, { construct(target, args) {
+          if (localOnly) args[0] = { ...args[0], iceServers: [] };
           const pc = new target(...args); window.reviewPeers.push(pc); return pc;
         } });
-      });
-      const link = fs.readFileSync(path.join(output, 'publisher.log'), 'utf8').match(/\[App\] VIEW URL: (https:\/\/\S+)/)[1];
+      }, siteViewer);
+      const link = siteViewer ? 'https://vdo.ninja/?view=' + streamId + '&password=false&stereo=4&local'
+        : fs.readFileSync(path.join(output, 'publisher.log'), 'utf8').match(/\[App\] VIEW URL: (https:\/\/\S+)/)[1];
       const url = new URL(link); assert.equal(url.searchParams.get('stereo'), '4');
       if (!six) url.searchParams.set('stereo', '1');
+      if (siteViewer && viewerBuffer) url.searchParams.set('buffer', String(viewerBuffer));
       url.searchParams.set('autostart', ''); url.searchParams.set('muted', '');
       if (existingPage) await page.reload({ waitUntil: 'domcontentloaded' });
       else await page.goto(url.href, { waitUntil: 'domcontentloaded' });
@@ -152,7 +192,6 @@ async function api(route, body) {
       const answer = await page.evaluate(async ({ offer, six, native, repair }) => {
         const pc = window.pc = new RTCPeerConnection({ iceServers: [] });
         pc.ontrack = e => { if (e.track.kind === 'audio') {
-          if (repair) e.receiver.jitterBufferTarget = 400;
           const audio = document.createElement('audio'); audio.autoplay = true;
           audio.srcObject = new MediaStream([e.track]); audio.muted = true;
           document.body.appendChild(audio); audio.play();
@@ -167,7 +206,7 @@ async function api(route, body) {
           answer.sdp = answer.sdp.replace('opus/48000/2', 'multiopus/48000/6')
             .replace(/(a=fmtp:111[^\r\n]*)/, '$1;channel_mapping=0,4,1,2,3,5;num_streams=4;coupled_streams=2');
         } else answer.sdp = answer.sdp.replace(/(a=fmtp:111[^\r\n]*)/, '$1;stereo=1');
-        // Chromium needs an explicit opt-in in the answer as well as the offer.
+        // Exercise an explicit answer opt-in here. The actual site viewer answers independently.
         if (repair) {
           const pt = six && native ? 112 : 111;
           const line = 'a=rtcp-fb:' + pt + ' nack\r\n';
@@ -191,13 +230,17 @@ async function api(route, body) {
         while (!relay && sent < candidates.length) socket.send(JSON.stringify({ UUID: uuid, session: offer.session, candidate: candidates[sent++] }));
         return page.evaluate(() => pc.connectionState === 'connected');
       }, 'connected ' + uuid);
+      // Apply the target to the negotiated receiver, after track setup.
+      if (repair && viewerBuffer) await page.evaluate(ms => {
+        pc.getReceivers().find(r => r.track.kind === 'audio').jitterBufferTarget = ms;
+      }, viewerBuffer);
       fs.writeFileSync(path.join(output, uuid + '-offer.sdp'), offer.description.sdp);
       fs.writeFileSync(path.join(output, uuid + '-answer.sdp'), answer.sdp);
       return { page, six };
     }
     for (const six of [true, false]) {
       const uuid = six ? 'sixchannelreceiver' : 'stereoreceiver';
-      peers.push(await (hosted ? connectHosted : connectLocal)(six, uuid));
+      peers.push(await (hosted || siteViewer ? connectViewer : connectLocal)(six, uuid));
     }
     await wait(2000);
     if (relay) {
@@ -205,22 +248,31 @@ async function api(route, body) {
         const report = await pc.getStats();
         const audio = [...report.values()].find(s => s.kind === 'audio' && s.type === 'inbound-rtp');
         const path = [...report.values()].find(s => s.type === 'candidate-pair' && s.nominated);
-        return { nacks: audio.nackCount ?? 0, lost: audio.packetsLost, concealed: audio.concealedSamples,
+        const targetMs = pc.getReceivers().find(r => r.track.kind === 'audio').jitterBufferTarget;
+        return { targetMs, nacks: audio.nackCount ?? 0, lost: audio.packetsLost, concealed: audio.concealedSamples,
           rtt: path?.currentRoundTripTime, bufferMs: audio.jitterBufferDelay * 1000 / audio.jitterBufferEmittedCount };
       });
-      relay.setLoss(1);
+      const initial = await Promise.all(peers.map(p => readAudio(p.page)));
+      relay.setLoss(burst);
       await wait(8000);
       relay.setLoss(0);
       await wait(1000);
       report.loss = relay.snapshot().map(({ uuid, ssrc }) => ({ uuid, audio: ssrc[3333333] }));
-      for (const { page, six } of peers) {
+      const measured = [];
+      for (const [index, { page, six }] of peers.entries()) {
         const peer = report.loss.find(r => r.uuid === (six ? 'sixchannelreceiver' : 'stereoreceiver') && r.audio?.dropped);
         assert(peer, 'No controlled audio loss');
         peer.receiver = await readAudio(page);
-        console.log({ six, ...peer.receiver }, peer.audio);
-        assert(peer.receiver.nacks > 0, 'No audio repair requests');
+        peer.nacksDuringLoss = peer.receiver.nacks - initial[index].nacks;
+        peer.concealedDuringLoss = peer.receiver.concealed - initial[index].concealed;
+        measured.push(peer);
+        console.log({ six, ...peer });
+      }
+      for (const peer of measured) {
+        assert(peer.nacksDuringLoss > 0, 'No audio repair requests');
         assert.equal(peer.audio.repaired, peer.audio.dropped, 'Missing audio retransmission');
         assert.equal(peer.receiver.lost, 0, 'Unrepaired audio loss after settling');
+        if (siteViewer) assert.equal(peer.concealedDuringLoss, 0, 'Site viewer concealed audio during loss or settling');
       }
     }
     async function measureReceiver({ page, six }, phase) {
@@ -366,7 +418,7 @@ async function api(route, body) {
         })();
       });
       if (action === 'close-and-rejoin') { await departing.page.close(); await wait(1000); }
-      peers[departingIndex] = await connectHosted(departing.six, label, action === 'reload' ? departing.page : undefined);
+      peers[departingIndex] = await connectViewer(departing.six, label, action === 'reload' ? departing.page : undefined);
       await wait(2000);
       const continuity = await staying.page.evaluate(async () => {
         const w = window.continuity;

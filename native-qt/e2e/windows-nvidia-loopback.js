@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] [--cpu-viewer] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] [--cpu-viewer] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss | --burst-loss=PACKETS [--withhold-ms=380]] [--viewer-buffer-ms=800] [--bitrate-kbps=12000] [--video-pacing]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -26,8 +26,23 @@ const noTrace = process.argv.includes('--no-trace');
 assert(!noTrace || motion, 'Use --no-trace only for the window motion comparison');
 const delayedNack = process.argv.includes('--delayed-nack');
 const retryLoss = process.argv.includes('--retry-loss');
-assert(!delayedNack || !retryLoss, 'Choose a single loss pattern');
-assert(!noTrace || !(delayedNack || retryLoss), 'Run the loss probe separately');
+function integerOption(name, fallback, min, max) {
+  const arg = process.argv.find(s => s.startsWith('--' + name + '='));
+  if (!arg) return fallback;
+  const value = arg.slice(name.length + 3);
+  assert(/^\d+$/.test(value) && +value >= min && +value <= max, 'Invalid --' + name);
+  return +value;
+}
+const burstPackets = integerOption('burst-loss', 0, 1, 100);
+const withholdMs = integerOption('withhold-ms', 0, 0, 1000);
+const bitrate = integerOption('bitrate-kbps', 12000, 250, 100000);
+const viewerBuffer = integerOption('viewer-buffer-ms', 800, 0, 4000);
+const paced = process.argv.includes('--video-pacing');
+const lossModes = [delayedNack, retryLoss, burstPackets].filter(Boolean).length;
+assert(lossModes <= 1, 'Choose a single loss pattern');
+assert(!noTrace || !lossModes, 'Run the loss probe separately');
+assert(!withholdMs || burstPackets, 'Use --withhold-ms with --burst-loss');
+assert(lossModes || viewerBuffer === 800, 'Use --viewer-buffer-ms with a loss pattern');
 const spout = process.argv.find(arg => arg.startsWith('--spout-sender='));
 const timestamps = process.argv.includes('--timestamps');
 const colorBars = process.argv.includes('--color-bars');
@@ -60,9 +75,9 @@ async function run(browser, index, source, renderer) {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise(resolve => server.once('listening', resolve));
   const events = [];
-  const relay = (delayedNack || retryLoss) && require('./udp-loss-relay').create(retryLoss
-    ? {probeSsrc:2222222, pathDelay:45, interval:3000, withholdMs:380}
-    : {probeSsrc:2222222, feedbackDelay:450, interval:1500});
+  const relay = lossModes > 0 && require('./udp-loss-relay').create(delayedNack
+    ? {probeSsrc:2222222, feedbackDelay:450, interval:1500}
+    : {probeSsrc:2222222, pathDelay:45, interval:3000, burstPackets, withholdMs: retryLoss ? 380 : withholdMs});
   let socket;
   server.on('connection', ws => {
     socket = ws;
@@ -77,8 +92,8 @@ async function run(browser, index, source, renderer) {
   const log = fs.openSync(path.join(directory, 'publisher.log'), 'w');
   const trace = path.join(directory, 'frames.csv');
   const input = spout ? [spout, '--source=spout'] : ['--window=' + title, '--source=window'];
-  const app = spawn(publisher, ['--headless', ...input, '--audio-source=none',
-    '--resolution=' + resolution, '--fps=' + rate, '--bitrate-kbps=12000', '--video-encoder=' + encoder,
+  const app = spawn(publisher, ['--headless', ...input, '--audio-source=none', ...(paced ? ['--video-pacing'] : []),
+    '--resolution=' + resolution, '--fps=' + rate, '--bitrate-kbps=' + bitrate, '--video-encoder=' + encoder,
     '--video-codec=' + videoCodec, '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
     '--password=false', '--ice-mode=host', '--duration-ms=' + (+seconds * 1000 + (relay ? 11000 : 5500))],
     { cwd: path.dirname(publisher), windowsHide: true, stdio: ['ignore', log, log],
@@ -111,13 +126,13 @@ async function run(browser, index, source, renderer) {
     socket.send(JSON.stringify({ request: 'offerSDP', UUID: uuid, streamID }));
     await until(() => events.some(e => e.description?.type === 'offer'));
     const offer = events.find(e => e.description?.type === 'offer');
-    const answer = await page.evaluate(async ({description, delayedNack}) => {
+    const answer = await page.evaluate(async ({description, bufferMs}) => {
       const pc = window.pc = new RTCPeerConnection({ iceServers: [] });
       window.candidates = [];
       pc.onicecandidate = e => { if (e.candidate) candidates.push(e.candidate.toJSON()); };
       pc.ontrack = e => {
         if (e.track.kind !== 'video') return;
-        if (delayedNack) e.receiver.jitterBufferTarget = 800;
+        if (bufferMs) e.receiver.jitterBufferTarget = bufferMs;
         const video = document.createElement('video');
         video.autoplay = video.muted = true;
         video.srcObject = new MediaStream([e.track]);
@@ -128,7 +143,7 @@ async function run(browser, index, source, renderer) {
       await pc.setRemoteDescription(description);
       await pc.setLocalDescription(await pc.createAnswer());
       return pc.localDescription.toJSON();
-    }, {description: offer.description, delayedNack: Boolean(relay)});
+    }, {description: offer.description, bufferMs: relay && viewerBuffer});
     const send = msg => socket.send(JSON.stringify({ UUID: uuid, session: offer.session, streamID, ...msg }));
     if (relay) answer.sdp = answer.sdp.split('\r\n').filter(l => !l.startsWith('a=candidate:')).join('\r\n');
     send({ description: answer });
@@ -180,7 +195,7 @@ async function run(browser, index, source, renderer) {
       sourceFps: (end.draws - start.draws) * 1000 / sourceElapsedMs };
     if (noTrace) {
       // Keep the comparison independent of publisher-side readback and tracing.
-      const stats = { index, encoder, active, codec, rate, renderer, trace: false,
+      const stats = { index, encoder, active, codec, rate, bitrate, paced, renderer, trace: false,
         fps, ...viewer,
         packetLoss: after.packetsLost - before.packetsLost, ...quality };
       console.log(stats);
@@ -246,7 +261,7 @@ async function run(browser, index, source, renderer) {
     const replacement = logs.indexOf("[VideoEncoder] Replacing warmed Media Foundation encoder '" + active + "' before live input");
     const liveStart = Math.max(0, replacement);
     const refusal = '[MFEncoder] Async input backpressure';
-    const stats = { ...(repair && {repair}), index, encoder, active, codec, rate, source: spout ? 'spout' : 'window', fps, freshFps, tail,
+    const stats = { ...(repair && {repair}), index, encoder, active, codec, rate, bitrate, paced, source: spout ? 'spout' : 'window', fps, freshFps, tail,
       ...(timing && { captureStamps: captured.length, repeatedCaptures: repeats(captured),
         submitStamps: submitted.length, repeatedSubmissions: repeats(submitted),
         observations: timing.observations, decodedStamps: timing.ages.length,
@@ -272,7 +287,8 @@ async function run(browser, index, source, renderer) {
       ...(spout && { bufferedReadback: /Using (buffered texture|DX11 staging) readback/.test(logs) }),
       width: after.frameWidth, height: after.frameHeight, jitterBufferMs, decodeMs,
       receivedKbps: (after.bytesReceived - before.bytesReceived) * 8 / elapsedMs,
-      ...(relay && {freezes: after.freezeCount - before.freezeCount,
+      ...(relay && {viewerBuffer, ...(burstPackets && {burstPackets, withholdMs}),
+        pli: after.pliCount - before.pliCount, freezes: after.freezeCount - before.freezeCount,
         freezeSeconds: after.totalFreezesDuration - before.totalFreezesDuration, nacks: after.nackCount - before.nackCount}),
       packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing,
       inputFormat: logs.match(/Input type set: (\w+)/)?.[1],
@@ -318,7 +334,12 @@ async function run(browser, index, source, renderer) {
       assert.equal(stats.packetLoss, 0, 'Unrepaired video loss after settling');
       assert.equal(repair?.repaired, repair?.dropped, 'Missing video retransmission');
       if (retryLoss) assert(repair?.withheldRetries > 0, 'No early retries to withhold');
-      assert(repair?.maxDistance > 512 && repair.maxAge >= (retryLoss ? 380 : 450), 'No resend beyond the previous packet window');
+      if (burstPackets) {
+        assert(repair?.dropped >= Math.floor(+seconds / 2) * burstPackets, 'Missing scheduled packet bursts');
+        assert.equal(stats.freezes, 0, 'Viewer froze during burst loss');
+      } else {
+        assert(repair?.maxDistance > 512 && repair.maxAge >= (retryLoss ? 380 : 450), 'No resend beyond the previous packet window');
+      }
     } else assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
     assert.equal(stats.receiverDropped, 0, 'Receiver dropped decoded video');
     assert.equal(stats.backpressure, false, 'Live encoder refused input');
