@@ -215,21 +215,26 @@ exports.quality = async (colorBars = false) => {
     ...(colorBars && {hdBarMaxError, grayMaxError}) };
 };
 
-// Count picture changes separately from decoded frames. Reading a narrow
-// strip avoids full-resolution copies in the viewer's presentation callback.
+// Count only sampled picture changes. Even a narrow canvas read can stall
+// presentation callbacks, so report missed samples separately from repeats.
 exports.watchMotion = () => {
   const video = document.querySelector('video');
   const canvas = document.createElement('canvas');
   canvas.width = 640;
   canvas.height = 1;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  const stats = window.motionStats = { presented: 0, distinct: 0, unreadable: 0, repeats: 0 };
-  let previous;
-  function read() {
-    video.requestVideoFrameCallback(read);
+  const stats = { presented: 0, distinct: 0, unreadable: 0, repeats: 0, skippedCallbacks: 0 };
+  const initial = video.getVideoPlaybackQuality();
+  let previous, lastPresented, readMs = 0;
+  function read(now, metadata) {
+    callback = video.requestVideoFrameCallback(read);
+    if (lastPresented !== undefined) stats.skippedCallbacks += metadata.presentedFrames - lastPresented - 1;
+    lastPresented = metadata.presentedFrames;
     stats.presented++;
+    const start = performance.now();
     ctx.drawImage(video, 0, Math.floor(.84 * video.videoHeight), video.videoWidth, 1, 0, 0, 640, 1);
     const row = ctx.getImageData(0, 0, 640, 1).data;
+    readMs += performance.now() - start;
     const ends = [];
     for (let x = 0; x < 640; ++x)
       if (row[4*x] > 160 && row[4*x+1] < 100 && row[4*x+2] > 160) ends.push(x);
@@ -246,5 +251,11 @@ exports.watchMotion = () => {
     else stats.distinct++;
     previous = id;
   }
-  video.requestVideoFrameCallback(read);
+  let callback = video.requestVideoFrameCallback(read);
+  window.finishMotion = () => {
+    video.cancelVideoFrameCallback(callback);
+    const final = video.getVideoPlaybackQuality();
+    return { ...stats, meanReadMs: stats.presented ? readMs / stats.presented : null,
+      playbackDrops: final.droppedVideoFrames - initial.droppedVideoFrames };
+  };
 };

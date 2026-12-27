@@ -21,7 +21,7 @@ At 1920×1080 and scaled 1280×720, both codecs decoded at 59.60–60.03 fps wit
 
 ## Window motion
 
-[#26](https://github.com/steveseguin/game-capture/issues/26) remains reproducible. The new **captured** rate and diagnostics field `capture_rate` count input frames before pacing. The benchmark separately reads embedded picture IDs. Source draws count animation callbacks, which cannot establish physical display presentation.
+[#26](https://github.com/steveseguin/game-capture/issues/26) reproduced at 1600×900 on December 25. See the [active display follow-up](#active-display-follow-up-december-26) for the later run at 2560×1440. The new **captured** rate and diagnostics field `capture_rate` count input frames before pacing. The benchmark separately reads embedded picture IDs. Source draws count animation callbacks, which cannot establish physical display presentation.
 
 | Six-second window run | Source draws/s | Decoded fps | Distinct viewer pictures/s | Repeated viewer callbacks |
 | --- | ---: | ---: | ---: | ---: |
@@ -29,6 +29,37 @@ At 1920×1080 and scaled 1280×720, both codecs decoded at 59.60–60.03 fps wit
 | Frame trace disabled | 57.00 | 59.50 | 11.97 | 187 of 259 |
 
 Both runs showed 72 distinct pictures, no unreadable IDs and no reported packet loss. Over the full traced process including setup, Windows Graphics Capture delivered 124 arrivals. The publisher accepted 124 frames, rejected zero and submitted 498 frames with 101 picture changes. Every submission before teardown had a matching packet. The signed 0.2.70 comparison also had low cadence (12.46 distinct submitted timestamps/s). The [standalone probe](windows-nvenc-asio-validation-2026-12-23.md#capture-cadence) previously saw 50–53 arrivals in five seconds on this host. A second Windows desktop with independently verified presentation timing is still needed. No encoder or capture interval defaults were changed for this issue.
+
+### Active display follow-up, December 26
+
+The 10–12 fresh pictures/s result did not recur on the same PC with the Dell AW2725D active at 2560×1440 (Windows reported 59 Hz). The operator reported remote access. Windows placed the publisher, source and viewer in the active console session (WTS protocol 0, remote-session flag clear). The earlier 1600×900 run also reported a console session. This comparison cannot isolate monitor power, display mode or Remote Desktop as the cause.
+
+A one-off standalone Windows Graphics Capture probe used the same foreground WebGL window with Game Capture closed. It polled a free-threaded three-buffer BGRA frame pool, copied the row at 84% height to a staging texture and read the complementary 12-bit marker. After a one-second warm-up, eight seconds yielded **461 distinct IDs at the default 16 ms interval** and **479 at 1 ms** (57.6 and 59.9/s). All IDs were readable and all frames came from the foreground window. Source draws averaged 60/s. This establishes fresh window contents at capture, without measuring physical scanout.
+
+The packaged publisher at `d10d085` and signed 0.2.70 used Auto (NVIDIA H.264 MFT on the TITAN RTX), 1080p60 at 12 Mbps and a local WebRTC receiver. The WebGL source ran on Intel graphics in Chromium 145. The headless receiver used Chrome 143. Each viewer sample lasted eight seconds. The CPU viewer option adds `--disable-gpu` only to the receiver.
+
+| Publisher and viewer | Source draws/s | Fresh submit timestamps/s | Sent fps | Decoded fps | Sampled changes/s | Repeats / samples | Skipped callbacks | Mean pixel read |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current, default | 60.08 | 58.31 | 59.95 | 59.71 | 44.84 | 9 / 368 | 94 | 12.11 ms |
+| Current, CPU viewer | 60.04 | 57.50 | 59.90 | 59.91 | 54.67 | 9 / 447 | 18 | 3.52 ms |
+| Current, default repeat | 60.13 | 57.76 | 59.80 | 59.88 | 45.41 | 8 / 372 | 87 | 11.83 ms |
+| Current, CPU viewer repeat | 59.95 | 57.37 | 59.90 | 59.95 | 54.70 | 11 / 449 | 23 | 3.67 ms |
+| Current, CPU viewer, trace off | 59.96 | — | — | 59.84 | 55.22 | 14 / 456 | 10 | 3.39 ms |
+| Signed 0.2.70, CPU viewer | 60.04 | 57.49 | 59.95 | 59.79 | 55.42 | 13 / 457 | 11 | 3.42 ms |
+
+Trace rates span each stage's first through last event, including setup. In the first default run, WGC delivered 695 frames and the publisher accepted 691 distinct markers. The encoder received 620 submissions with 603 distinct markers and sent 620 frames. The CPU viewer run had 708 arrivals, 706 distinct captures, 675 distinct markers in 703 submissions and 703 sends. Neither run had unreadable markers, missing packets or reported packet loss. The same-host 1080p60 Spout timestamp control passed with 635 distinct submissions, 60.08 fresh timestamps/s and 59.95 decoded fps.
+
+The default viewer **failed once and passed once** at the unchanged threshold of 45 sampled changes/s. Gaps in Chrome's `presentedFrames` counter indicate presentations missed by the observer. They do not identify the pictures and earn no credit. Chrome separately reported 17 playback drops in the first default run and 14 in the first CPU viewer run. The CPU viewer passed with tracing on and off. A separate seven-second diagnostic read 413 distinct markers directly from the decoded track while the presentation callback saw 308. The observer can undercount motion, but that cannot explain the earlier 12/s result at the publisher itself.
+
+The signed run logged one refused input during warm-up. The app then replaced that encoder before live input. The benchmark now records `warmupBackpressure` separately when the log confirms replacement. Refusals after replacement, refusals with no replacement record and full FFmpeg queues still fail the traced run.
+
+To repeat the comparison, run the following commands on the active desktop with the synthetic window visible. Record the display mode and session type alongside each report. [#26](https://github.com/steveseguin/game-capture/issues/26) still needs an independent desktop or a controlled display/session comparison.
+
+```powershell
+node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 8 --motion
+node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 8 --motion --cpu-viewer
+node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 8 --motion --cpu-viewer --no-trace
+```
 
 ## WebRTC feedback
 

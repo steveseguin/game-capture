@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] [--cpu-viewer] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -20,6 +20,8 @@ console.log(output);
 const title = 'CaptureLoopback' + randomUUID().slice(0, 8);
 
 const motion = process.argv.includes('--motion');
+const cpuViewer = process.argv.includes('--cpu-viewer');
+assert(!cpuViewer || motion, 'Use --cpu-viewer only for the window motion comparison');
 const noTrace = process.argv.includes('--no-trace');
 assert(!noTrace || motion, 'Use --no-trace only for the window motion comparison');
 const delayedNack = process.argv.includes('--delayed-nack');
@@ -152,7 +154,7 @@ async function run(browser, index, source, renderer) {
     await wait(+seconds * 1000);
     if (relay) { relay.setLoss(0); await wait(1200); }
     const after = await page.evaluate(() => readStats());
-    const pictures = motion && await page.evaluate(() => window.motionStats);
+    const pictures = motion && await page.evaluate(() => window.finishMotion());
     const timing = timestamps && await page.evaluate(() => window.frameTimes);
     const end = motion && await source.evaluate(() => window.presentations);
     const codec = await page.evaluate(async id => (await pc.getStats()).get(id)?.mimeType, after.codecId);
@@ -168,17 +170,19 @@ async function run(browser, index, source, renderer) {
     assert.equal(await closed, 0, 'Publisher failed during streaming or shutdown');
     const logs = fs.readFileSync(path.join(directory, 'publisher.log'), 'utf8');
     const active = logs.match(/Video encoder selected .*active='([^']+)'/)?.[1];
+    const viewer = motion && { cpuViewer, pictures, viewerMotionFps: pictures.distinct * 1000 / elapsedMs,
+      sourceFps: (end - start) * 1000 / elapsedMs };
     if (noTrace) {
       // Keep the comparison independent of publisher-side readback and tracing.
       const stats = { index, encoder, active, codec, rate, renderer, trace: false,
-        sourceFps: (end-start)*1000/elapsedMs, fps, pictures, viewerMotionFps: pictures.distinct*1000/elapsedMs,
+        fps, ...viewer,
         packetLoss: after.packetsLost - before.packetsLost, ...quality };
       console.log(stats);
       fs.writeFileSync(path.join(directory, 'stats.json'), JSON.stringify(stats, null, 2));
       assert(!fs.existsSync(trace) && active && codec?.toLowerCase() === 'video/' + videoCodec);
       assert(stats.sourceFps >= 50 && fps >= rate - 2, 'Check motion comparison cadence');
       assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
-      assert(stats.viewerMotionFps >= rate * .75, 'Too few distinct pictures displayed');
+      assert(stats.viewerMotionFps >= rate * .75, 'Too few distinct pictures sampled in viewer');
       return;
     }
     const rows = fs.readFileSync(trace, 'utf8').trim().split(/\r?\n/).map(line => line.split(','));
@@ -231,6 +235,11 @@ async function run(browser, index, source, renderer) {
       return { frames: frames.length, unreadable: frames.length - ids.length,
         changes: ids.filter((id, i) => !i || ids[i-1] !== id).length };
     }
+    // A successfully warmed MFT is discarded before live input. Only split
+    // at an explicit replacement, and keep any subsequent refusal fatal.
+    const replacement = logs.indexOf("[VideoEncoder] Replacing warmed Media Foundation encoder '" + active + "' before live input");
+    const liveStart = Math.max(0, replacement);
+    const refusal = '[MFEncoder] Async input backpressure';
     const stats = { ...(repair && {repair}), index, encoder, active, codec, rate, source: spout ? 'spout' : 'window', fps, freshFps, tail,
       ...(timing && { captureStamps: captured.length, repeatedCaptures: repeats(captured),
         submitStamps: submitted.length, repeatedSubmissions: repeats(submitted),
@@ -252,7 +261,7 @@ async function run(browser, index, source, renderer) {
       ...(motion && { renderer, arrivals: rows.filter(r => r[0] === 'capture-arrival').length,
         rejected: rows.filter(r => r[0] === 'capture-rejected').length,
         capturePictures: pictureCounts('capture'), submitPictures: pictureCounts('submit'),
-        pictures, viewerMotionFps: pictures.distinct * 1000 / elapsedMs, sourceFps: (end-start)*1000/(after.timestamp-before.timestamp) }),
+        ...viewer }),
       ...(profileCpu && { cpuMean: usage.reduce((s,v) => s+v,0) / usage.length }),
       ...(spout && { bufferedReadback: /Using (buffered texture|DX11 staging) readback/.test(logs) }),
       width: after.frameWidth, height: after.frameHeight, jitterBufferMs, decodeMs,
@@ -264,7 +273,8 @@ async function run(browser, index, source, renderer) {
       drains: (logs.match(/NVIDIA MFT drained/g) || []).length,
       shutdowns: (logs.match(/NVIDIA MFT activation shutdown complete/g) || []).length,
       incompleteDrains: (logs.match(/NVIDIA MFT drain incomplete/g) || []).length,
-      backpressure: logs.includes('[MFEncoder] Async input backpressure') || logs.includes('FFmpeg input queue is full') };
+      warmupBackpressure: logs.slice(0, liveStart).includes(refusal),
+      backpressure: logs.includes(refusal, liveStart) || logs.includes('FFmpeg input queue is full') };
     console.log(stats);
     fs.writeFileSync(path.join(directory, 'stats.json'), JSON.stringify(stats, null, 2));
     if (timing) {
@@ -305,7 +315,7 @@ async function run(browser, index, source, renderer) {
       assert(repair?.maxDistance > 512 && repair.maxAge >= (retryLoss ? 380 : 450), 'No resend beyond the previous packet window');
     } else assert.equal(stats.packetLoss, 0, 'Receiver packet loss');
     assert.equal(stats.receiverDropped, 0, 'Receiver dropped decoded video');
-    assert.equal(stats.backpressure, false, 'Encoder refused input');
+    assert.equal(stats.backpressure, false, 'Live encoder refused input');
     assert.equal(missing, 0, 'Unmatched video submission before teardown');
     assert.deepEqual(packetPts, submits.slice(0, submits.length - tail).map(row => row[3]),
       'Encoder returned a duplicate, unknown or out-of-order packet');
@@ -315,7 +325,7 @@ async function run(browser, index, source, renderer) {
       assert(stats.sourceFps >= 50, 'Source too slow');
       assert(stats.capturePictures.changes > 0 && stats.submitPictures.changes > 0 &&
         pictures.distinct > 0, 'No readable motion markers');
-      assert(stats.viewerMotionFps >= rate * .75, 'Too few distinct pictures displayed');
+      assert(stats.viewerMotionFps >= rate * .75, 'Too few distinct pictures sampled in viewer');
     }
     if (motion || spout) assert(freshFps >= rate * 5 / 6, 'Too few distinct captures for the motion benchmark');
     if (spout) {
@@ -355,7 +365,9 @@ async function run(browser, index, source, renderer) {
       }
       requestAnimationFrame(draw);
     });
-    browser = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required'] });
+    // Optional control for readback stalls. Keep the WebGL source and publisher on their usual GPUs.
+    browser = await chromium.launch({ channel: 'chrome',
+      args: ['--autoplay-policy=no-user-gesture-required', ...(cpuViewer ? ['--disable-gpu'] : [])] });
     for (let i = 0; i < +count * (cases?.length ?? 1); ++i) {
       try { await run(browser, i, page, renderer); }
       catch (e) { console.error(i, e); process.exitCode = 1; }
