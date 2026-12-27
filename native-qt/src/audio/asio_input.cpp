@@ -179,7 +179,9 @@ struct Input {
 
     void dispatchBlock(StreamChunk &&chunk, const std::atomic<bool> &capturing,
                        const WindowAudioCaptureCore::StreamCallback &callback) {
-        if (frames <= rate * .050) {
+        // Keep callback intervals below the mixer's 40 ms restart reserve,
+        // leaving room for the first loopback packets and scheduling jitter.
+        if (frames <= rate * .020) {
             callback(std::move(chunk));
             return;
         }

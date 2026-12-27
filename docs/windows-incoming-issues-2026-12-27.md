@@ -45,14 +45,40 @@ A local Chunkcast relay received audio-only streams from the packaged Windows ap
 
 The Windows package sent a synthetic ASIO microphone to a local Chunkcast relay. FFmpeg decoded the received audio. The physical Focusrite was disconnected.
 
-- With system playback starting and stopping five times, the old mixer left 210?240 ms gaps in the tone at playback stops. That run also logged 23 dropped driver blocks. The revised mixer gives loopback 50 ms to resume, then sends the queued microphone samples in order. Three runs had zero dropped blocks and no gaps longer than 20 ms. Brief 10?20 ms dips remained, mostly when playback started.
-- Omitting a 10 ms callback every 200 ms previously delayed the 16-second mark to 16.64 seconds. With accumulated missing time padded in 20 ms steps, the relay reached that mark in 16.03?16.08 seconds across three runs. The change keeps time by inserting silence. It cannot restore missing speech.
+- With system playback starting and stopping five times, the old mixer left 210–240 ms gaps in the tone at playback stops. That run also logged 23 dropped driver blocks. The revised mixer gives loopback 50 ms to resume, then sends the queued microphone samples in order. Three runs had zero dropped blocks and no gaps longer than 20 ms. Brief 10–20 ms dips remained, mostly when playback started.
+- Omitting a 10 ms callback every 200 ms previously delayed the 16-second mark to 16.64 seconds. With accumulated missing time padded in 20 ms steps, the relay reached that mark in 16.03–16.08 seconds across three runs. The change keeps time by inserting silence. It cannot restore missing speech.
 - The jitter control delayed callbacks by 12 ms and delivered every sample. The final run decoded 18.39 seconds of tone with no silent intervals. An earlier run had one 20 ms dip.
 - With 16,384 frames per callback at 44.1 kHz and no system playback, the old 250 ms queue cap cut off part of each 372 ms block. The relay decoded 4.01 seconds of silence in 13.19 seconds of audio. Keeping whole blocks fixed the truncation, but cycling system playback could still produce gaps up to 210 ms and extend a 23-second stream to 23.59 seconds.
-- The ASIO worker now delivers blocks longer than 50 ms in approximately 10 ms slices using the driver callback time and sample offsets. The large-block run with playback changes decoded 22.79 seconds in 23 seconds with a longest dip of 20 ms. A repeat on the final executable yielded the same duration and a longest dip of 30 ms. The microphone-only run decoded 13.19 seconds with no silent stretches. Large hardware buffers still delay the microphone.
+- In this earlier build, the ASIO worker delivered blocks longer than 50 ms in approximately 10 ms slices using the driver callback time and sample offsets. The large-block run with playback changes decoded 22.79 seconds in 23 seconds with a longest dip of 20 ms. A repeat on the final executable yielded the same duration and a longest dip of 30 ms. The microphone-only run decoded 13.19 seconds with no silent stretches. Large hardware buffers still delay the microphone.
 - In the packaged GUI, clicking **Mute** for 3.61 seconds with the same 372 ms input blocks produced 3.96 seconds of silence between tones. **Unmute** now excludes timestamped samples captured before the click, including slices waiting in the worker.
 - With the microphone offline, the relay disconnected twice. All three segments used the same room. The first decoded from tone to silence, the second stayed silent and the third went from silence back to tone after the driver returned.
 - In a separate local WebRTC session, Chrome received 792,480 audio samples and decoded 496 video frames during 16.5 seconds with four playback cycles. Chrome reported zero lost audio packets and 1,440 concealed samples. Its audio energy counter stayed at zero, so a Web Audio analyser checked the decoded waveform directly. It detected signal in 177 of 178 observations across the session. On the final executable, the same scenario yielded 792,960 received audio samples, 495 decoded video frames, zero audio packet loss, zero concealed samples and signal in 176 of 177 observations.
+
+## Repeated playback starts with a live microphone
+
+The packaged Windows app mixed a synthetic ASIO microphone with the default system output. A local Chunkcast relay measured elapsed time from connection to each complete 400 ms audio cluster. FFmpeg decoded the received stream. Each run started and stopped playback 48 times in about 23 seconds. These measurements describe the sender timeline.
+
+At `6d656f0`, the relay received 24.4 seconds of media in 23.109 seconds with zero ASIO drops. The decoded microphone tone had 880 ms of dips in total. Each restart sent some playback separately from the microphone. Emptying the microphone queue at every pause let the extra time accumulate.
+
+The mixer now keeps up to 40 ms of queued microphone audio when playback goes idle. A microphone callback gap over 40 ms can increase that target to the observed interval plus 30 ms, capped at 140 ms. The higher target lasts until a gap over 250 ms or a capture reset. This can add microphone delay. A disconnected input can lose its buffered tail. Mute silences queued samples and keeps their timing. The ASIO delivery worker now paces blocks over 20 ms in roughly 10 ms slices.
+
+The ASIO ring now aims for 128 ms of space for callbacks that arrive together. The worker still drains it immediately. A 48 kHz device with 480 frames per block has 16 slots, up from eight. The 64-slot cap means very short buffers can still overflow in a 100 ms stall. The maximum ring allocation remains 32 MiB.
+
+The following runs used the new mixer with the original ring capacity.
+
+| Synthetic microphone input | Elapsed seconds at 24.4 s of media | Observations |
+|---|---:|---|
+| 480 frames at 48 kHz | 24.422 | All 48 playback bursts detected at 1,300 Hz. One 20 ms dip in the 300 Hz mic tone. |
+| 2,048 frames at 44.1 kHz | 24.407 | One 10 ms mic dip. Without pacing these blocks, the same checkpoint arrived at 24.015 s. |
+| Omit 10 ms every 200 ms | 24.453 | The lost input left gaps of 10–30 ms. |
+| Deliver 10 ms of audio every 10.07 ms | 24.421 | The slow clock left 110 ms of dips in total. |
+| Delay 100 ms each second, then catch up | 24.407 | The driver queue dropped 22 blocks. The longest mic dip was 90 ms. |
+
+With the larger ring and normal 10 ms callbacks, the 24.4-second mark arrived in 24.391 seconds. All 48 playback bursts were present. Three dips in the mic tone totaled 40 ms.
+
+With the larger ring, both 100 ms stall runs had zero driver drops. Microphone-only output decoded to 18.39 seconds with no silent spans. With 48 playback restarts, the 24.4-second mark arrived at 24.250 seconds. The microphone signal dipped for 120 ms at the first restart, then for 10 ms and 30 ms. Extra capacity preserves late samples but cannot mix them into playback that has already been sent.
+
+In the packaged GUI, muting during idle and during playback produced 1.65 and 1.49 seconds of microphone silence. All four playback bursts remained in the received audio. In the separate local Chrome WebRTC run with four playback cycles, the receiver counted 792,480 audio samples and 496 decoded video frames in 16.5 seconds, with zero lost audio packets and zero concealed samples.
 
 ## Audio selection and routing
 

@@ -141,6 +141,63 @@ class VersusAppTestAccess {
         app.live_ = false;
     }
 
+    static void verifyRepeatedMicHandoff() {
+        VersusApp app;
+        app.live_ = true;
+        app.audioOutputChannels_ = 2;
+        constexpr int64_t block = 100000; // 10 ms
+        int64_t now = 10000000;
+        auto mic = [&](int64_t lastMic = INT64_MAX) {
+            // Scheduling pauses in the synthetic loop are not input stalls.
+            app.lastAdditionalAudioChunkMs_ = lastMic;
+            app.handleAdditionalAudioChunk({std::vector<float>(960, 0.25f), 48000, 2, now});
+            app.lastAdditionalAudioChunkMs_ = INT64_MAX;
+            now += block;
+        };
+        // Seed 40 ms of mic callbacks while loopback is going idle.
+        app.lastPrimaryAudioChunkMs_ = INT64_MAX;
+        for (int i = 0; i < 4; ++i) mic();
+        app.lastPrimaryAudioChunkMs_ = 1;
+        mic();
+        const auto start = app.audioPts100ns_.load();
+        for (int i = 0; i < 100; ++i) {
+            // The first 30 ms of playback arrive before the next mic callback.
+            for (int j = 0; j < 3; ++j)
+                app.handlePrimaryAudioChunk({std::vector<float>(960), 48000, 2, now + j * block});
+            app.lastPrimaryAudioChunkMs_ = INT64_MAX;
+            for (int j = 0; j < 7; ++j) mic();
+            app.lastPrimaryAudioChunkMs_ = 1;
+            mic();
+            QCOMPARE(app.audioPts100ns_.load(), start + (i + 1) * 8 * block);
+            QCOMPARE(app.additionalAudioBuffer_.size(), size_t{4 * 960});
+        }
+        app.setMicrophoneMuted(true);
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{4 * 960});
+        QVERIFY(std::all_of(app.additionalAudioBuffer_.begin(), app.additionalAudioBuffer_.end(),
+                            [](float v) { return v == 0.0f; }));
+        // A long callback interval increases the reserve, up to its limit.
+        app.additionalAudioBuffer_.assign(20 * 960, 0.5f);
+        std::vector<float> playback(960);
+        app.mixAdditionalAudioInto(playback, 48000, 2);
+        QCOMPARE(playback.front(), 0.5f);
+        app.lastPrimaryAudioChunkMs_ = 1;
+        const auto time = std::chrono::steady_clock::now().time_since_epoch();
+        mic(std::chrono::duration_cast<std::chrono::milliseconds>(time).count() - 120);
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{14 * 960});
+
+        // A stale buffer cannot be replayed when either input comes back.
+        app.lastAdditionalAudioChunkMs_ = 1;
+        playback.assign(960, 0.0f);
+        app.mixAdditionalAudioInto(playback, 48000, 2);
+        QCOMPARE(playback.front(), 0.0f);
+        QVERIFY(app.additionalAudioBuffer_.empty());
+        app.additionalAudioBuffer_.assign(960, 0.5f);
+        app.lastPrimaryAudioChunkMs_ = 1;
+        mic(1);
+        QVERIFY(app.additionalAudioBuffer_.empty());
+        app.live_ = false;
+    }
+
     using OpaquePeer = std::shared_ptr<void>;
     struct OfferDispatch {
         uint64_t sequence = 0;
@@ -966,6 +1023,7 @@ class TestWebRtcClient : public QObject {
     Q_OBJECT
 
   private slots:
+    void testRepeatedMicHandoff() { versus::app::VersusAppTestAccess::verifyRepeatedMicHandoff(); }
     void testMicHandoff() { versus::app::VersusAppTestAccess::verifyMicHandoff(); }
     void testVideoSendFailureClassification();
     void testVideoSendAcrossRemoteClose_data();

@@ -5,9 +5,13 @@
 #include <iostream>
 
 using versus::audio::detail::asioQueueCapacity;
-static_assert(asioQueueCapacity(48000, 48) == 32);
-static_assert(asioQueueCapacity(48000, 64) == 32);
-static_assert(asioQueueCapacity(48000, 512) == 8);
+static_assert(asioQueueCapacity(48000, 48) == 64);
+static_assert(asioQueueCapacity(48000, 64) == 64);
+static_assert(asioQueueCapacity(48000, 480) == 16);
+static_assert(asioQueueCapacity(48000, 512) == 16);
+static_assert(asioQueueCapacity(44100, 2048) == 8);
+static_assert(asioQueueCapacity(384000, 1024) == 32);
+static_assert(asioQueueCapacity(384000, 32768) == 8);
 static_assert(asioQueueCapacity(384000, 1) == 64);
 using versus::audio::advancePastDroppedAudio;
 static_assert(advancePastDroppedAudio(1000000, 1270000, 250000) == 1250000);

@@ -5,13 +5,15 @@
 
 namespace versus::audio::detail {
 
-// Keep space for a short scheduling hiccup even with 1 ms ASIO buffers.
-// The worker drains immediately. Powers of two keep indices valid when
-// the unsigned producer and consumer counters wrap.
+// A driver can release a full 100 ms of callbacks in a burst. Aim for
+// 128 ms of capacity, drained immediately, with power-of-two ring sizes
+// for counter wrap. Keep the eight-block minimum for large buffers.
 inline constexpr unsigned MaxAsioBlocks = 64;
 constexpr unsigned asioQueueCapacity(double sampleRate, long frames) {
     unsigned blocks = 8;
-    while (blocks < MaxAsioBlocks && blocks * frames < sampleRate * .032) blocks *= 2;
+    // Limit growth to 32768 frames per channel (32 MiB at 256 inputs).
+    while (blocks < MaxAsioBlocks && blocks * frames < sampleRate * .128 &&
+           2 * blocks * frames <= 32768) blocks *= 2;
     return blocks;
 }
 

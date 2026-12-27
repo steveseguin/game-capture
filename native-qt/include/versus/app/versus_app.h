@@ -1003,6 +1003,7 @@ class VersusApp {
 #endif
     std::string activeMicrophoneSourceName_ = "none";
     std::deque<float> additionalAudioBuffer_;
+    size_t additionalAudioOverlapFrames_ = 0;
     uint32_t additionalAudioSampleRate_ = 0;
     uint32_t additionalAudioChannels_ = 0;
 
