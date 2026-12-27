@@ -55,21 +55,26 @@ class VideoFec final : public rtc::MediaHandler {
         // Fixed 12-byte headers, no CSRC, extension or padding. XOR the
         // original RTP packets before wrapping them in RED for transmission.
         size_t added = 0;
-        for (size_t start = 0; start + 10 <= count; start += 16) {
-            const size_t end = std::min(count, start + 16);
+        for (size_t start = 0, end; start + 10 <= count; start = end) {
+            // Keep the parity packet budget. Fold a final 1-9 fragments into
+            // the preceding group using RFC 5109's 48-bit mask (four more bytes).
+            end = count - start < 26 ? count : start + 16;
+            const bool longMask = end - start > 16;
+            const size_t headerBytes = longMask ? 18 : 14;
             size_t longest = 0, total = 0;
             for (size_t i = start; i < end; ++i) {
                 longest = std::max(longest, messages[i]->size() - 12);
                 total += messages[i]->size();
             }
             if (longest * 9 > total) continue;
-            auto parity = rtc::make_message(27 + longest);
+            auto parity = rtc::make_message(13 + headerBytes + longest);
             auto *header = reinterpret_cast<uint8_t *>(parity->data());
             std::memcpy(header, messages[start]->data(), 12);
             header[1] = 116;
             header[12] = 117;
             auto *fec = header + 13;
-            std::memset(fec, 0, longest + 14);
+            std::memset(fec, 0, headerBytes + longest);
+            if (longMask) fec[0] = 0x40; // L bit
             fec[2] = header[2];
             fec[3] = header[3];
             const uint16_t seq = config_->sequenceNumber++;
@@ -85,7 +90,7 @@ class VideoFec final : public rtc::MediaHandler {
                 fec[8] ^= uint8_t(length >> 8);
                 fec[9] ^= uint8_t(length);
                 fec[12 + (i - start) / 8] |= uint8_t(0x80 >> ((i - start) % 8));
-                for (size_t j = 0; j < length; ++j) fec[14 + j] ^= data[12 + j];
+                for (size_t j = 0; j < length; ++j) fec[headerBytes + j] ^= data[12 + j];
             }
             messages.push_back(std::move(parity));
             ++added;

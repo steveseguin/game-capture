@@ -19,6 +19,7 @@
 #include "versus/webrtc/media_clock.h"
 #include "../src/webrtc/capture_sr_reporter.h"
 #include "../src/webrtc/video_recovery.h"
+#include "../src/webrtc/video_fec.h"
 #include "../src/webrtc/video_pacer.h"
 #include "../src/webrtc/video_send_failure.h"
 #include <set>
@@ -929,6 +930,7 @@ class TestWebRtcClient : public QObject {
     void testH264CodedDimensionsSelectLevel();
     void testSenderReportClockIgnoresEncoderDelay();
     void testOpusNackOffer();
+    void testVideoFecCoverage();
     void testDirectVideoHistory();
     void testDirectVideoRepairFailureIsolation();
     void testWhipRepairNegotiationAndRtx();
@@ -1456,6 +1458,71 @@ void TestWebRtcClient::testOpusNackOffer() {
         QVERIFY(offer.find("a=rtcp-fb:111 nack\r\n") != std::string::npos);
         QCOMPARE(offer.find("a=rtcp-fb:112 nack\r\n") != std::string::npos, channels == 6);
         QVERIFY(offer.find("a=rtcp-fb:63 nack") == std::string::npos);
+    }
+}
+
+void TestWebRtcClient::testVideoFecCoverage() {
+    using namespace versus::webrtc;
+    auto feedback = std::make_shared<ReceiverFeedback>();
+    auto config = std::make_shared<rtc::RtpPacketizationConfig>(1234, "qa", 96, 90000);
+    VideoFec encoder(config, feedback, [] { return true; });
+    feedback->videoSent(12000, 10);
+    QTest::qSleep(1050);
+    uint8_t block[24]{};
+    block[4] = 2; // A receiver report of 2/256 loss enables light-loss FEC.
+    feedback->received(block);
+    feedback->videoSent(12000, 10);
+    QVERIFY(feedback->videoStats().fecActive);
+
+    for (const size_t count : {9, 10, 16, 17, 23, 25, 26, 32, 33, 41, 42}) {
+        rtc::message_vector packets;
+        constexpr uint16_t base = 65528;
+        for (size_t i = 0; i < count; ++i) {
+            auto packet = recoveryPacket(uint16_t(base + i), 1200 - i);
+            auto *header = reinterpret_cast<rtc::RtpHeader *>(packet->data());
+            header->setMarker(i + 1 == count);
+            (*packet)[12] = std::byte(i);
+            packets.push_back(packet);
+        }
+        config->sequenceNumber = uint16_t(base + count);
+        encoder.outgoing(packets, {});
+        QCOMPARE(packets.size(), count + (count + 6) / 16);
+        if (count < 10) continue;
+        size_t covered = 0;
+        for (size_t k = count; k < packets.size(); ++k) {
+            const auto *data = reinterpret_cast<const uint8_t *>(packets[k]->data());
+            QCOMPARE(data[12], 117);
+            const auto *fec = data + 13;
+            QCOMPARE(uint16_t(fec[2] * 256 + fec[3]), uint16_t(base + covered));
+            const size_t maskBits = (fec[0] & 0x40) ? 48 : 16;
+            const size_t payload = 12 + maskBits / 8;
+            const size_t bytes = fec[10] * 256 + fec[11];
+            QCOMPARE(packets[k]->size(), 13 + payload + bytes);
+            // Recover the group ending in the frame marker. Check the RED
+            // payload type, marker, length and every byte including zero padding.
+            std::vector<uint8_t> recovered(fec + payload, fec + payload + bytes);
+            unsigned length = fec[8] * 256 + fec[9];
+            uint8_t markerAndType = fec[1];
+            const size_t start = covered;
+            for (size_t bit = 0; bit < maskBits; ++bit) {
+                if (!(fec[12 + bit / 8] & (0x80 >> (bit % 8)))) continue;
+                QCOMPARE(start + bit, covered);
+                QVERIFY(covered < count);
+                const auto &packet = *packets[covered++];
+                if (covered == count) continue; // Simulate losing the final fragment.
+                length ^= unsigned(packet.size() - 13);
+                markerAndType ^= uint8_t(packet[12]) | (uint8_t(packet[1]) & 128);
+                QVERIFY(packet.size() - 13 <= bytes);
+                for (size_t j = 13; j < packet.size(); ++j) recovered[j - 13] ^= uint8_t(packet[j]);
+            }
+            if (covered == count) {
+                QCOMPARE(length, unsigned(1200 - (count - 1) - 12));
+                QCOMPARE(markerAndType, 128 + 96);
+                QCOMPARE(recovered.front(), uint8_t(count - 1));
+                for (size_t j = 1; j < bytes; ++j) QCOMPARE(recovered[j], j < length ? 0x37 : 0);
+            }
+        }
+        QCOMPARE(covered, count);
     }
 }
 

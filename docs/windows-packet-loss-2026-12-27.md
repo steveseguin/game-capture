@@ -2,7 +2,7 @@
 
 For a VDO.Ninja viewer on a connection with about 100 ms round-trip time, **start at `&buffer=400` when audio and video are both affected**. Try `&buffer=200` for a shorter delay if losses are brief. The extra playout time adds latency. Neither bitrate cuts nor a larger buffer consistently eliminated freezes when retries were also lost.
 
-These are short local experiments with the packaged Windows candidate at `d10d085`, SHA-256 `745b3fefb48b1cb02e69f09852e1fecf9441225b7855750f2587129439c8f040`. Windows 11 Pro build 26200, Chrome 143.0.7499.4, TITAN RTX. A local relay added 45 ms each way. The measurements below use synthetic signals and loss. The contributor's 346-second trace and macOS viewer were unavailable. Some independent audio and video trials ran concurrently. No transport defaults changed.
+Except where indicated, these are short local experiments with the packaged Windows candidate at `d10d085`, SHA-256 `745b3fefb48b1cb02e69f09852e1fecf9441225b7855750f2587129439c8f040`. Windows 11 Pro build 26200, Chrome 143.0.7499.4, TITAN RTX. A local relay added 45 ms each way. The measurements below use synthetic signals and loss. The contributor's 346-second trace and macOS viewer were unavailable. Some independent audio and video trials ran concurrently. No transport defaults changed.
 
 ## Audio in the actual viewer
 
@@ -55,6 +55,34 @@ For [#29](https://github.com/steveseguin/game-capture/issues/29), a 1080p Spout 
 
 At 600 ms both receivers reported unrecovered packets without reporting a freeze. At 800 ms every packet returned in the repeat run, yet Chrome reported 1.19 and 1.26 seconds frozen. One unrecovered H.264 packet in the first 800 ms run had retries at 99, 230 and 334 ms and none after the withholding window. The relay observes packets, not the sender's internal decisions. The results do not establish whether Chrome stopped requesting each missing packet or a request went unanswered. Extending the sender history alone would not address the freezes with full recovery.
 
+## Direct H.264 video FEC
+
+Video FEC is opt-in. The direct H.264 viewer must accept both RED and ULPFEC. The HEVC runs above rely on retransmissions. Audio RED is independent. The publisher checks feedback about once a second. It needs a video report less than three seconds old, loss or repair demand of at least 0.25% and below 4%, and no round-trip time increase over 40 ms. A short burst can finish before protection starts. The sender also skips frames under ten packets and groups that would cost too much bandwidth.
+
+Previously the sender split each frame into groups of 16 packets and left a final group of one to nine unprotected. For a 23-packet frame, losing even one of the last seven packets required a retransmission. The fix includes those fragments in the previous group with the [long mask in RFC 5109](https://www.rfc-editor.org/rfc/rfc5109.html#section-7). This adds four header bytes to the affected parity packet. Each parity packet can restore one missing member of its group.
+
+The comparison used the baseline above and a packaged Windows build with the mask change (SHA-256 `15a5ea85f04ba80d6eee65ac715b287f24681eea4b9446c84de8220e1ead6275`). Both used the local Chrome receiver, 45 ms each way, a 200 ms viewer target, FFmpeg NVENC H.264 at 1080p60 and 12 Mbps, and the detailed Spout pattern. After an eight-packet burst to trigger FEC, the relay dropped the last media packet of selected RED frames with the previously uncovered tail. It blocked every retry of those packets and matched their RTP timestamps to Chrome video frame callbacks. Chrome still counted the missing original packets as loss. A callback confirms presentation, though the browser can skip callbacks.
+
+| 12-second trial | Target frames observed / targeted | Decoded fps | Freezes | Seconds frozen |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 0/52 | 27.62 | 6 | 6.87 |
+| Longer mask | 88/104 | 60.00 | 0 | 0 |
+| Longer mask, repeat | 15/17 | 59.98 | 0 | 0 |
+| Longer mask, final harness | 15/17 | 60.05 | 0 | 0 |
+
+The number of targets varied with frame sizes and how long FEC stayed active. The check requires at least ten targets, callbacks for at least 75% of them, successful recovery of the initial burst, the expected RTP loss and the usual cadence checks.
+
+**Media versus parity loss.** Two seven-second comparisons used the same eight-packet trigger followed by twelve individual losses at least 100 packets apart. Both allowed all retries. The relay identified parity by its position after the media marker at the same RTP timestamp on this ordered local path. All 20 packets returned in each run.
+
+| Dropped after trigger | Decoded fps | Freezes | Seconds frozen |
+| --- | ---: | ---: | ---: |
+| RED media packets | 60.07 | 0 | 0 |
+| RED parity packets | 53.43 | 2 | 0.94 |
+
+The parity run failed the freeze check. Media and parity share one RTP sequence space. The result shows that even a gap in recovery traffic can coincide with playback stalls. It does not identify which receiver step stalled. The mask change cannot restore a missing parity packet. In separate ordinary burst checks with video FEC off, the patched build returned 72/72 for each of H.264 and HEVC at 200 ms, with zero freezes.
+
+**Mixed loss.** In separate nine-second probes with an 800 ms viewer target, the relay dropped every hundredth packet on the video stream, including recovery traffic. With FEC off, 138/138 packets returned and Chrome froze for 1.11 s. With the old FEC, 144/144 returned and Chrome froze for 6.80 s. With the longer mask, 145/145 returned and Chrome froze for 4.18 s. These short runs used different packet counts and do not establish a general advantage for FEC. A returned packet can arrive too late for playback.
+
 ## Hardware status
 
 Windows enumerated Focusrite USB and Thunderbolt ASIO drivers but neither initialized in the packaged app. The selected input stayed off. No Scarlett 16i16 or Fireface UCX endpoint was connected. No physical six-input, reconnect or live buffer-change result is claimed for this build. See the [versioned ASIO evidence](multichannel-acceptance.md#windows-asio-hardware-and-routing) for the earlier community pass.
@@ -72,4 +100,7 @@ For video, run the packaged app and `spout_test_sender` on the same GPU. Start t
 ```powershell
 node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 12 --spout-sender=LossQA --cases=ffmpeg_nvenc.h264,ffmpeg_nvenc.h265 --burst-loss=12 --viewer-buffer-ms=200
 node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 12 --spout-sender=LossQA --cases=ffmpeg_nvenc.h264,ffmpeg_nvenc.h265 --burst-loss=1 --withhold-ms=380 --viewer-buffer-ms=800
+node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 12 --spout-sender=LossQA --ffmpeg-h264 --fec-loss=tail
+node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 7 --spout-sender=LossQA --ffmpeg-h264 --fec-loss=media
+node native-qt/e2e/windows-nvidia-loopback.js $exe $reports 1 7 --spout-sender=LossQA --ffmpeg-h264 --fec-loss=parity
 ```

@@ -2,7 +2,7 @@
 // Test-only ICE candidate relay. Restrict destinations and senders to this host.
 // The encrypted DTLS/SRTP payload is forwarded unchanged; only RTP is dropped.
 const dgram=require('dgram'),os=require('os');
-exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,withholdMs=0,burstPackets=0}={}) {
+exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,withholdMs=0,burstPackets=0,fecLoss}={}) {
   const local=new Set(Object.values(os.networkInterfaces()).flat().filter(a=>a.family==='IPv4').map(a=>a.address));
   const relays=new Map();let percent=0,closed=false;
   async function candidate(value,uuid,session) {
@@ -19,9 +19,32 @@ exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,with
       // Use a time schedule for bitrate comparisons. A packet-count interval
       // would inject twice as many losses when the bitrate doubles.
       let nextBurst, remaining=0;
-      function dropProbe(count) {
+      let frameTime, fragments=0, lastDrop=0, prime=8, marked=false, targets=0;
+      function dropProbe(count,data,ts) {
+        if(fecLoss) {
+          // The marker ends the media fragments, before any parity for this frame.
+          if(ts!==frameTime){frameTime=ts;fragments=0;marked=false;}
+          const parity=marked, marker=!!(data[1]&128);
+          if(marker)marked=true;
+          ++fragments;
+          if(!percent)return false;
+          // Trigger light-loss protection with a short, repairable burst.
+          if(prime){--prime;lastDrop=count;return 'retry';}
+          if((data[1]&127)!==116||count-lastDrop<interval)return false;
+          if(fecLoss==='tail') {
+            // Block all retries of a 1-9 fragment tail after a full 16-packet group.
+            if(!marker||fragments<=16||fragments%16===0||fragments%16>9)return false;
+          } else {
+            // Compare an equal number of missing media or parity packets.
+            // Allow normal retransmission in both arms of this comparison.
+            if(marker||parity!==(fecLoss==='parity')||targets>=12)return false;
+          }
+          ++targets;
+          lastDrop=count;
+          return fecLoss==='tail' ? 'block' : 'retry';
+        }
         if(!percent)return false;
-        if(!burstPackets)return count%interval<percent;
+        if(!burstPackets)return count%interval<percent ? 'retry' : false;
         const now=performance.now();
         nextBurst??=now+800;
         if(now>=nextBurst) {
@@ -30,7 +53,7 @@ exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,with
         }
         if(!remaining)return false;
         --remaining;
-        return true;
+        return 'retry';
       }
       relays.set(key,r);
       socket.on('error',e=>r.errors.push(String(e)));
@@ -45,22 +68,28 @@ exports.create=function({probeSsrc,feedbackDelay=0,interval=100,pathDelay=0,with
             if(id===probeSsrc) {
               // Count returns of deliberately withheld sequence numbers on
               // this local path, independently of the receiver's NACK count.
-              const seq=data.readUInt16BE(2), lost=missing.get(seq);
+              const seq=data.readUInt16BE(2), ts=data.readUInt32BE(4);
+              const key=fecLoss ? ts*65536+seq : seq, lost=missing.get(key);
               if(lost) {
                 // Model repeated loss of the same packet without delaying
                 // unrelated media or holding the first NACK at the receiver.
-                if (Date.now()-lost.time<withholdMs) {
+                if (lost.block || Date.now()-lost.time<withholdMs) {
                   s.withheldRetries=(s.withheldRetries||0)+1;
                   r.dropped++;
                   return;
                 }
-                missing.delete(seq);
+                missing.delete(key);
                 s.repaired=(s.repaired||0)+1;
                 s.maxDistance=Math.max(s.maxDistance||0,s.received-lost.index);
                 s.maxAge=Math.max(s.maxAge||0,Date.now()-lost.time);
-              } else if(dropProbe(s.received)) {
-                missing.set(seq,{index:s.received,time:Date.now()});
-                r.dropped++;s.dropped++;return;
+              } else {
+                const drop=dropProbe(s.received,data,ts);
+                if(drop) {
+                  const block=drop==='block';
+                  if(block)(s.fecTimestamps??=[]).push(ts);
+                  missing.set(key,{index:s.received,time:Date.now(),block});
+                  r.dropped++;s.dropped++;return;
+                }
               }
             } else if(!probeSsrc&&percent>0&&r.rtp%100<percent){r.dropped++;s.dropped++;return;}
           }

@@ -11,7 +11,7 @@ const { WebSocketServer } = require('ws');
 
 const [exe, reports, count = '2', seconds = '12'] = process.argv.slice(2);
 assert(exe && reports && +seconds >= 2 && Number.isInteger(+count) && +count > 0,
-  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] [--cpu-viewer] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss | --burst-loss=PACKETS [--withhold-ms=380]] [--viewer-buffer-ms=800] [--bitrate-kbps=12000] [--video-pacing]');
+  'Usage: node windows-nvidia-loopback.js <packaged exe> <reports> [runs] [seconds] [--motion [--no-trace] [--cpu-viewer] | --spout-sender=name [--timestamps | --color-bars]] [--ffmpeg-h264 | --hevc | --cases=amf.h264,qsv.h265,...] [--resolution=1920x1080] [--fps=30|60] [--profile-cpu] [--delayed-nack | --retry-loss | --fec-loss=tail|media|parity | --burst-loss=PACKETS [--withhold-ms=380]] [--viewer-buffer-ms=800] [--bitrate-kbps=12000] [--video-pacing]');
 const publisher = path.resolve(exe);
 assert(fs.existsSync(path.join(path.dirname(publisher), 'platforms/qwindows.dll')));
 const output = path.resolve(reports, randomUUID());
@@ -25,6 +25,9 @@ assert(!cpuViewer || motion, 'Use --cpu-viewer only for the window motion compar
 const noTrace = process.argv.includes('--no-trace');
 assert(!noTrace || motion, 'Use --no-trace only for the window motion comparison');
 const delayedNack = process.argv.includes('--delayed-nack');
+const fecLoss = process.argv.find(s => s.startsWith('--fec-loss='))?.slice('--fec-loss='.length);
+assert(fecLoss === undefined || ['tail','media','parity'].includes(fecLoss), 'Invalid --fec-loss');
+const fecTail = fecLoss === 'tail';
 const retryLoss = process.argv.includes('--retry-loss');
 function integerOption(name, fallback, min, max) {
   const arg = process.argv.find(s => s.startsWith('--' + name + '='));
@@ -36,9 +39,9 @@ function integerOption(name, fallback, min, max) {
 const burstPackets = integerOption('burst-loss', 0, 1, 100);
 const withholdMs = integerOption('withhold-ms', 0, 0, 1000);
 const bitrate = integerOption('bitrate-kbps', 12000, 250, 100000);
-const viewerBuffer = integerOption('viewer-buffer-ms', 800, 0, 4000);
+const viewerBuffer = integerOption('viewer-buffer-ms', fecLoss ? 200 : 800, 0, 4000);
 const paced = process.argv.includes('--video-pacing');
-const lossModes = [delayedNack, retryLoss, burstPackets].filter(Boolean).length;
+const lossModes = [delayedNack, retryLoss, burstPackets, fecLoss].filter(Boolean).length;
 assert(lossModes <= 1, 'Choose a single loss pattern');
 assert(!noTrace || !lossModes, 'Run the loss probe separately');
 assert(!withholdMs || burstPackets, 'Use --withhold-ms with --burst-loss');
@@ -61,6 +64,7 @@ if (timestamps) assert(width * 9 === height * 16, 'Use 16:9 output for the times
 const hevc = process.argv.includes('--hevc'), avc = process.argv.includes('--ffmpeg-h264');
 assert(Number(hevc) + Number(avc) + Number(requested !== undefined) <= 1, 'Choose one encoder selection method');
 const cases = requested?.split(',') ?? (hevc ? ['ffmpeg_nvenc.h265'] : avc ? ['ffmpeg_nvenc.h264'] : null);
+if (fecLoss) assert(spout && !cases?.some(c => !c.endsWith('.h264')), 'Use H.264 and a detailed Spout source for FEC');
 for (const entry of cases ?? []) {
   assert(/^(?:(?:auto|nvenc)\.h264|(?:ffmpeg_nvenc|qsv|amf)\.(?:h264|h265|av1)|software\.(?:h264|h265|av1|vp9))$/.test(entry),
     'Unsupported encoder.codec case ' + entry);
@@ -75,9 +79,11 @@ async function run(browser, index, source, renderer) {
   const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
   await new Promise(resolve => server.once('listening', resolve));
   const events = [];
+  // Keep the twelve matched drops within one feedback window at 12 Mbps.
+  const interval = fecTail ? 145 : fecLoss ? 100 : 3000;
   const relay = lossModes > 0 && require('./udp-loss-relay').create(delayedNack
     ? {probeSsrc:2222222, feedbackDelay:450, interval:1500}
-    : {probeSsrc:2222222, pathDelay:45, interval:3000, burstPackets, withholdMs: retryLoss ? 380 : withholdMs});
+    : {probeSsrc:2222222, pathDelay:45, interval, fecLoss, burstPackets, withholdMs: retryLoss ? 380 : withholdMs});
   let socket;
   server.on('connection', ws => {
     socket = ws;
@@ -92,7 +98,7 @@ async function run(browser, index, source, renderer) {
   const log = fs.openSync(path.join(directory, 'publisher.log'), 'w');
   const trace = path.join(directory, 'frames.csv');
   const input = spout ? [spout, '--source=spout'] : ['--window=' + title, '--source=window'];
-  const app = spawn(publisher, ['--headless', ...input, '--audio-source=none', ...(paced ? ['--video-pacing'] : []),
+  const app = spawn(publisher, ['--headless', ...input, '--audio-source=none', ...(fecLoss ? ['--video-fec'] : []), ...(paced ? ['--video-pacing'] : []),
     '--resolution=' + resolution, '--fps=' + rate, '--bitrate-kbps=' + bitrate, '--video-encoder=' + encoder,
     '--video-codec=' + videoCodec, '--stream=' + streamID, '--server=ws://127.0.0.1:' + server.address().port,
     '--password=false', '--ice-mode=host', '--duration-ms=' + (+seconds * 1000 + (relay ? 11000 : 5500))],
@@ -146,6 +152,10 @@ async function run(browser, index, source, renderer) {
     }, {description: offer.description, bufferMs: relay && viewerBuffer});
     const send = msg => socket.send(JSON.stringify({ UUID: uuid, session: offer.session, streamID, ...msg }));
     if (relay) answer.sdp = answer.sdp.split('\r\n').filter(l => !l.startsWith('a=candidate:')).join('\r\n');
+    if (fecLoss) {
+      assert.match(answer.sdp, /^a=rtpmap:116 red\/90000$/m);
+      assert.match(answer.sdp, /^a=rtpmap:117 ulpfec\/90000$/m);
+    }
     send({ description: answer });
     let consumed = 0, sent = 0;
     await until(async () => {
@@ -168,10 +178,20 @@ async function run(browser, index, source, renderer) {
     const sampleSource = () => ({ draws: window.presentations, time: performance.now() });
     const start = motion && await source.evaluate(sampleSource);
     const before = await page.evaluate(() => readStats());
+    if (fecTail) await page.evaluate(() => {
+      const video = document.querySelector('video');
+      window.presented = [];
+      function record(_, frame) {
+        window.presented.push(frame.rtpTimestamp);
+        video.requestVideoFrameCallback(record);
+      }
+      video.requestVideoFrameCallback(record);
+    });
     if (relay) relay.setLoss(1);
     await wait(+seconds * 1000);
     if (relay) { relay.setLoss(0); await wait(1200); }
     const after = await page.evaluate(() => readStats());
+    const presented = fecTail && new Set(await page.evaluate(() => window.presented));
     const pictures = motion && await page.evaluate(() => window.finishMotion());
     const timing = timestamps && await page.evaluate(() => window.frameTimes);
     const end = motion && await source.evaluate(sampleSource);
@@ -250,6 +270,12 @@ async function run(browser, index, source, renderer) {
     const captured = timing && stamps('capture');
     const submitted = timing && stamps('submit');
     const repair = relay && relay.snapshot().find(r => r.ssrc[2222222]?.dropped)?.ssrc[2222222];
+    if (fecTail && repair) {
+      const targets = repair.fecTimestamps ?? [];
+      repair.fecTargets = targets.length;
+      repair.fecDisplayed = targets.filter(ts => presented.has(ts)).length;
+      delete repair.fecTimestamps;
+    }
     function pictureCounts(stage) {
       const frames = rows.filter(row => row[0] === stage);
       const ids = frames.map(row => Number(row[4])).filter(id => id >= 0);
@@ -287,7 +313,7 @@ async function run(browser, index, source, renderer) {
       ...(spout && { bufferedReadback: /Using (buffered texture|DX11 staging) readback/.test(logs) }),
       width: after.frameWidth, height: after.frameHeight, jitterBufferMs, decodeMs,
       receivedKbps: (after.bytesReceived - before.bytesReceived) * 8 / elapsedMs,
-      ...(relay && {viewerBuffer, ...(burstPackets && {burstPackets, withholdMs}),
+      ...(relay && {viewerBuffer, fecLoss, ...(burstPackets && {burstPackets, withholdMs}),
         pli: after.pliCount - before.pliCount, freezes: after.freezeCount - before.freezeCount,
         freezeSeconds: after.totalFreezesDuration - before.totalFreezesDuration, nacks: after.nackCount - before.nackCount}),
       packetLoss: after.packetsLost - before.packetsLost, submits: submits.length, missing,
@@ -330,11 +356,20 @@ async function run(browser, index, source, renderer) {
       if (suffix === 'nvenc') assert(stats.warmupFrame <= 3, 'NVENC warm-up queued extra frames');
       assert(stats.submitToPacketP50 < 2000 / rate, 'Hardware median delay reached two frames');
     }
-    if (relay) {
+    if (fecTail) {
+      // Chrome counts missing originals even when parity recovers the picture.
+      assert(repair?.fecTargets >= 10, 'Too few RED tails to verify FEC');
+      assert.equal(stats.packetLoss, repair.fecTargets, 'Unexpected RTP loss');
+      assert.equal(repair.repaired + repair.fecTargets, repair.dropped, 'Priming burst was not repaired');
+      assert(repair.fecDisplayed >= .75 * repair.fecTargets, 'Missing FEC-recovered pictures');
+    } else if (relay) {
       assert.equal(stats.packetLoss, 0, 'Unrepaired video loss after settling');
       assert.equal(repair?.repaired, repair?.dropped, 'Missing video retransmission');
       if (retryLoss) assert(repair?.withheldRetries > 0, 'No early retries to withhold');
-      if (burstPackets) {
+      if (fecLoss) {
+        assert.equal(repair?.dropped, 8 + 12, 'Missing FEC comparison packets');
+        assert.equal(stats.freezes, 0, 'Viewer froze during FEC comparison');
+      } else if (burstPackets) {
         assert(repair?.dropped >= Math.floor(+seconds / 2) * burstPackets, 'Missing scheduled packet bursts');
         assert.equal(stats.freezes, 0, 'Viewer froze during burst loss');
       } else {

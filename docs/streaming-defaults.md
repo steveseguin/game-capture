@@ -140,7 +140,7 @@ These higher-resolution values are recommendations, not claims that every game/r
 - MPEG-TS over SRT/UDP/RIST: retain **1,316-byte** packet payloads. RTSP retains **1,200-byte** muxer packet size; RTSP uses TCP unless UDP is explicitly selected. RTMP has no analogous UDP MTU setting.
 - SRT/RIST: **200 ms** initial recovery buffer. Increase for high RTT or burst loss. The Studio API now agrees with the GUI/core default.
 - WHIP: retain **1,500 ms sender repair history** and the existing **500 ms playback smoothing hint**. A receiver may ignore this hint. Studio exposes advanced overrides, including 0 for receiver-selected timing.
-- NACK/RTX/PLI follow negotiated support. Audio RED is offered where implemented, with negotiation fallback. No new Opus in-band FEC or video FEC is claimed. Larger history cannot add receiver support that was not negotiated.
+- NACK/RTX/PLI follow negotiated support. Audio RED is offered where implemented, with negotiation fallback. Opus in-band FEC is off. Direct H.264 video can opt into RED/ULPFEC with `--video-fec` when the viewer negotiates it. See the [Windows loss measurements](windows-packet-loss-2026-12-27.md). Larger history cannot add receiver support that was not negotiated.
 - Avoid B-frames in these live paths: elementary encoder output is matched to input timestamps in order. Advanced overrides need receiver and timestamp validation.
 
 ## Recording and operating systems
