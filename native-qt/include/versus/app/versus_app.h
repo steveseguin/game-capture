@@ -361,7 +361,9 @@ class VersusApp {
     void startAudioCapture(uint32_t selectedWindowProcessId);
     void handlePrimaryAudioChunk(versus::audio::StreamChunk &&chunk);
     void handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk);
-    void mixAdditionalAudioInto(std::vector<float> &samples, uint32_t sampleRate, uint32_t channels);
+    // Returns the number of mic-only frames prepended before playback.
+    size_t mixAdditionalAudioInto(std::vector<float> &samples, uint32_t channels,
+                                  int64_t nowMs, int64_t captureTime100ns);
     void applyAudioGain(std::vector<float> &samples, float gain) const;
     void applyAudioLimiter(std::vector<float> &samples) const;
     void updateAudioLevelMeters(const std::vector<float> &samples,
@@ -1003,7 +1005,13 @@ class VersusApp {
 #endif
     std::string activeMicrophoneSourceName_ = "none";
     std::deque<float> additionalAudioBuffer_;
-    size_t additionalAudioOverlapFrames_ = 0;
+    // Protected by additionalAudioMutex_ with the microphone queue.
+    struct {
+        size_t reserveFrames = 0;
+        size_t playbackFrames = 0;
+        int64_t lastStallMs = 0;
+        int64_t primaryEnd100ns = 0;
+    } micOverlap_;
     uint32_t additionalAudioSampleRate_ = 0;
     uint32_t additionalAudioChannels_ = 0;
 

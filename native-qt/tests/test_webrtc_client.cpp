@@ -175,26 +175,93 @@ class VersusAppTestAccess {
         QCOMPARE(app.additionalAudioBuffer_.size(), size_t{4 * 960});
         QVERIFY(std::all_of(app.additionalAudioBuffer_.begin(), app.additionalAudioBuffer_.end(),
                             [](float v) { return v == 0.0f; }));
-        // A long callback interval increases the reserve, up to its limit.
+        // A delayed mic callback without matching playback should not
+        // increase latency on subsequent playback starts.
         app.additionalAudioBuffer_.assign(20 * 960, 0.5f);
         std::vector<float> playback(960);
-        app.mixAdditionalAudioInto(playback, 48000, 2);
+        app.mixAdditionalAudioInto(playback, 2, 1000, 0);
         QCOMPARE(playback.front(), 0.5f);
         app.lastPrimaryAudioChunkMs_ = 1;
-        const auto time = std::chrono::steady_clock::now().time_since_epoch();
-        mic(std::chrono::duration_cast<std::chrono::milliseconds>(time).count() - 120);
-        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{14 * 960});
+        const auto lateMic = [&] {
+            const auto time = std::chrono::steady_clock::now().time_since_epoch();
+            mic(std::chrono::duration_cast<std::chrono::milliseconds>(time).count() - 120);
+        };
+        lateMic();
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{4 * 960});
+
+        // Playback can continue while late mic samples accumulate. Keep
+        // the actual overlap plus 30 ms, bounded for very long stalls.
+        for (int blocks : {10, 20, 30}) {
+            playback.assign(blocks * 960, 0.0f);
+            app.mixAdditionalAudioInto(playback, 2, 1000, 0);
+            app.additionalAudioBuffer_.assign(30 * 960, 0.25f);
+            lateMic();
+            QCOMPARE(app.additionalAudioBuffer_.size(), size_t(std::min(blocks + 3, 24)) * 960);
+            QCOMPARE(app.micOverlap_.playbackFrames, size_t{0});
+        }
+        // Time alone cannot discard speech. Silence can safely release the
+        // extra reserve without generating an extra block at the encoder.
+        app.micOverlap_.lastStallMs = 1;
+        mic();
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{24 * 960});
+        std::fill(app.additionalAudioBuffer_.begin(), app.additionalAudioBuffer_.end(), 0.0f);
+        app.micOverlap_.primaryEnd100ns = 20000000;
+        app.lastPrimaryAudioChunkMs_ = INT64_MAX;
+        mic();
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{5 * 960});
+        QCOMPARE(app.micOverlap_.reserveFrames, size_t{0});
+        app.lastMixedAudioChunkMs_ = 1000;
+        app.lastAdditionalAudioChunkMs_ = 1000;
+        playback.assign(960, 0.0f);
+        QCOMPARE(app.mixAdditionalAudioInto(playback, 2, 1120, 20000000), size_t{0});
+
+        // A mic-only handoff invalidates the previous playback clock.
+        app.lastPrimaryAudioChunkMs_ = 1;
+        mic();
+        QCOMPARE(app.micOverlap_.primaryEnd100ns, int64_t{0});
 
         // A stale buffer cannot be replayed when either input comes back.
         app.lastAdditionalAudioChunkMs_ = 1;
         playback.assign(960, 0.0f);
-        app.mixAdditionalAudioInto(playback, 48000, 2);
+        app.mixAdditionalAudioInto(playback, 2, 1000, 0);
         QCOMPARE(playback.front(), 0.0f);
         QVERIFY(app.additionalAudioBuffer_.empty());
         app.additionalAudioBuffer_.assign(960, 0.5f);
         app.lastPrimaryAudioChunkMs_ = 1;
         mic(1);
         QVERIFY(app.additionalAudioBuffer_.empty());
+        // First packet after 160 ms of idle time covers the last 10 ms.
+        // Only the actual playback counts towards the next overlap.
+        app.additionalAudioBuffer_.assign(20 * 960, 0.25f);
+        app.lastMixedAudioChunkMs_ = 1000;
+        app.lastAdditionalAudioChunkMs_ = 1000;
+        playback.assign(960, 0.5f);
+        QCOMPARE(app.mixAdditionalAudioInto(playback, 2, 1160, 0), size_t{15 * 480});
+        QCOMPARE(playback.size(), size_t{16 * 960});
+        QCOMPARE(playback.front(), 0.25f);
+        QCOMPARE(playback.back(), 0.75f);
+        QCOMPARE(app.micOverlap_.playbackFrames, size_t{480});
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{4 * 960});
+
+        // A delayed but contiguous packet needs no prefix. A real gap
+        // later in the same mic stall can still use the queued samples.
+        app.micOverlap_ = {};
+        app.additionalAudioBuffer_.assign(20 * 960, 0.25f);
+        app.audioPts100ns_ = 20000000;
+        app.micOverlap_.primaryEnd100ns = 20000000;
+        const auto delayedPlayback = [&](int64_t capture) {
+            const auto time = std::chrono::steady_clock::now().time_since_epoch();
+            const auto last = std::chrono::duration_cast<std::chrono::milliseconds>(time).count() - 120;
+            app.lastAdditionalAudioChunkMs_ = last;
+            app.lastMixedAudioChunkMs_ = last;
+            app.handlePrimaryAudioChunk({std::vector<float>(960), 48000, 2, capture});
+        };
+        delayedPlayback(20000000);
+        QCOMPARE(app.audioPts100ns_.load(), int64_t{20100000});
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{19 * 960});
+        delayedPlayback(21100000);
+        QCOMPARE(app.audioPts100ns_.load(), int64_t{21200000});
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{8 * 960});
         app.live_ = false;
     }
 

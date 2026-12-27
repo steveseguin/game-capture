@@ -70,6 +70,11 @@ namespace {
 constexpr int64_t kPeriodicKeyframeMs = 2500;
 constexpr int64_t kDataInfoIntervalMs = 2000;
 constexpr int64_t kPrimaryAudioActiveWindowMs = 250;
+// Both mixer inputs are normalized to 48 kHz.
+constexpr size_t kAudioFramesPerMs = 48;
+constexpr size_t kMicRestartFrames = 40 * kAudioFramesPerMs;
+constexpr int64_t kMixWaitMs = 50;
+constexpr size_t kMaxMicOverlapFrames = 240 * kAudioFramesPerMs;
 constexpr int64_t kRoomInitGracePeriodMs = 1500;
 constexpr int64_t kDirectInitGracePeriodMs = 1000;
 constexpr int64_t kDisconnectedPeerPruneMs = 90000;
@@ -1363,7 +1368,7 @@ void VersusApp::stopCapture() {
     {
         std::lock_guard<std::mutex> lock(additionalAudioMutex_);
         additionalAudioBuffer_.clear();
-        additionalAudioOverlapFrames_ = 0;
+        micOverlap_ = {};
         additionalAudioSampleRate_ = 0;
         additionalAudioChannels_ = 0;
     }
@@ -3173,7 +3178,7 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
     {
         std::lock_guard<std::mutex> lock(additionalAudioMutex_);
         additionalAudioBuffer_.clear();
-        additionalAudioOverlapFrames_ = 0;
+        micOverlap_ = {};
         additionalAudioSampleRate_ = 0;
         additionalAudioChannels_ = 0;
     }
@@ -3473,16 +3478,16 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
         std::lock_guard<std::mutex> lock(additionalAudioMutex_);
         const auto now = steadyNowMs();
         const auto lastMic = lastAdditionalAudioChunkMs_.exchange(now, std::memory_order_relaxed);
+        const auto playbackFrames = std::exchange(micOverlap_.playbackFrames, size_t{0});
         if (lastMic && now - lastMic > kPrimaryAudioActiveWindowMs) {
             additionalAudioBuffer_.clear();
-            additionalAudioOverlapFrames_ = 0;
-        }
-        // Size the overlap for a late mic batch plus a few playback packets.
-        // Use the longest observed interval, not a running sum of misses:
-        // device clock drift and permanently missing samples never catch up.
-        if (lastMic && now - lastMic > 40 && now - lastMic <= kPrimaryAudioActiveWindowMs) {
-            const auto frames = 48 * std::min<int64_t>(140, now - lastMic + 30);
-            additionalAudioOverlapFrames_ = std::max<size_t>(additionalAudioOverlapFrames_, frames);
+            micOverlap_ = {};
+        } else if (lastMic && now - lastMic > 40 && playbackFrames > kMicRestartFrames) {
+            // Only playback actually sent during a mic gap needs covering.
+            // Allow another 30 ms for the first packets on playback restart.
+            const auto target = std::min(kMaxMicOverlapFrames, playbackFrames + 30 * kAudioFramesPerMs);
+            micOverlap_.reserveFrames = std::max(micOverlap_.reserveFrames, target);
+            micOverlap_.lastStallMs = now;
         }
         additionalAudioSampleRate_ = 48000;
         additionalAudioChannels_ = channels;
@@ -3490,18 +3495,39 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
         if (microphoneMutedAt(chunk.captureTime100ns))
             std::fill(normalizedSamples.begin(), normalizedSamples.end(), 0.0f);
 
+        // Recover normal latency during silence after a temporary stall.
+        // Sending the entire reserve would lengthen the output timeline.
+        const auto normalSamples = kMicRestartFrames * channels;
+        if (micOverlap_.reserveFrames > kMicRestartFrames && now - micOverlap_.lastStallMs >= 3000 &&
+            additionalAudioBuffer_.size() >= normalSamples &&
+            std::all_of(additionalAudioBuffer_.begin(), additionalAudioBuffer_.end(),
+                        [](float sample) { return std::abs(sample) < 0.00003f; })) {
+            const auto excess = std::min(additionalAudioBuffer_.size() - normalSamples,
+                                         (micOverlap_.reserveFrames - kMicRestartFrames) * channels);
+            additionalAudioBuffer_.erase(additionalAudioBuffer_.begin(), additionalAudioBuffer_.begin() + excess);
+            // Keep the playback timestamp for a late but contiguous packet.
+            micOverlap_.reserveFrames = 0;
+            micOverlap_.lastStallMs = 0;
+        }
+
         // Loopback stops delivering callbacks when the endpoint goes idle.
         // Allow normal callback jitter, but drain before the output fills
         // the same interval with silence after 250 ms.
-        constexpr int64_t mixWaitMs = 50;
         const int64_t lastPrimaryMs = lastPrimaryAudioChunkMs_.load(std::memory_order_relaxed);
-        if (lastPrimaryMs > 0 && now - lastPrimaryMs <= mixWaitMs) {
+        if (lastPrimaryMs > 0 && now - lastPrimaryMs <= kMixWaitMs) {
             additionalAudioBuffer_.insert(additionalAudioBuffer_.end(), normalizedSamples.begin(), normalizedSamples.end());
-            // Bound the backlog without clipping a single large ASIO block.
-            const size_t maxSamples = std::max<size_t>(48000 * channels / 4, normalizedSamples.size());
+            // Leave room for mic samples arriving while the mixer waits for
+            // loopback to resume. Keep at least one whole input block.
+            const auto maxFrames = std::max<size_t>(48000 / 4, micOverlap_.reserveFrames + kMixWaitMs * kAudioFramesPerMs);
+            const size_t maxSamples = std::max(maxFrames * channels, normalizedSamples.size());
             while (additionalAudioBuffer_.size() > maxSamples) additionalAudioBuffer_.pop_front();
             return;
         }
+
+        // WASAPI can resume with a timestamp contiguous with its last
+        // packet even though the mic alone has been driving the output.
+        // Only compare playback timestamps within one active interval.
+        micOverlap_.primaryEnd100ns = 0;
 
         // A restarting loopback delivers its first packets before the next
         // mic callback. Keep up to 40 ms of the backlog for that overlap,
@@ -3511,7 +3537,7 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
             const auto pendingFrames = additionalAudioBuffer_.size() / channels;
             if (chunk.captureTime100ns > 0)
                 chunk.captureTime100ns -= static_cast<int64_t>(pendingFrames) * 10000000 / 48000;
-            const size_t target = std::max<size_t>(48 * 40, additionalAudioOverlapFrames_);
+            const size_t target = std::max(kMicRestartFrames, micOverlap_.reserveFrames);
             const size_t reserveFrames = lastPrimaryMs > 0 ? std::min(pendingFrames, target) : 0;
             additionalAudioBuffer_.insert(additionalAudioBuffer_.end(), normalizedSamples.begin(), normalizedSamples.end());
             const auto end = additionalAudioBuffer_.end() - reserveFrames * channels;
@@ -3523,28 +3549,50 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
     encodeNormalizedAudioLocked(normalizedSamples, chunk);
 }
 
-void VersusApp::mixAdditionalAudioInto(std::vector<float> &samples, uint32_t sampleRate, uint32_t channels) {
-    if (samples.empty() || sampleRate != 48000 || (channels != 2 && channels != 6)) {
-        return;
+size_t VersusApp::mixAdditionalAudioInto(std::vector<float> &samples, uint32_t channels,
+                                         int64_t nowMs, int64_t captureTime100ns) {
+    if (samples.empty() || (channels != 2 && channels != 6)) {
+        return 0;
     }
 
     std::lock_guard<std::mutex> lock(additionalAudioMutex_);
     // Never replay an old mic tail if both devices went quiet.
     const auto lastMic = lastAdditionalAudioChunkMs_.load(std::memory_order_relaxed);
-    if (lastMic && steadyNowMs() - lastMic > kPrimaryAudioActiveWindowMs) {
+    if (lastMic && nowMs - lastMic > kPrimaryAudioActiveWindowMs) {
         additionalAudioBuffer_.clear();
-        additionalAudioOverlapFrames_ = 0;
-        return;
+        micOverlap_ = {};
+        return 0;
     }
     if (additionalAudioSampleRate_ != 48000 || additionalAudioChannels_ != channels) {
-        return;
+        return 0;
     }
 
+    // Playback can resume partway through a mic stall. Cover the preceding
+    // idle interval from the reserve before mixing the first playback block.
+    const auto playbackFrames = samples.size() / channels;
+    const auto lastMix = lastMixedAudioChunkMs_.load(std::memory_order_relaxed);
+    size_t prefix = 0;
+    if (lastMic && nowMs - lastMic > kMixWaitMs && lastMix && nowMs - lastMix > kMixWaitMs) {
+        const auto elapsed = static_cast<size_t>(nowMs - lastMix) * kAudioFramesPerMs;
+        if (elapsed > playbackFrames)
+            prefix = std::min(elapsed - playbackFrames, additionalAudioBuffer_.size() / channels);
+        // Late playback can be contiguous. Compare timestamps from the
+        // same device: the mixed output clock can already be ahead of it.
+        if (captureTime100ns > 0 && micOverlap_.primaryEnd100ns > 0) {
+            const auto gap = std::clamp<int64_t>(captureTime100ns - micOverlap_.primaryEnd100ns, 0, 10000000);
+            prefix = std::min(prefix, static_cast<size_t>(gap * 48000 / 10000000));
+        }
+        if (prefix) samples.insert(samples.begin(), prefix * channels, 0.0f);
+    }
+    micOverlap_.primaryEnd100ns = captureTime100ns > 0
+        ? captureTime100ns + static_cast<int64_t>(playbackFrames) * 10000000 / 48000 : 0;
+    micOverlap_.playbackFrames = std::min(kMaxMicOverlapFrames, micOverlap_.playbackFrames + playbackFrames);
     const size_t mixCount = std::min(samples.size(), additionalAudioBuffer_.size());
     for (size_t i = 0; i < mixCount; ++i) {
         samples[i] = samples[i] + additionalAudioBuffer_.front();
         additionalAudioBuffer_.pop_front();
     }
+    return prefix;
 }
 
 void VersusApp::handlePrimaryAudioChunk(versus::audio::StreamChunk &&chunk) {
@@ -3559,8 +3607,11 @@ void VersusApp::handlePrimaryAudioChunk(versus::audio::StreamChunk &&chunk) {
     applyAudioGain(normalizedSamples, primaryAudioGain_.load(std::memory_order_relaxed));
     updateAudioLevelMeters(normalizedSamples, primaryAudioLevelRms_, primaryAudioPeak_);
     std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
-    lastPrimaryAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
-    mixAdditionalAudioInto(normalizedSamples, 48000, channels);
+    const auto nowMs = steadyNowMs();
+    lastPrimaryAudioChunkMs_.store(nowMs, std::memory_order_relaxed);
+    const auto prefix = mixAdditionalAudioInto(normalizedSamples, channels, nowMs, chunk.captureTime100ns);
+    if (prefix && chunk.captureTime100ns > 0)
+        chunk.captureTime100ns -= static_cast<int64_t>(prefix) * 10000000 / 48000;
 
     encodeNormalizedAudioLocked(normalizedSamples, chunk);
 }
@@ -8792,7 +8843,7 @@ void VersusApp::startVideoMaintenanceThread() {
                 {
                     std::lock_guard<std::mutex> lock(additionalAudioMutex_);
                     additionalAudioBuffer_.clear();
-                    additionalAudioOverlapFrames_ = 0;
+                    micOverlap_ = {};
                     additionalAudioSampleRate_ = 0;
                     additionalAudioChannels_ = 0;
                 }
