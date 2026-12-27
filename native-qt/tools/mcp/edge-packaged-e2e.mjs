@@ -17,7 +17,8 @@ const report = path.join(native, 'qa/reports/mcp-edge-e2e', String(Date.now()));
 await mkdir(report, { recursive: true });
 const python = path.join(native, '.cache/desktop-ui-python/Scripts/python.exe');
 const settingsFile = path.join(report, 'settings.pickle');
-const settingsScript = `import importlib.util,pickle,sys
+const settingsScript = `import importlib.util,os,pickle,sys
+sys.path.insert(0,os.path.dirname(sys.argv[1]))
 spec=importlib.util.spec_from_file_location('desktop',sys.argv[1]); m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 if sys.argv[3]=='save':
  with open(sys.argv[2],'wb') as f: pickle.dump(m.snapshot(m.SETTINGS_KEY),f)
