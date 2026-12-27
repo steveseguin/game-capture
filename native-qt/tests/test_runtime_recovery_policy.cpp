@@ -65,6 +65,23 @@ void TestRuntimeRecoveryPolicy::testChunkcastAudioClock() {
     QCOMPARE(clock.advance(now + 19ms, 480, 480), 0);
     QCOMPARE(clock.advance(now + 20ms, 480, 480), 0);
     QCOMPARE(clock.advance(now + 70ms, 480, 480), 2);
+
+    // One missing 10 ms callback per 200 ms must not shorten every second.
+    clock.reset(now);
+    int padding = 0;
+    for (int i = 0; i < 100; ++i) {
+        now += 200ms;
+        padding += clock.advance(now, 9120, 480);
+        const int lagMs = (i + 1) * 10 - padding * 20;
+        QVERIFY(lagMs >= 0 && lagMs < 40);
+    }
+    // A delayed block and its catch-up batch contain the full audio.
+    clock.reset(now);
+    for (int i = 0; i < 100; ++i) {
+        QCOMPARE(clock.advance(now + 110ms, 4800, 480), 0);
+        now += 200ms;
+        QCOMPARE(clock.advance(now, 4800, 480), 0);
+    }
 }
 
 void TestRuntimeRecoveryPolicy::testQueueDrainPreservesVideoCadence() {

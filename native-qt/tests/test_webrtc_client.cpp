@@ -93,6 +93,54 @@ namespace versus::app {
 
 class VersusAppTestAccess {
   public:
+    static void verifyMicHandoff() {
+        VersusApp app;
+        app.live_ = true;
+        app.audioOutputChannels_ = 2;
+        app.additionalAudioGain_ = 0.5f;
+        // Seed three blocks waiting for loopback. No sleep or audio device.
+        app.additionalAudioBuffer_.assign(3 * 480 * 2, 0.75f);
+        app.lastPrimaryAudioChunkMs_ = 0;
+        app.handleAdditionalAudioChunk({std::vector<float>(480 * 2, 0.5f), 48000, 2, 1300000});
+        QVERIFY(app.additionalAudioBuffer_.empty());
+        QCOMPARE(app.audioPts100ns_.load(), int64_t{1400000});
+        QCOMPARE(app.additionalAudioPeak_.load(), 0.25f);
+        QCOMPARE(app.audioPeak_.load(), 0.75f);
+
+        // A single block larger than 250 ms must reach the encoder intact.
+        app.handleAdditionalAudioChunk({std::vector<float>(16384 * 2, 0.5f), 48000, 2, 1400000});
+        QCOMPARE(app.audioPts100ns_.load(), int64_t{1400000} + 16384LL * 10000000 / 48000);
+
+        // Buffered mic samples can predate already published system audio.
+        // The drain and the first resumed primary block must stay in order.
+        app.audioPts100ns_ = 11800000;
+        app.additionalAudioBuffer_.assign(10 * 480 * 2, 0.25f);
+        app.handleAdditionalAudioChunk({std::vector<float>(480 * 2, 0.5f), 48000, 2, 12000000});
+        QCOMPARE(app.audioPts100ns_.load(), int64_t{12900000});
+        app.handlePrimaryAudioChunk({std::vector<float>(480 * 2), 48000, 2, 12100000});
+        QCOMPARE(app.audioPts100ns_.load(), int64_t{13000000});
+        app.handlePrimaryAudioChunk({std::vector<float>(480 * 2), 48000, 2, 15000000});
+        QCOMPARE(app.audioPts100ns_.load(), int64_t{15100000});
+
+        app.setMicrophoneMuted(true);
+        // Keep the primary active even if this thread gets preempted.
+        app.lastPrimaryAudioChunkMs_ = INT64_MAX;
+        app.handleAdditionalAudioChunk({std::vector<float>(480 * 2, 0.5f), 48000, 2, 5000000});
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{960});
+        QVERIFY(std::all_of(app.additionalAudioBuffer_.begin(), app.additionalAudioBuffer_.end(),
+                            [](float sample) { return sample == 0.0f; }));
+        app.setMicrophoneMuted(false);
+        const auto resume = app.microphoneResume100ns_.load();
+        QVERIFY(resume > 0);
+        QVERIFY(!app.microphoneMutedAt(0));
+        app.handleAdditionalAudioChunk({std::vector<float>(960, 0.5f), 48000, 2, resume - 100000});
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{1920});
+        QCOMPARE(app.additionalAudioBuffer_.back(), 0.0f);
+        app.handleAdditionalAudioChunk({std::vector<float>(960, 0.5f), 48000, 2, resume});
+        QCOMPARE(app.additionalAudioBuffer_.back(), 0.25f);
+        app.live_ = false;
+    }
+
     using OpaquePeer = std::shared_ptr<void>;
     struct OfferDispatch {
         uint64_t sequence = 0;
@@ -918,6 +966,7 @@ class TestWebRtcClient : public QObject {
     Q_OBJECT
 
   private slots:
+    void testMicHandoff() { versus::app::VersusAppTestAccess::verifyMicHandoff(); }
     void testVideoSendFailureClassification();
     void testVideoSendAcrossRemoteClose_data();
     void testVideoSendAcrossRemoteClose();

@@ -16,6 +16,7 @@
 #include <cstring>
 #include <future>
 #include <mutex>
+#include <thread>
 
 namespace versus::audio {
 
@@ -168,6 +169,43 @@ struct Input {
         return {true, false, uint32_t(std::lround(rate)), uint32_t(buffers.size()), {}, names};
     }
 
+    static void pumpMessages() {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    void dispatchBlock(StreamChunk &&chunk, const std::atomic<bool> &capturing,
+                       const WindowAudioCaptureCore::StreamCallback &callback) {
+        if (frames <= rate * .050) {
+            callback(std::move(chunk));
+            return;
+        }
+
+        // A long input block can span several changes of loopback activity.
+        // Pace it on this worker, never in the driver callback. Use absolute
+        // deadlines so delayed blocks catch up without adding another wait.
+        using Clock = std::chrono::steady_clock;
+        using Ticks = std::chrono::duration<int64_t, std::ratio<1, 10000000>>;
+        const auto received = chunk.captureTime100ns + int64_t(frames * 10000000.0 / rate);
+        const long step = std::lround(rate / 100);
+        for (long offset = 0; offset < frames && capturing && !invalidated; offset += step) {
+            const auto delta = int64_t(offset * 10000000.0 / rate);
+            const auto due = Clock::time_point(std::chrono::duration_cast<Clock::duration>(Ticks(received + delta)));
+            if (Clock::now() < due && read.load() == written.load()) {
+                std::this_thread::sleep_until(due);
+                pumpMessages();
+                if (!capturing || invalidated) break;
+            }
+            const auto begin = chunk.samples.begin() + offset * chunk.channels;
+            const auto end = begin + std::min(step, frames - offset) * chunk.channels;
+            callback(StreamChunk{{begin, end}, chunk.sampleRate, chunk.channels,
+                                 chunk.captureTime100ns + delta, offset ? 0 : chunk.droppedDuration100ns});
+        }
+    }
+
     void deliver(std::atomic<bool> &capturing, const WindowAudioCaptureCore::StreamCallback &callback,
                  const InputStatusCallback &status) {
         using Clock = std::chrono::steady_clock;
@@ -179,11 +217,7 @@ struct Input {
         bool stalled = false;
         while (capturing && !invalidated) {
             MsgWaitForMultipleObjects(1, &ready, FALSE, 20, QS_ALLINPUT);
-            MSG msg;
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            pumpMessages();
             unsigned next = read.load(std::memory_order_relaxed);
             if (next != written.load(std::memory_order_acquire)) {
                 lastBlock = Clock::now();
@@ -215,7 +249,7 @@ struct Input {
                     spdlog::info("[Audio] ASIO callback rate recovered at {:.1f} callbacks/s", cadence.measured());
                     if (status) status(InputState::RateRecovered, format());
                 }
-                callback(std::move(chunk));
+                dispatchBlock(std::move(chunk), capturing, callback);
             }
         }
         if (invalidated) spdlog::warn("[Audio] ASIO driver requested reset or changed format");

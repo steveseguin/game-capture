@@ -13,6 +13,20 @@ class ChunkcastAudioClock {
     using Samples = std::chrono::duration<int64_t, std::ratio<1, 48000>>;
     Clock::time_point start_{}, lastInput_{}, waitUntil_{};
     int64_t frames_ = 0;
+    static constexpr int64_t packetFrames = 960; // 20 ms at 48 kHz
+
+    int64_t deficit(Clock::time_point now, int64_t inputFrames) const {
+        const auto elapsed = std::chrono::duration_cast<Samples>(now - start_).count();
+        const auto missing = elapsed - frames_ - inputFrames;
+        if (!inputFrames) return missing;
+
+        const auto gap = std::chrono::duration_cast<Samples>(now - lastInput_).count() - inputFrames;
+        // A single short delay can be jitter. If shorter losses accumulate,
+        // leave one packet of headroom and replace the other missing packet.
+        if (gap < packetFrames && missing < 2 * packetFrames) return 0;
+        // Allow for an incomplete packet from the previous gap.
+        return std::min(missing, gap + packetFrames - 1);
+    }
 
   public:
     void reset(Clock::time_point now) {
@@ -22,31 +36,26 @@ class ChunkcastAudioClock {
     }
 
     bool mayHaveGap(Clock::time_point now, int64_t inputFrames) const {
-        return std::chrono::duration_cast<Samples>(now - lastInput_).count() - inputFrames >= 960;
+        return deficit(now, inputFrames) >= packetFrames;
     }
 
     // Return the number of complete 20 ms Opus frames to fill with silence.
     int advance(Clock::time_point now, int64_t inputFrames, int64_t largestBlock) {
         using namespace std::chrono;
-        const auto elapsed = duration_cast<Samples>(now - start_).count();
+        const auto missing = deficit(now, inputFrames);
         frames_ += inputFrames;
-        auto missing = elapsed - frames_;
         if (inputFrames > 0) {
             // Check the entire batch before filling a short gap. Delayed
             // callbacks can arrive together and already cover that time.
-            const auto gap = duration_cast<Samples>(now - lastInput_).count() - inputFrames;
             lastInput_ = now;
             waitUntil_ = now + std::max(250ms, milliseconds(largestBlock / 48) + 50ms);
-            if (gap < 960) return 0; // Ignore jitter shorter than one Opus frame.
-            // Allow for an incomplete 20 ms frame from the previous gap.
-            missing = std::min(missing, gap + 959);
         } else if (now < waitUntil_) {
             return 0;
         }
-        if (missing < 960) return 0;
+        if (missing < packetFrames) return 0;
         // Limit catch-up after a long suspension to five 400 ms clusters.
-        const auto packets = missing / 960;
-        frames_ += packets * 960;
+        const auto packets = missing / packetFrames;
+        frames_ += packets * packetFrames;
         return static_cast<int>(std::min<int64_t>(packets, 100));
     }
 };

@@ -367,7 +367,7 @@ class VersusApp {
     void updateAudioLevelMeters(const std::vector<float> &samples,
                                 std::atomic<float> &rmsTarget,
                                 std::atomic<float> &peakTarget);
-    void encodeNormalizedAudio(std::vector<float> &normalizedSamples, const audio::StreamChunk &source);
+    void encodeNormalizedAudioLocked(std::vector<float> &normalizedSamples, const audio::StreamChunk &source);
     StreamMetrics buildStreamMetricsSnapshot(
         bool updateRecentWindow,
         const PeerCounts *peerCountsOverride = nullptr) const;
@@ -617,7 +617,9 @@ class VersusApp {
     std::atomic<float> primaryAudioPeak_{0.0f};
     std::atomic<float> additionalAudioLevelRms_{0.0f};
     std::atomic<float> additionalAudioPeak_{0.0f};
-    std::atomic<bool> microphoneMuted_{false};
+    // Negative while muted. After unmute, reject audio captured before this time.
+    std::atomic<int64_t> microphoneResume100ns_{0};
+    bool microphoneMutedAt(int64_t captureTime100ns) const;
     std::atomic<float> primaryAudioGain_{1.0f};
     std::atomic<float> additionalAudioGain_{1.0f};
     std::atomic<bool> audioLimiterEnabled_{true};

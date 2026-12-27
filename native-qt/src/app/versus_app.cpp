@@ -1498,11 +1498,20 @@ void VersusApp::muteBroadcast(bool muted) {
         external->muteBroadcast(muted);
 }
 
+bool VersusApp::microphoneMutedAt(int64_t captureTime100ns) const {
+    const auto resume = microphoneResume100ns_.load(std::memory_order_relaxed);
+    return resume < 0 || (captureTime100ns > 0 && captureTime100ns < resume);
+}
+
 void VersusApp::setMicrophoneMuted(bool muted) {
-    microphoneMuted_.store(muted, std::memory_order_relaxed);
+    std::lock_guard<std::mutex> lock(additionalAudioMutex_);
     if (muted) {
-        std::lock_guard<std::mutex> lock(additionalAudioMutex_);
+        microphoneResume100ns_.store(-1, std::memory_order_relaxed);
         additionalAudioBuffer_.clear();
+    } else if (microphoneMutedAt(0)) {
+        // Large device buffers may still contain speech from the muted interval.
+        microphoneResume100ns_.store(outputFrameTimestamp100ns(std::chrono::steady_clock::now()),
+                                     std::memory_order_relaxed);
     }
 }
 
@@ -2666,7 +2675,7 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"microphone_is_primary", microphoneIsPrimary()},
 #endif
         {"include_microphone", diagnosticsIncludeMicrophone},
-        {"microphone_muted", microphoneMuted_.load(std::memory_order_relaxed)},
+        {"microphone_muted", microphoneMutedAt(0)},
         {"active_microphone_source", diagnosticsMicrophoneSource},
         {"configured_opus_bitrate_kbps", audioEncoderBitrateKbps_.load(std::memory_order_relaxed)},
         {"preferred_opus_bitrate_kbps", configuredAudioBitrateKbps_.load(std::memory_order_relaxed)},
@@ -3235,7 +3244,7 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
             else if (outputs < 6 && chunk.channels > outputs)
                 audio::routeInputChannels(chunk, {1, 2}, outputs);
 #endif
-            if (microphoneMuted_.load(std::memory_order_relaxed))
+            if (microphoneMutedAt(chunk.captureTime100ns))
                 std::fill(chunk.samples.begin(), chunk.samples.end(), 0.0f);
             callback(std::move(chunk));
         };
@@ -3455,37 +3464,42 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
     updateAudioLevelMeters(normalizedSamples, additionalAudioLevelRms_, additionalAudioPeak_);
     lastAdditionalAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
 
-    std::vector<float> standaloneSamples;
-    const int64_t lastPrimaryMs = lastPrimaryAudioChunkMs_.load(std::memory_order_relaxed);
-    const int64_t nowMs = steadyNowMs();
-    const bool primaryAudioActive = lastPrimaryMs > 0 && (nowMs - lastPrimaryMs) <= kPrimaryAudioActiveWindowMs;
-
+    // Serialize the handoff with primary mixing so a resumed callback
+    // cannot overtake the queued mic samples on their way to the encoder.
+    std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
     {
         std::lock_guard<std::mutex> lock(additionalAudioMutex_);
         additionalAudioSampleRate_ = 48000;
         additionalAudioChannels_ = channels;
-        for (float sample : normalizedSamples) {
-            additionalAudioBuffer_.push_back(sample);
-        }
-        const size_t kMaxAdditionalAudioSamples = 48000 * channels / 4;
-        while (additionalAudioBuffer_.size() > kMaxAdditionalAudioSamples) {
-            additionalAudioBuffer_.pop_front();
+        // Mute may have cleared the queue while this callback was normalizing.
+        if (microphoneMutedAt(chunk.captureTime100ns))
+            std::fill(normalizedSamples.begin(), normalizedSamples.end(), 0.0f);
+
+        // Loopback stops delivering callbacks when the endpoint goes idle.
+        // Allow normal callback jitter, but drain before the output fills
+        // the same interval with silence after 250 ms.
+        constexpr int64_t mixWaitMs = 50;
+        const int64_t lastPrimaryMs = lastPrimaryAudioChunkMs_.load(std::memory_order_relaxed);
+        if (lastPrimaryMs > 0 && steadyNowMs() - lastPrimaryMs <= mixWaitMs) {
+            additionalAudioBuffer_.insert(additionalAudioBuffer_.end(), normalizedSamples.begin(), normalizedSamples.end());
+            // Bound the backlog without clipping a single large ASIO block.
+            const size_t maxSamples = std::max<size_t>(48000 * channels / 4, normalizedSamples.size());
+            while (additionalAudioBuffer_.size() > maxSamples) additionalAudioBuffer_.pop_front();
+            return;
         }
 
-        if (!primaryAudioActive) {
-            size_t take = std::min(normalizedSamples.size(), additionalAudioBuffer_.size());
-            take -= take % channels;
-            standaloneSamples.reserve(take);
-            for (size_t i = 0; i < take; ++i) {
-                standaloneSamples.push_back(additionalAudioBuffer_.front());
-                additionalAudioBuffer_.pop_front();
-            }
+        // Send all pending mic samples once, ahead of the current block.
+        // Taking only one block here would keep the mic permanently delayed.
+        if (!additionalAudioBuffer_.empty()) {
+            const auto pendingFrames = additionalAudioBuffer_.size() / channels;
+            if (chunk.captureTime100ns > 0)
+                chunk.captureTime100ns -= static_cast<int64_t>(pendingFrames) * 10000000 / 48000;
+            normalizedSamples.insert(normalizedSamples.begin(), additionalAudioBuffer_.begin(), additionalAudioBuffer_.end());
+            additionalAudioBuffer_.clear();
         }
     }
 
-    if (!standaloneSamples.empty()) {
-        encodeNormalizedAudio(standaloneSamples, chunk);
-    }
+    encodeNormalizedAudioLocked(normalizedSamples, chunk);
 }
 
 void VersusApp::mixAdditionalAudioInto(std::vector<float> &samples, uint32_t sampleRate, uint32_t channels) {
@@ -3516,10 +3530,11 @@ void VersusApp::handlePrimaryAudioChunk(versus::audio::StreamChunk &&chunk) {
     }
     applyAudioGain(normalizedSamples, primaryAudioGain_.load(std::memory_order_relaxed));
     updateAudioLevelMeters(normalizedSamples, primaryAudioLevelRms_, primaryAudioPeak_);
+    std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
     lastPrimaryAudioChunkMs_.store(steadyNowMs(), std::memory_order_relaxed);
     mixAdditionalAudioInto(normalizedSamples, 48000, channels);
 
-    encodeNormalizedAudio(normalizedSamples, chunk);
+    encodeNormalizedAudioLocked(normalizedSamples, chunk);
 }
 
 void VersusApp::applyAudioGain(std::vector<float> &samples, float gain) const {
@@ -3589,14 +3604,10 @@ void VersusApp::updateAudioLevelMeters(const std::vector<float> &samples,
     peakTarget.store(std::clamp(decayedPeak, 0.0f, 1.0f), std::memory_order_relaxed);
 }
 
-void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, const audio::StreamChunk &source) {
+void VersusApp::encodeNormalizedAudioLocked(std::vector<float> &normalizedSamples, const audio::StreamChunk &source) {
     if (!live_ || normalizedSamples.empty()) {
         return;
     }
-
-    // Primary (loopback) and additional (microphone) capture threads can both
-    // reach the shared Opus encoder; libopus encoder state is not thread-safe.
-    std::lock_guard<std::mutex> encodeLock(audioEncodeMutex_);
 
     applyAudioLimiter(normalizedSamples);
     updateAudioLevelMeters(normalizedSamples, audioLevelRms_, audioPeak_);
@@ -3627,7 +3638,9 @@ void VersusApp::encodeNormalizedAudio(std::vector<float> &normalizedSamples, con
     }
     int64_t pts = audio::advancePastDroppedAudio(audioPts100ns_.load(), captureTime100ns,
                                                 source.droppedDuration100ns);
-    if (!pts || std::abs(captureTime100ns - pts) > 500000) {
+    // A drained mic backlog or a delayed loopback callback can predate
+    // audio already published. Never rewind the shared output timeline.
+    if (!pts || captureTime100ns - pts > 500000) {
         pts = captureTime100ns;
         audioPtsFraction_.reset();
     }
