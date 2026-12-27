@@ -12,6 +12,16 @@ For H.264 Auto, a local copy of the active NVENC helper was stopped and made una
 
 The DirectShow OBS virtual camera also ran at 640x480 output. Rows sampled in Chrome were black at 10, 50, 435 and 465 pixels from the top and contained picture at 75, 240 and 410, consistent with fitting widescreen video into a 4:3 frame.
 
+## Live source switching and repeated encoder failures
+
+With a saved Window preference of **No audio**, browsing from Spout to Window during an audio-only Chunkcast broadcast previously cleared the mic controls and disabled Mute. A local receiver still decoded a peak of 7,968 in the last second. With the fix, a six-input synthetic ASIO driver remained selected and Mute stayed available through refresh, browsing and the confirmed switch. The driver entry was temporarily removed during refresh. The physical interface remained untested.
+
+The packaged GUI opened an older mic-only configuration with the additional mic flag off. With mono and six-channel preferences in separate runs, **Stereo inputs** allowed routing device inputs 3 and 4. The receiver decoded 500 and 600 Hz before and after switching. A separate stereo decode confirmed 500 Hz on the left and 600 Hz on the right before and after switching. Both channels were silent for the final two seconds after Mute.
+
+For H.264 Auto, stopping the active helper three times while allowing each restart to succeed previously left the same helper selected. The revised build switched to software H.264 on the third failure. Chrome's decoded count advanced from 32 to 131 and then 318. The uninterrupted-stream assertion failed as expected with eight missing submissions clustered at the three interruptions. Output timestamps stayed ordered and the largest packet gap was 737 ms. This checks recovery and does not establish glitch-free playback.
+
+The OBS DirectShow device advertised 1280x720 at 30 fps. A request for 640x480 at 30 fps was rejected. The packaged app retried at the default mode and Chrome received the letterboxed 640x480 image. Physical camera negotiation remains unverified.
+
 ## Audio selection and routing
 
 For [#34](https://github.com/steveseguin/game-capture/issues/34) and [#32](https://github.com/steveseguin/game-capture/issues/32), the GUI started with the old combination of a saved input, enabled microphone and primary source set to none. It showed the selected microphone as primary. Clearing the device, choosing the default input, then switching to the named interface kept the source selector in sync. Choosing **No audio** cleared the device and persisted the disabled state.

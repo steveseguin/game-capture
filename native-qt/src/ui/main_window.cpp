@@ -1214,6 +1214,10 @@ void MainWindow::loadPersistedSettings() {
 #endif
     const bool microphoneSelected = includeMicrophoneCheck_->isChecked() || audioSourceSelect_->currentData().toString() == "default-microphone";
     refreshMicrophoneDevices(microphoneSelected ? settings.value("audio/microphoneDeviceId", "").toString() : QString("none"));
+#ifdef _WIN32
+    // Legacy primary-mic profiles can have the old additional-mic flag off.
+    includeMicrophoneCheck_->setChecked(microphoneDeviceSelect_->currentData() != "none");
+#endif
     microphoneMuteButton_->setChecked(settings.value("audio/microphoneMuted", false).toBool());
     microphoneMuteButton_->setEnabled(microphoneDeviceSelect_->currentData().toString() != "none");
 
@@ -1337,7 +1341,8 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("camera/fps", cameraFpsSelect_ ? cameraFpsSelect_->currentData().toInt() : 30);
     settings.setValue("video/bitratePresetKbps", bitrateSelect_ ? bitrateSelect_->currentData().toInt() : versus::defaults::VideoBitrateKbps);
     settings.setValue("video/customBitrateKbps", customBitrateSpin_ ? customBitrateSpin_->value() : versus::defaults::VideoBitrateKbps);
-    settings.setValue("video/sourceMode", sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window"));
+    settings.setValue("video/sourceMode", isLive_ && chunkcastSelected() ? publishedSourceMode_ :
+        sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window"));
 #ifdef __APPLE__
     settings.setValue("syphon/alpha", syphonAlphaSelect_->currentData().toString());
 #endif
@@ -1757,6 +1762,44 @@ void MainWindow::setupMenuBar() {
     });
 }
 
+void MainWindow::applySourceAudioPreference(const QString &sourceMode) {
+    if (audioSourceSelect_) {
+        QString audioMode = audioSourceSelect_->currentData().toString();
+        if (!loadingPersistedSettings_) {
+            if (previousSourceMode_ == "window" && sourceMode != "window") {
+                preferredWindowAudioSource_ = audioMode;
+            } else if (previousSourceMode_ != "window" && sourceMode == "window") {
+#ifdef _WIN32
+                // Restoring a capture mode must never turn a disabled input back on.
+                if (preferredWindowAudioSource_ == "default-microphone" &&
+                    microphoneDeviceSelect_ && microphoneDeviceSelect_->currentData() == "none")
+                    preferredWindowAudioSource_ = "none";
+#endif
+                const int preferredIndex =
+                    audioSourceSelect_->findData(preferredWindowAudioSource_);
+                if (preferredIndex >= 0) {
+                    audioSourceSelect_->setCurrentIndex(preferredIndex);
+                    audioMode = audioSourceSelect_->currentData().toString();
+                }
+            }
+        }
+        if ((sourceMode == "spout" || sourceMode == "camera"
+#ifdef __APPLE__
+             || sourceMode == "syphon"
+#endif
+            ) && audioMode == "selected-window") {
+            QString replacement = "none";
+#ifdef _WIN32
+            if (includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked())
+                replacement = "default-microphone";
+#endif
+            const int index = audioSourceSelect_->findData(replacement);
+            if (index >= 0) audioSourceSelect_->setCurrentIndex(index);
+        }
+    }
+    previousSourceMode_ = sourceMode;
+}
+
 void MainWindow::setupUI() {
     auto *content = new QWidget(this);
     auto *layout = new QVBoxLayout(content);
@@ -1809,49 +1852,15 @@ void MainWindow::setupUI() {
         // Restore this choice before the existing window-preference lookup.
         if (sourceMode == "window") syncAudioSourceChoices();
 #endif
-        if (audioSourceSelect_) {
-            QString audioMode = audioSourceSelect_->currentData().toString();
-            if (!loadingPersistedSettings_) {
-                if (previousSourceMode_ == "window" && sourceMode != "window") {
-                    preferredWindowAudioSource_ = audioMode;
-                } else if (previousSourceMode_ != "window" && sourceMode == "window") {
-#ifdef _WIN32
-                    // Restoring a capture mode must never turn a disabled input back on.
-                    if (preferredWindowAudioSource_ == "default-microphone" &&
-                        microphoneDeviceSelect_ && microphoneDeviceSelect_->currentData() == "none")
-                        preferredWindowAudioSource_ = "none";
-#endif
-                    const int preferredIndex =
-                        audioSourceSelect_->findData(preferredWindowAudioSource_);
-                    if (preferredIndex >= 0) {
-                        audioSourceSelect_->setCurrentIndex(preferredIndex);
-                        audioMode = audioSourceSelect_->currentData().toString();
-                    }
-                }
-            }
-            if ((sourceMode == "spout" || sourceMode == "camera"
-#ifdef __APPLE__
-                 || sourceMode == "syphon"
-#endif
-                ) && audioMode == "selected-window") {
-                QString replacement = "none";
-#ifdef _WIN32
-                if (includeMicrophoneCheck_ && includeMicrophoneCheck_->isChecked())
-                    replacement = "default-microphone";
-#endif
-                const int index = audioSourceSelect_->findData(replacement);
-                if (index >= 0) audioSourceSelect_->setCurrentIndex(index);
-            }
-        }
-        if (isLive_ && chunkcastSelected() && !publishedWithAudio_)
-            audioSourceSelect_->setCurrentIndex(audioSourceSelect_->findData("none"));
+        // Browsing sources does not change the running Chunkcast capture.
+        // Keep the displayed input and its mute button live until Switch succeeds.
+        if (!(isLive_ && chunkcastSelected())) applySourceAudioPreference(sourceMode);
         if (spoutPremultipliedCheck_) setFormRowVisible(advancedForm_, spoutPremultipliedCheck_,
             sourceMode == "spout" && !chunkcastSelected());
 #ifdef __APPLE__
         // Keep the previous window choice until the code above has saved it.
         syncAudioSourceChoices();
 #endif
-        previousSourceMode_ = sourceMode;
         restoreSpoutSelection_ = sourceMode == "spout" && !preferredSpoutSender_.isEmpty();
         selectedWindowId_.clear();
         if (windowListWidget_) {
@@ -1929,7 +1938,11 @@ void MainWindow::setupUI() {
     cameraResolutionSelect_->addItem("960x540", QVariant("960x540"));
     cameraResolutionSelect_->addItem("640x480", QVariant("640x480"));
     cameraResolutionSelect_->setToolTip(
-        "Requested camera capture resolution. If the camera does not offer this exact mode, Game Capture uses the closest supported mode.");
+        "Requested camera capture resolution. If unavailable, Game Capture uses the closest supported mode."
+#ifdef _WIN32
+        " DirectShow instead uses the camera default and fits the picture to the requested size."
+#endif
+    );
     installComboWheelGuard(cameraResolutionSelect_);
     cameraResolutionLabel->setBuddy(cameraResolutionSelect_);
 
@@ -1944,7 +1957,11 @@ void MainWindow::setupUI() {
     cameraFpsSelect_->addItem("24 fps", QVariant(24));
     cameraFpsSelect_->setCurrentIndex(1);
     cameraFpsSelect_->setToolTip(
-        "Requested camera frame rate. If the camera does not offer this exact rate, Game Capture uses the closest supported rate.");
+        "Requested camera frame rate. If unavailable, Game Capture uses the closest supported rate."
+#ifdef _WIN32
+        " DirectShow instead uses the camera default. Slower cameras can repeat frames."
+#endif
+    );
     installComboWheelGuard(cameraFpsSelect_);
     cameraFpsLabel->setBuddy(cameraFpsSelect_);
 
@@ -2457,6 +2474,11 @@ void MainWindow::setupUI() {
     inputRoutingButton_->setToolTip("Select a microphone or ASIO interface above, then map its inputs to the selected output channels.");
     audioEncodingForm->addRow(inputRoutingButton_);
     connect(inputRoutingButton_, &QPushButton::clicked, this, &MainWindow::editInputRouting);
+    // Chunkcast hides the codec panel but still uses the device's stereo map.
+    chunkcastRoutingButton_ = new QPushButton(this);
+    chunkcastRoutingButton_->setObjectName("chunkcastRoutingButton");
+    advancedForm->addRow("Stereo inputs", chunkcastRoutingButton_);
+    connect(chunkcastRoutingButton_, &QPushButton::clicked, this, &MainWindow::editInputRouting);
 #endif
     audioRedCheck_ = new QCheckBox("Packet-loss protection (RED, experimental)", this);
     audioRedCheck_->setObjectName("audioRedCheck");
@@ -3412,7 +3434,8 @@ void MainWindow::onRefreshWindows() {
         windowListWidget_->requestThumbnailRefresh();
     }
     refreshWindowList();
-    refreshMicrophoneDevices();
+    // Refreshing video sources must not drop a live input or disable its mute control.
+    if (configControlsEnabled_) refreshMicrophoneDevices();
 #ifdef __linux__
     refreshAudioApplications();
 #endif
@@ -4300,7 +4323,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
             static_cast<float>(microphoneAudioGainSpin_ ? microphoneAudioGainSpin_->value() : 100) / 100.0f;
         const bool audioLimiterEnabled = audioLimiterCheck_ ? audioLimiterCheck_->isChecked() : true;
         const int audioBitrateKbps = audioBitrateSpin_ ? audioBitrateSpin_->value() : versus::defaults::AudioBitrateKbps;
-        const int audioChannels = !chunkcastSelected() && audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
+        const int audioChannels = effectiveAudioChannels();
         const auto microphoneMap = audio::parseInputMap(
             inputRoutes_.value(inputRouteKey(microphoneDeviceId, audioChannels)).toString().toStdString(), audioChannels);
         const bool externalOutput = outputSelect_->currentData().toString() != "vdo";
@@ -4324,8 +4347,9 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         const std::string selectedWindowId = selectedWindowId_.toStdString();
         publishedSourceId_ = selectedWindowId_;
         publishedSourceMode_ = sourceModeValue;
-        publishedAudioMode_ = audioSourceValue;
+        initialAudioMode_ = audioSourceValue;
         publishedWithAudio_ = audioSourceValue != "none" || includeMicrophone;
+        publishedWithMic_ = includeMicrophone;
         spdlog::info("[UI] Applying encoder config: {}x{} @{}fps {}kbps mode={} codec={} alpha={} alphaBackground={} browserAlpha={}",
                      config.width,
                      config.height,
@@ -4716,13 +4740,22 @@ void MainWindow::updateShareLink() {
         if (action) action->setEnabled(!link.isEmpty());
 }
 
+QString MainWindow::chunkcastAudioForSource(const QString &sourceMode) const {
+    // Audio controls are locked while live. Only app audio depends on the
+    // video selection, and only if the user started with app audio enabled.
+    if (initialAudioMode_ != "selected-window" || sourceMode == "window")
+        return initialAudioMode_;
+    return publishedWithMic_ ? "default-microphone" : "none";
+}
+
 void MainWindow::switchChunkcastSource() {
     if (!isLive_ || !chunkcastSelected() || testingLocally_ || hasPendingAsyncOperation() ||
         startInProgress_ || stopInProgress_ || selectedWindowId_.isEmpty()) return;
     const auto mode = sourceModeSelect_->currentData().toString();
     const auto id = selectedWindowId_;
-    const auto audio = audioSourceSelect_->currentData().toString();
-    const auto oldMode = publishedSourceMode_, oldId = publishedSourceId_, oldAudio = publishedAudioMode_;
+    const auto audio = chunkcastAudioForSource(mode);
+    const auto oldMode = publishedSourceMode_, oldId = publishedSourceId_;
+    const auto oldAudio = chunkcastAudioForSource(oldMode);
     startInProgress_ = true;
     setConfigControlsEnabled(false);
     updateGoLiveButton();
@@ -4745,7 +4778,9 @@ void MainWindow::switchChunkcastSource() {
             if (started) {
                 self->publishedSourceId_ = id;
                 self->publishedSourceMode_ = mode;
-                self->publishedAudioMode_ = audio;
+                self->previousSourceMode_ = mode;
+                self->audioSourceSelect_->setCurrentIndex(self->audioSourceSelect_->findData(audio));
+                self->savePersistedSettings();
             } else if (restored) {
                 self->updateStatus("Source unavailable. Still broadcasting the previous source.", "error");
             }
@@ -5263,11 +5298,15 @@ void MainWindow::updateOutputControls() {
     if (!isLive_) resetOperatorHealthUi();
 }
 
+int MainWindow::effectiveAudioChannels() const {
+    return !chunkcastSelected() && audioChannelsSelect_ ? audioChannelsSelect_->currentData().toInt() : 2;
+}
+
 void MainWindow::editInputRouting() {
     const QString id = microphoneDeviceSelect_->currentData().toString();
     if (id == "none" || !audioChannelsSelect_->isEnabled()) return;
     QDialog panel(this);
-    const int outputs = audioChannelsSelect_->currentData().toInt();
+    const int outputs = effectiveAudioChannels();
     const auto key = inputRouteKey(id, outputs);
     panel.setWindowTitle(outputs == 6 ? "Six-channel input routing" :
                          outputs == 2 ? "Stereo input routing" : "Mono input routing");
@@ -5458,6 +5497,7 @@ void MainWindow::editInputRouting() {
     for (const auto *input : inputs) selected << input->currentData().toString();
     if (automatic && outputs < 6) inputRoutes_.remove(key);
     else inputRoutes_.insert(key, selected.join(','));
+    updateAudioEncodingControls();
     savePersistedSettings();
 }
 
@@ -5470,6 +5510,16 @@ void MainWindow::updateAudioEncodingControls() {
         const bool hasInput = microphoneDeviceSelect_->currentData().toString() != "none";
         setFormRowVisible(audioEncodingForm_, inputRoutingButton_, (multichannel || hasInput) && protocol != "chunkcast");
         inputRoutingButton_->setEnabled(audioChannelsSelect_->isEnabled() && hasInput);
+        if (chunkcastRoutingButton_) {
+            const auto id = microphoneDeviceSelect_->currentData().toString();
+            const auto route = audio::parseInputMap(inputRoutes_.value(inputRouteKey(id, 2)).toString().toStdString(), 2);
+            const auto label = [](uint32_t ch) { return ch ? QString::number(ch) : QStringLiteral("None"); };
+            chunkcastRoutingButton_->setText(route
+                ? tr("Left %1, right %2 - route inputs...").arg(label((*route)[0]), label((*route)[1]))
+                : tr("Automatic (1 and 2, or mono centered) - route inputs..."));
+            setFormRowVisible(advancedForm_, chunkcastRoutingButton_, protocol == "chunkcast" && hasInput);
+            chunkcastRoutingButton_->setEnabled(audioChannelsSelect_->isEnabled() && hasInput);
+        }
     }
     // Six-channel mode is Opus only: grey out PCM like RED, and fall back to Opus
     // if PCM was selected. The index change re-enters this slot with the new state.
@@ -6090,6 +6140,12 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     for (auto *margin : cropMargins_) margin->setEnabled(captureEditable);
 #endif
     configControlsEnabled_ = enabled;
+    if (enabled && !isLive_ && chunkcastSelected() &&
+        previousSourceMode_ != sourceModeSelect_->currentData().toString()) {
+        // Stopped while browsing an unconfirmed source. Apply its idle preferences now.
+        applySourceAudioPreference(sourceModeSelect_->currentData().toString());
+        savePersistedSettings();
+    }
     const bool switchingSource = isLive_ && chunkcastSelected() && !startInProgress_ && !stopInProgress_ && !testingLocally_;
     audioOnlyCheck_->setEnabled(enabled);
     chunkcastRecoveryCheck_->setEnabled(enabled);

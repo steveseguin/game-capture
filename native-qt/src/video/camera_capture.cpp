@@ -741,7 +741,7 @@ class CameraCapture::Impl {
         return true;
     }
 
-    void captureDirectShow(const std::string &id, int width, int height, const FrameCallback &callback,
+    void captureDirectShow(const std::string &id, int width, int height, int fps, const FrameCallback &callback,
                            const std::function<void(bool)> &report) {
         if (!id.starts_with("dshow:@device_") || width < 1 || height < 1 || width > 8192 || height > 8192) {
             setLastError("Invalid DirectShow camera or frame size");
@@ -753,18 +753,35 @@ class CameraCapture::Impl {
         QProcess reader;
         reader.setStandardErrorFile(QProcess::nullDevice());
         reader.setStandardInputFile(QProcess::nullDevice());
-        reader.start(cameraFfmpeg(), {"-nostdin", "-loglevel", "error", "-f", "dshow",
-            "-i", "video=" + QString::fromStdString(id.substr(6)), "-an",
-            "-vf", QString("scale=%1:%2:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
-                           "pad=%1:%2:(ow-iw)/2:(oh-ih)/2,setsar=1").arg(width).arg(height),
-            "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"});
-        if (!reader.waitForStarted(2000)) {
+        auto startReader = [&](bool requestMode) {
+            QStringList args{"-nostdin", "-loglevel", "error", "-f", "dshow"};
+            if (requestMode) {
+                args << "-video_size" << QString("%1x%2").arg(width).arg(height);
+                if (fps > 0) args << "-framerate" << QString::number(fps);
+            }
+            args << "-i" << "video=" + QString::fromStdString(id.substr(6)) << "-an"
+                 << "-vf" << QString("scale=%1:%2:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+                                     "pad=%1:%2:(ow-iw)/2:(oh-ih)/2,setsar=1").arg(width).arg(height)
+                 << "-pix_fmt" << "bgra" << "-f" << "rawvideo" << "pipe:1";
+            reader.start(cameraFfmpeg(), args);
+            return reader.waitForStarted(2000);
+        };
+        if (!startReader(true)) {
             setLastError("Could not start the bundled FFmpeg DirectShow reader");
             report(false);
             return;
         }
         bool started = false;
         capturing_.store(true);
+        // Some virtual cameras expose only one fixed mode. Retry once on
+        // startup failure, never after frames have arrived or on user stop.
+        while (capturing_.load() && reader.state() == QProcess::Running && !reader.bytesAvailable())
+            reader.waitForReadyRead(50);
+        if (capturing_.load() && reader.state() == QProcess::NotRunning && !reader.bytesAvailable()) {
+            spdlog::warn("[CameraCapture] DirectShow could not start {}x{} at {} fps, trying the camera default",
+                         width, height, fps);
+            startReader(false);
+        }
         const qint64 bytes = qint64(width) * height * 4;
         while (capturing_.load() && reader.state() == QProcess::Running) {
             CapturedFrame frame;
@@ -827,7 +844,7 @@ class CameraCapture::Impl {
         };
 
         if (deviceId.starts_with("dshow:")) {
-            captureDirectShow(deviceId, requestedWidth, requestedHeight, callback, reportInitialization);
+            captureDirectShow(deviceId, requestedWidth, requestedHeight, requestedFps, callback, reportInitialization);
             return;
         }
 

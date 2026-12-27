@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <array>
 
 namespace versus::app {
 
@@ -31,6 +32,18 @@ inline SoftwareEncoderFailureDisposition classifySoftwareEncoderFailure(
             return SoftwareEncoderFailureDisposition::CountedFailure;
     }
     return SoftwareEncoderFailureDisposition::CountedFailure;
+}
+
+// A child can pass warm-up and still fail repeatedly on live frames.
+// Only count failures that replaced the process, never normal pipeline waits.
+inline bool repeatedHardwareRestarts(std::array<int64_t, 2> &recent,
+                                       video::EncodeFailureKind failure, int64_t nowMs) {
+    if (failure != video::EncodeFailureKind::ProcessExited &&
+        failure != video::EncodeFailureKind::IoFailure &&
+        failure != video::EncodeFailureKind::OutputStalled) return false;
+    const bool repeated = recent[0] > 0 && nowMs - recent[0] <= 20000;
+    recent = {recent[1], nowMs};
+    return repeated;
 }
 
 inline std::chrono::nanoseconds outputFrameInterval(int fps) {

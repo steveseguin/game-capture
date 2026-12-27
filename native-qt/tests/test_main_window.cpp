@@ -54,6 +54,23 @@ class MainWindowTestAccess {
         window.setConfigControlsEnabled(enabled);
     }
 
+#ifdef _WIN32
+    static void setChunkcastLive(MainWindow &window, bool live) {
+        if (live) {
+            window.initialAudioMode_ = window.audioSourceSelect_->currentData().toString();
+            window.publishedSourceMode_ = window.sourceModeSelect_->currentData().toString();
+            window.publishedWithAudio_ = window.initialAudioMode_ != "none";
+            window.publishedWithMic_ = window.includeMicrophoneCheck_->isChecked();
+        }
+        window.isLive_ = live;
+        window.setConfigControlsEnabled(!live);
+    }
+
+    static QString chunkcastAudio(const MainWindow &window, const QString &mode) {
+        return window.chunkcastAudioForSource(mode);
+    }
+#endif
+
     static void syncCodecUiState(MainWindow &window) {
         window.syncCodecUiState();
     }
@@ -270,9 +287,8 @@ private slots:
     void testPersistedCameraOptions();
     void testPersistedTextureSourceUsesNoAudio();
     void testPersistedCameraModeLeavesMicrophoneOff();
-#ifdef _WIN32
     void testLegacyChunkcastMicGain();
-#endif
+    void testChunkcastSourceBrowsing();
     void testMissingSavedMicrophoneDisablesCapture();
     void testExactSpoutSelection();
     void testTextureSourceSelectionPreviewMessaging();
@@ -796,8 +812,46 @@ void TestMainWindow::testPersistedTextureSourceUsesNoAudio() {
     QCOMPARE(audioCombo->currentData().toString(), QString("none"));
 }
 
-#ifdef _WIN32
+void TestMainWindow::testChunkcastSourceBrowsing() {
+#ifndef _WIN32
+    QSKIP("Chunkcast source switching is Windows only");
+#else
+    using Access = versus::ui::MainWindowTestAccess;
+    auto *output = window_->findChild<QComboBox *>("outputSelect");
+    auto *mode = window_->findChild<QComboBox *>("sourceModeSelect");
+    auto *audio = window_->findChild<QComboBox *>("audioSourceSelect");
+    auto *mic = window_->findChild<QComboBox *>("microphoneDeviceSelect");
+    auto *mute = window_->findChild<QPushButton *>("microphoneMuteButton");
+    QVERIFY(output && mode && audio && mic && mute);
+    output->setCurrentIndex(output->findData("chunkcast"));
+    mode->setCurrentIndex(mode->findData("window"));
+    audio->setCurrentIndex(audio->findData("none"));
+    mode->setCurrentIndex(mode->findData("camera"));
+    audio->setCurrentIndex(audio->findData("default-microphone"));
+    Access::setChunkcastLive(*window_, true);
+    mode->setCurrentIndex(mode->findData("window"));
+    QCOMPARE(audio->currentData().toString(), QString("default-microphone"));
+    QVERIFY(mic->currentData() != "none" && mute->isEnabled());
+    QCOMPARE(Access::chunkcastAudio(*window_, "window"), QString("default-microphone"));
+    Access::setChunkcastLive(*window_, false);
+    QCOMPARE(audio->currentData().toString(), QString("none"));
+    QCOMPARE(mic->currentData().toString(), QString("none"));
+
+    audio->setCurrentIndex(audio->findData("selected-window"));
+    Access::setChunkcastLive(*window_, true);
+    mode->setCurrentIndex(mode->findData("camera"));
+    QCOMPARE(audio->currentData().toString(), QString("selected-window"));
+    QCOMPARE(Access::chunkcastAudio(*window_, "camera"), QString("none"));
+    QCOMPARE(Access::chunkcastAudio(*window_, "window"), QString("selected-window"));
+    Access::setChunkcastLive(*window_, false);
+    QCOMPARE(audio->currentData().toString(), QString("none"));
+#endif
+}
+
 void TestMainWindow::testLegacyChunkcastMicGain() {
+#ifndef _WIN32
+    QSKIP("Chunkcast microphone migration is Windows only");
+#else
     delete window_;
     window_ = nullptr;
     QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
@@ -820,8 +874,8 @@ void TestMainWindow::testLegacyChunkcastMicGain() {
     output->setCurrentIndex(output->findData("vdo"));
     output->setCurrentIndex(output->findData("chunkcast"));
     QCOMPARE(gain->value(), 40);
-}
 #endif
+}
 
 void TestMainWindow::testPersistedCameraModeLeavesMicrophoneOff() {
     delete window_;

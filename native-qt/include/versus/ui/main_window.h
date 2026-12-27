@@ -87,6 +87,8 @@ class MainWindow : public QMainWindow {
     void showInputError(QWidget *field, const QString &message);
     void updateGoLiveButton();
     void updateShareLink();
+    void applySourceAudioPreference(const QString &sourceMode);
+    QString chunkcastAudioForSource(const QString &sourceMode) const;
     void switchChunkcastSource();
     bool chunkcastSelected() const;
     void copyShareLink();
@@ -202,6 +204,7 @@ class MainWindow : public QMainWindow {
     QCheckBox *audioRedCheck_ = nullptr;
     QLabel *audioEncodingNote_ = nullptr;
     void updateAudioEncodingControls();
+    int effectiveAudioChannels() const;
     void editInputRouting();
     output::Config outputConfigFromUi() const;
     void switchOutputProtocol();
@@ -220,8 +223,9 @@ class MainWindow : public QMainWindow {
     QCheckBox *chunkcastFreshFramesCheck_ = nullptr;
     QPushButton *switchSourceButton_ = nullptr;
     QPushButton *muteBroadcastButton_ = nullptr;
-    QString publishedSourceId_, publishedSourceMode_, publishedAudioMode_;
+    QString publishedSourceId_, publishedSourceMode_, initialAudioMode_;
     bool publishedWithAudio_ = false;
+    bool publishedWithMic_ = false;
     QString displayedLink_;
     QLabel *outputHelp_ = nullptr;
     QLabel *outputSecretLabel_ = nullptr;
@@ -246,6 +250,7 @@ class MainWindow : public QMainWindow {
 #endif
     QComboBox *audioChannelsSelect_ = nullptr;
     QPushButton *inputRoutingButton_ = nullptr;
+    QPushButton *chunkcastRoutingButton_ = nullptr;
     QVariantMap inputRoutes_;
     QCheckBox *includeMicrophoneCheck_ = nullptr;
     QComboBox *microphoneDeviceSelect_ = nullptr;

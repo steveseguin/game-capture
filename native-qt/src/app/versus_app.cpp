@@ -7573,15 +7573,28 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             }
         }
 
-        if (hardwareEncodingBefore && encodeFailureKind == video::EncodeFailureKind::RestartFailed &&
-            videoConfig_.codec == video::VideoCodec::H264) {
+        const bool externalHardwareH264 = hardwareEncodingBefore && externalFfmpegEncoder &&
+            videoConfig_.codec == video::VideoCodec::H264;
+        bool unstableHelper = false;
+        if (!encodeOk && !outputPending && externalHardwareH264 && !videoConfig_.explicitEncoderSelection) {
+            if (restartHistoryRevision_ != videoEncoder_.configurationRevision()) {
+                recentHardwareRestarts_ = {};
+                restartHistoryRevision_ = videoEncoder_.configurationRevision();
+            }
+            unstableHelper = repeatedHardwareRestarts(recentHardwareRestarts_, encodeFailureKind, steadyNowMs());
+        }
+        if (externalHardwareH264 && (unstableHelper || encodeFailureKind == video::EncodeFailureKind::RestartFailed)) {
             // The child already tried to restart. Waiting for the MFT failure
             // window here would leave viewers frozen with no encoder running.
             const auto failed = videoEncoder_.activeEncoderName();
             videoEncoder_.shutdown();
             auto recovery = videoConfig_;
-            if (hardwareRecoveryAttemptCount_ >= kHardwareMaxSelfRecoveries)
+            // Normal Auto enumeration would pick the same helper again if it
+            // passes warm-up. Break that loop after three restarts in 20 seconds.
+            if (unstableHelper || hardwareRecoveryAttemptCount_ >= kHardwareMaxSelfRecoveries) {
                 recovery.preferredHardware = video::HardwareEncoder::None;
+                recovery.forceFfmpegNvenc = false;
+            }
             // Auto probes available adapters in order and can fall back to software.
             if (!videoConfig_.explicitEncoderSelection && videoEncoder_.initialize(recovery)) {
                 ++hardwareRecoveryAttemptCount_;

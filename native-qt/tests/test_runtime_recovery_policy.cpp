@@ -10,6 +10,7 @@ class TestRuntimeRecoveryPolicy : public QObject {
   private slots:
     void testTemporarySoftwareEncoderPressureRemainsRetryable();
     void testBoundedOutputStallFallsBackImmediately();
+    void testRepeatedHardwareRestarts();
     void testHardSoftwareEncoderFailuresUseCountedRecovery();
     void testOutputPacerTargetsSixtyFpsWithoutCatchupBursts();
     void testOutputPacerToleratesEncodeJitterButSkipsLongStalls();
@@ -79,6 +80,19 @@ void TestRuntimeRecoveryPolicy::testTemporarySoftwareEncoderPressureRemainsRetry
     QCOMPARE(
         classifySoftwareEncoderFailure(EncodeFailureKind::OutputPending),
         SoftwareEncoderFailureDisposition::Transient);
+}
+
+void TestRuntimeRecoveryPolicy::testRepeatedHardwareRestarts() {
+    using versus::app::repeatedHardwareRestarts;
+    using F = versus::video::EncodeFailureKind;
+    std::array<int64_t, 2> recent{};
+    QVERIFY(!repeatedHardwareRestarts(recent, F::ProcessExited, 1000));
+    QVERIFY(!repeatedHardwareRestarts(recent, F::IoFailure, 9000));
+    for (auto ignored : {F::Timeout, F::Backpressure, F::OutputPending, F::InvalidInput, F::RestartFailed})
+        QVERIFY(!repeatedHardwareRestarts(recent, ignored, 11000));
+    QVERIFY(repeatedHardwareRestarts(recent, F::OutputStalled, 17000));
+    QVERIFY(!repeatedHardwareRestarts(recent, F::ProcessExited, 30000));
+    QVERIFY(repeatedHardwareRestarts(recent, F::ProcessExited, 31000));
 }
 
 void TestRuntimeRecoveryPolicy::testBoundedOutputStallFallsBackImmediately() {

@@ -963,6 +963,8 @@ class VersusApp {
     int hardwareEncodeSampleCount_ = 0;
     int hardwareEncodeFailCount_ = 0;
     int hardwareRecoveryAttemptCount_ = 0;
+    std::array<int64_t, 2> recentHardwareRestarts_{};
+    uint64_t restartHistoryRevision_ = 0;
     bool hardwareAutoFallbackTriggered_ = false;
     int softwareExternalEncodeFailCount_ = 0;
     int64_t softwareExternalFailWindowStartMs_ = 0;

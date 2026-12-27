@@ -28,7 +28,7 @@ Updates are never downloaded or installed automatically.
 
 ## Camera / Webcam Sources
 
-The next Windows build also lists DirectShow-only sources such as OBS Virtual Camera. Start the virtual camera in OBS, then refresh the available sources. The bundled FFmpeg reader captures video only. Media Foundation keeps priority for cameras listed by both systems.
+The next Windows build also lists DirectShow-only sources such as OBS Virtual Camera. Start the virtual camera in OBS, then refresh the available sources. The bundled FFmpeg reader captures video only. Media Foundation keeps priority for cameras listed by both systems. For DirectShow, Game Capture requests the selected resolution and frame rate together. If the reader exits before sending video, it retries the same camera once at its default settings. The output keeps the selected size and fits the image without stretching. A slower camera can produce repeated frames.
 
 1. Set `Video Source` to `Camera / Webcam`.
 2. Choose the camera, resolution, frame rate, and `Microphone / Input` device.
@@ -84,7 +84,7 @@ ASIO input is experimental. It uses the [cwASIO](https://github.com/s13n/cwASIO/
 | RIST | `rist://receiver:8194` | H.264 + 48 kHz AAC in MPEG-TS; Main profile with packet recovery |
 | RTSP / VRChat (TCP), RTSP (UDP) | RTSP publishing URL; TCP also accepts `rtspt://` | H.264 + 48 kHz AAC over RTP |
 
-For a one-time broadcast, select **Chunkcast**, click **Go Live**, then **Copy Link**. Share the entire link, including everything after `#`. The player uses it to verify the broadcast. No account, server or room setup is needed. Use **Switch source** during a broadcast to keep the link. Stopping and starting creates a new link.
+For a one-time broadcast, select **Chunkcast**, click **Go Live**, then **Copy Link**. Share the entire link, including everything after `#`. The player uses it to verify the broadcast. No account, server or room setup is needed. Use **Switch source** during a broadcast to keep the link. On Windows, check **Stereo inputs** in advanced settings before starting. Chunkcast uses the device's stereo route even if you chose mono or six channels for VDO.Ninja. Browsing or refreshing video sources keeps the current microphone selection and Mute available. If you started with window audio, it follows the selected window, drops out on Camera or Spout, and returns when you switch back to Window. A microphone you added stays active unless muted. Stopping and starting creates a new link.
 
 Turn on **Extended recovery** in Advanced settings if viewers prefer a longer pause to skipping ahead after a brief outage. For headless publishing, add `--chunkcast-extended-recovery` to `--output=chunkcast`.
 
@@ -175,7 +175,7 @@ Browser transparency requires **Game Capture 0.2.68+** and **VDO.Ninja v31.5+**.
 
 ### Codec compatibility and performance
 
-On main, H.264 Auto and NVIDIA use FFmpeg when selecting NVIDIA hardware to avoid the reported Media Foundation warm-up crash. Auto can try another encoder if NVENC fails, including when the helper cannot restart midstream. Use **FFmpeg NVENC (Advanced)** for custom FFmpeg options on VDO.Ninja. With the external encoder, a joining viewer or a viewer recovering from loss may wait for the next scheduled keyframe, normally up to one second. On 0.2.71, if **Go Live** crashes with H.264 and Auto or NVIDIA, open **Show advanced settings** and change **Encoder** to **FFmpeg NVENC (Advanced)**. Include your GPU model and driver version in the issue. Share logs and crash dumps privately.
+On main, H.264 Auto and NVIDIA use FFmpeg when selecting NVIDIA hardware to avoid the reported Media Foundation warm-up crash. Auto can try another encoder if NVENC fails, including when the helper cannot restart midstream. If the hardware H.264 helper restarts three times within 20 seconds, Auto tries software H.264 to break the restart loop. This can increase CPU use. Use **FFmpeg NVENC (Advanced)** for custom FFmpeg options on VDO.Ninja. With the external encoder, a joining viewer or a viewer recovering from loss may wait for the next scheduled keyframe, normally up to one second. On 0.2.71, if **Go Live** crashes with H.264 and Auto or NVIDIA, open **Show advanced settings** and change **Encoder** to **FFmpeg NVENC (Advanced)**. Include your GPU model and driver version in the issue. Share logs and crash dumps privately.
 
 The OBS plugin v1.1.68 native receiver supports H.264 and VP9. HEVC/AV1 encoding availability does not imply that this receiver can play them. Hardware codec support depends on the GPU and driver; check the selected encoder and runtime log instead of assuming a hardware path is active.
 
