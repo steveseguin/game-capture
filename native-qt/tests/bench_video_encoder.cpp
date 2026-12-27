@@ -162,6 +162,7 @@ BenchResult runBench(const BenchMode &mode,
     versus::video::EncoderConfig config;
     config.codec = codec;
     config.preferredHardware = mode.preferredHardware;
+    config.explicitEncoderSelection = mode.name != "auto";
     config.forceFfmpegNvenc = mode.forceFfmpegNvenc;
     config.enableAlpha = alphaMask;
     config.width = width;
@@ -375,7 +376,7 @@ int main(int argc, char **argv) {
     }
 
     std::vector<BenchMode> allModes = {
-        {"nvenc-mf", versus::video::HardwareEncoder::NVENC, false},
+        {"auto", versus::video::HardwareEncoder::NVENC, false},
         {"nvenc-ffmpeg", versus::video::HardwareEncoder::NVENC, true},
         {"qsv", versus::video::HardwareEncoder::QuickSync, false},
         {"amf", versus::video::HardwareEncoder::AMF, false},

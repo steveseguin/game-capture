@@ -755,7 +755,8 @@ class CameraCapture::Impl {
         reader.setStandardInputFile(QProcess::nullDevice());
         reader.start(cameraFfmpeg(), {"-nostdin", "-loglevel", "error", "-f", "dshow",
             "-i", "video=" + QString::fromStdString(id.substr(6)), "-an",
-            "-vf", QString("scale=%1:%2:flags=fast_bilinear").arg(width).arg(height),
+            "-vf", QString("scale=%1:%2:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+                           "pad=%1:%2:(ow-iw)/2:(oh-ih)/2,setsar=1").arg(width).arg(height),
             "-pix_fmt", "bgra", "-f", "rawvideo", "pipe:1"});
         if (!reader.waitForStarted(2000)) {
             setLastError("Could not start the bundled FFmpeg DirectShow reader");

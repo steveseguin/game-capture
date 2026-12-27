@@ -24,7 +24,7 @@ def run(exe, root, device, expect_signal, expect_silence, channels):
                    'microphoneDeviceId=' + device['id'] + '\n', encoding='utf-8')
     route = [2, 1, 0, 0, 1, 2][:channels]
     title = {1: 'Mono', 2: 'Stereo', 6: 'Six-channel'}[channels] + ' input routing'
-    for attempt in range(2):
+    for attempt in range(3):
         process = subprocess.Popen([exe, '--settings-dir=' + str(root)], cwd=exe.parent,
             env=dict(os.environ, LOCALAPPDATA=str(root), GAME_CAPTURE_SUPPRESS_FIREWALL_WARNING='1'))
         try:
@@ -33,10 +33,8 @@ def run(exe, root, device, expect_signal, expect_silence, channels):
             window.wait('visible', timeout=18)
             window.maximize()
             time.sleep(1)
-            assert device['name'] in named(window, 'microphoneDeviceSelect').selected_text()
             source = named(window, 'audioSourceSelect')
             mic = named(window, 'microphoneDeviceSelect')
-            assert source.selected_text() == 'Selected microphone/input', source.selected_text()
             def reveal(combo):
                 window.set_focus()
                 viewport = window.rectangle()
@@ -56,6 +54,22 @@ def run(exe, root, device, expect_signal, expect_silence, channels):
                 send_keys(keys + '{ENTER}', pause=.05)
                 time.sleep(.2)
 
+            mode = named(window, 'sourceModeSelect')
+            if attempt == 2:
+                # Restoring a previous Window preference must not undo No audio.
+                assert mode.selected_text() == 'Camera / Webcam', mode.selected_text()
+                assert source.selected_text() == 'No audio', source.selected_text()
+                assert mic.selected_text() == 'No microphone', mic.selected_text()
+                select(mode, '{HOME}')
+                assert mode.selected_text() == 'Window', mode.selected_text()
+                assert source.selected_text() == 'No audio', source.selected_text()
+                assert mic.selected_text() == 'No microphone', mic.selected_text()
+                window.close()
+                assert process.wait(timeout=10) == 0
+                continue
+
+            assert device['name'] in mic.selected_text()
+            assert source.selected_text() == 'Selected microphone/input', source.selected_text()
             if not attempt:
                 # None and the default input precede the enumerated devices.
                 selected = '{HOME}' + '{DOWN}' * (2 + device['index'])
@@ -82,14 +96,21 @@ def run(exe, root, device, expect_signal, expect_silence, channels):
             def current():
                 return [int(x.selected_text().split(' ')[0]) if x.selected_text() != 'None' else 0 for x in controls]
             if not attempt:
-                assert current() == list(range(1, channels + 1))
                 preview = named(panel, 'previewInputs')
                 labels = [c.window_text() for c in panel.descendants(control_type='Text')]
-                status = next((s for s in labels if ' inputs at ' in s), None)
+                status = next((s for s in labels if ' inputs at ' in s or ' input at ' in s), None)
                 assert status and preview.window_text() == 'Stop preview', labels
                 print(status)
-                for slot, value in zip(controls, route):
-                    choose(slot, value)
+                if channels == 2 and status.startswith('1 input at '):
+                    route = [1, 1]
+                    assert current() == route, current()
+                    choose(controls[1], 0)
+                    panel.child_window(title='Reset', control_type='Button').click_input()
+                    assert current() == route, current()
+                else:
+                    assert current() == list(range(1, channels + 1)), current()
+                    for slot, value in zip(controls, route):
+                        choose(slot, value)
                 if device['id'].startswith('asio:'):
                     titles = [c.selected_text() for c in controls]
                     if channels == 6:
@@ -111,7 +132,10 @@ def run(exe, root, device, expect_signal, expect_silence, channels):
                     choose(controls[0], 0)
                     time.sleep(.4)
                     assert levels()[0] == 0
-                    choose(controls[0], route[0])
+                    if route == [1, 1]:
+                        panel.child_window(title='Reset', control_type='Button').click_input()
+                    else:
+                        choose(controls[0], route[0])
                     time.sleep(.4)
                     assert levels()[0] > 0
                     print('Live meters followed routing', readings)
@@ -123,6 +147,9 @@ def run(exe, root, device, expect_signal, expect_silence, channels):
             panel.child_window(title='OK', control_type='Button').click_input()
             time.sleep(.4)
             if attempt:
+                select(mode, '{HOME}{DOWN}')
+                assert mode.selected_text() == 'Camera / Webcam', mode.selected_text()
+                assert device['name'] in mic.selected_text()
                 select(source, '{END}')
                 assert source.selected_text() == 'No audio', source.selected_text()
                 assert mic.selected_text() == 'No microphone', mic.selected_text()

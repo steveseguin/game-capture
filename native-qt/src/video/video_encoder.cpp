@@ -1783,11 +1783,18 @@ class VideoEncoder::Impl {
                 EncodedPacket *nextPacket = nullptr) {
         lastEncodeFailureKind_.store(EncodeFailureKind::None, std::memory_order_relaxed);
         if (usingExternalFfmpeg_) {
-            return encodeExternalFfmpegNvenc(input, output, sourceTimestamp, nextPacket);
+            const bool produced = encodeExternalFfmpegNvenc(input, output, sourceTimestamp, nextPacket);
+            if (!produced && !usingExternalFfmpeg_ && !externalWarmupInProgress_)
+                lastEncodeFailureKind_.store(EncodeFailureKind::RestartFailed, std::memory_order_relaxed);
+            return produced;
         }
 
         if (!initialized_ || !transform_) {
-            lastEncodeFailureKind_.store(EncodeFailureKind::InvalidInput, std::memory_order_relaxed);
+            // A live encoder with neither a child nor an MFT lost its pipeline
+            // outside encode(), for example during a bitrate update.
+            lastEncodeFailureKind_.store(initialized_ ? EncodeFailureKind::RestartFailed
+                                                      : EncodeFailureKind::InvalidInput,
+                                         std::memory_order_relaxed);
             return false;
         }
 

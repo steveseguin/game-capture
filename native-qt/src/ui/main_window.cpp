@@ -1206,8 +1206,11 @@ void MainWindow::loadPersistedSettings() {
     }
 #ifdef _WIN32
     // Preserve an older mic-only configuration, but show its real source.
-    if (includeMicrophoneCheck_->isChecked() && audioSourceSelect_->currentData() == "none")
+    if (includeMicrophoneCheck_->isChecked() && audioSourceSelect_->currentData() == "none") {
         restoreComboByData(audioSourceSelect_, QString("default-microphone"));
+    }
+    pendingChunkcastMicGainMigration_ = settings.value("audio/source") == "default-microphone" &&
+        !settings.value("audio/chunkcastMicGain", false).toBool();
 #endif
     const bool microphoneSelected = includeMicrophoneCheck_->isChecked() || audioSourceSelect_->currentData().toString() == "default-microphone";
     refreshMicrophoneDevices(microphoneSelected ? settings.value("audio/microphoneDeviceId", "").toString() : QString("none"));
@@ -1357,6 +1360,9 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("audio/microphoneMuted", microphoneMuteButton_ && microphoneMuteButton_->isChecked());
     settings.setValue("audio/includeMicrophone", includeMicrophoneCheck_ ? includeMicrophoneCheck_->isChecked() : false);
     settings.setValue("audio/microphoneDeviceId", microphoneDeviceSelect_ ? microphoneDeviceSelect_->currentData().toString() : QString());
+#ifdef _WIN32
+    settings.setValue("audio/chunkcastMicGain", !pendingChunkcastMicGainMigration_);
+#endif
     settings.setValue("audio/primaryGainPercent", primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100);
     settings.setValue("audio/microphoneGainPercent", microphoneAudioGainSpin_ ? microphoneAudioGainSpin_->value() : 100);
     settings.setValue("audio/limiterEnabled", audioLimiterCheck_ ? audioLimiterCheck_->isChecked() : true);
@@ -1809,6 +1815,12 @@ void MainWindow::setupUI() {
                 if (previousSourceMode_ == "window" && sourceMode != "window") {
                     preferredWindowAudioSource_ = audioMode;
                 } else if (previousSourceMode_ != "window" && sourceMode == "window") {
+#ifdef _WIN32
+                    // Restoring a capture mode must never turn a disabled input back on.
+                    if (preferredWindowAudioSource_ == "default-microphone" &&
+                        microphoneDeviceSelect_ && microphoneDeviceSelect_->currentData() == "none")
+                        preferredWindowAudioSource_ = "none";
+#endif
                     const int preferredIndex =
                         audioSourceSelect_->findData(preferredWindowAudioSource_);
                     if (preferredIndex >= 0) {
@@ -2677,7 +2689,7 @@ void MainWindow::setupUI() {
     advancedForm->addRow(protectAudioCheck_);
     adaptiveBitrateCheck_ = new QCheckBox("Adaptive bitrate", this);
     adaptiveBitrateCheck_->setObjectName("adaptiveBitrateCheck");
-    adaptiveBitrateCheck_->setToolTip("Reduce video bitrate when all high quality viewers have sustained congestion. Requires a compatible Windows H.264 encoder.");
+    adaptiveBitrateCheck_->setToolTip("Reduce video bitrate when all high quality viewers have sustained congestion. Requires a Windows H.264 encoder with live rate control. Unavailable when Auto selects NVIDIA or another FFmpeg encoder.");
     advancedForm->addRow(adaptiveBitrateCheck_);
     viewerFallbackCheck_ = new QCheckBox("Per-viewer quality", this);
     viewerFallbackCheck_->setObjectName("viewerFallbackCheck");
@@ -3749,7 +3761,16 @@ versus::video::EncoderConfig MainWindow::buildEncoderConfigFromUi(
     if (outputSelect_ && outputSelect_->currentData().toString() != "vdo") {
         config.bFrames = 0;
     }
-#if defined(__APPLE__) || defined(__linux__)
+#ifdef _WIN32
+    // Saved options for Advanced or muxed output do not apply when their
+    // controls are disabled. Chunkcast still exposes its MP4 helper path.
+    if ((outputSelect_->currentData() == "vdo" || outputSelect_->currentData() == "whip" || chunkcastSelected()) &&
+        config.codec == video::VideoCodec::H264 && !config.enableAlpha && !config.packedAlpha &&
+        (encoderMode == "auto" || encoderMode == "nvenc" || encoderMode == "software")) {
+        config.ffmpegOptions.clear();
+        if (!chunkcastSelected()) config.ffmpegPath.clear();
+    }
+#elif defined(__APPLE__) || defined(__linux__)
     // Keep saved software tuning without passing it to native H.264/HEVC encoders,
     // including destinations which select H.264 above.
     if (!config.packedAlpha && config.codec != versus::video::VideoCodec::VP9 &&
@@ -5071,7 +5092,8 @@ void MainWindow::onStatsTimer() {
         const bool showAdditionalMicLevel =
             includeMicrophoneCheck_ &&
             includeMicrophoneCheck_->isChecked() &&
-            (!audioSourceSelect_ || audioSourceSelect_->currentData().toString() != QStringLiteral("default-microphone"));
+            (chunkcastSelected() || !audioSourceSelect_ ||
+             audioSourceSelect_->currentData().toString() != QStringLiteral("default-microphone"));
         updateAudioMeter(
             microphoneAudioMeter_,
             microphoneAudioLevelLabel_,
@@ -5137,6 +5159,16 @@ void MainWindow::switchOutputProtocol() {
         outputProfiles_.insert(previousOutput_, old);
     }
     previousOutput_ = outputSelect_->currentData().toString();
+#ifdef _WIN32
+    if (pendingChunkcastMicGainMigration_ && chunkcastSelected()) {
+        // The old explicit mic-only mode used primary gain. Apply the lower
+        // level on first use of Chunkcast, leaving other profiles untouched.
+        pendingChunkcastMicGainMigration_ = false;
+        if (audioSourceSelect_->currentData() == "default-microphone")
+            microphoneAudioGainSpin_->setValue(std::min(primaryAudioGainSpin_->value(),
+                                                        microphoneAudioGainSpin_->value()));
+    }
+#endif
     const auto config = outputProfiles_.value(previousOutput_);
     outputUrlInput_->setText(QString::fromStdString(config.url));
     outputSecretInput_->setText(QString::fromStdString(previousOutput_ == "whip" ? config.bearerToken :
@@ -5249,6 +5281,12 @@ void MainWindow::editInputRouting() {
     grid->addWidget(new QLabel("Input level"), 1, 2);
     grid->setColumnMinimumWidth(2, 160);
     const auto map = audio::parseInputMap(inputRoutes_.value(key).toString().toStdString(), outputs);
+    bool automatic = !map;
+    uint32_t deviceChannels = 0;
+    const auto defaultChannel = [&](size_t slot) {
+        // A single input is centered when no explicit stereo route is set.
+        return outputs == 2 && deviceChannels == 1 ? 1 : int(slot + 1);
+    };
     std::vector<QComboBox *> inputs(outputs);
     std::vector<QProgressBar *> levels(outputs);
     const bool asio = id.startsWith("asio:");
@@ -5275,7 +5313,9 @@ void MainWindow::editInputRouting() {
         input->setAccessibleName(tr("Input for output %1").arg(i + 1));
         input->setMinimumContentsLength(22);
         input->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-        populate(input, map ? int((*map)[i]) : i + 1, nullptr);
+        populate(input, map ? int((*map)[i]) : defaultChannel(i), nullptr);
+        connect(input, QOverload<int>::of(&QComboBox::currentIndexChanged), &panel,
+                [&](int) { automatic = false; });
         installComboWheelGuard(input);
         auto *meter = levels[i] = new QProgressBar(&panel);
         meter->setTextVisible(false);
@@ -5299,10 +5339,11 @@ void MainWindow::editInputRouting() {
     connect(buttons->button(QDialogButtonBox::Reset), &QPushButton::clicked, &panel, [&] {
         for (size_t i = 0; i < inputs.size(); ++i) {
             auto *input = inputs[i];
-            const int channel = int(i + 1);
+            const int channel = defaultChannel(i);
             if (input->findData(channel) < 0) input->addItem(tr("%1 - Unavailable").arg(channel), channel);
             input->setCurrentIndex(input->findData(channel));
         }
+        automatic = true;
     });
     connect(buttons, &QDialogButtonBox::accepted, &panel, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &panel, &QDialog::reject);
@@ -5314,9 +5355,12 @@ void MainWindow::editInputRouting() {
     bool rateMismatch = false;
     auto applyFormat = [&](const audio::CaptureResult &result) {
         rateMismatch = false;
-        for (auto *input : inputs) populate(input, input->currentData().toInt(), &result);
-        format = QString("%1 inputs at %2 Hz. Unavailable inputs are silent.")
-            .arg(result.channels).arg(result.sampleRate);
+        deviceChannels = result.channels;
+        for (size_t i = 0; i < inputs.size(); ++i)
+            populate(inputs[i], automatic ? defaultChannel(i) : inputs[i]->currentData().toInt(), &result);
+        format = result.channels == 1
+            ? QString("1 input at %1 Hz. Unavailable inputs are silent.").arg(result.sampleRate)
+            : QString("%1 inputs at %2 Hz. Unavailable inputs are silent.").arg(result.channels).arg(result.sampleRate);
         waiting = false;
         lastSignal.start();
         status->setText(format);
@@ -5412,7 +5456,8 @@ void MainWindow::editInputRouting() {
     if (result != QDialog::Accepted) return;
     QStringList selected;
     for (const auto *input : inputs) selected << input->currentData().toString();
-    inputRoutes_.insert(key, selected.join(','));
+    if (automatic && outputs < 6) inputRoutes_.remove(key);
+    else inputRoutes_.insert(key, selected.join(','));
     savePersistedSettings();
 }
 
@@ -5577,7 +5622,7 @@ void MainWindow::syncCodecUiState() {
     viewerFallbackCheck_->setEnabled(configControlsEnabled_ && ordinaryH264 && roomInput_->text().trimmed().isEmpty());
     videoFecCheck_->setEnabled(configControlsEnabled_ && ordinaryH264);
 #ifdef _WIN32
-    adaptiveBitrateCheck_->setEnabled(configControlsEnabled_ && ordinaryH264 && !enableFfmpegFields);
+    adaptiveBitrateCheck_->setEnabled(configControlsEnabled_ && ordinaryH264 && !enableFfmpegFields && mode != "nvenc");
 #else
     setFormRowVisible(advancedForm_, adaptiveBitrateCheck_, false);
 #endif
@@ -5669,7 +5714,7 @@ void MainWindow::refreshFfmpegStatus() {
 #elif defined(__APPLE__)
         ffmpegStatusLabel_->setText("The bundled FFmpeg helper handles VP9, AV1 and SRT, RTMP, RTSP, UDP and RIST output.");
 #else
-        ffmpegStatusLabel_->setText("Needed for VP9/AV1/H.265, FFmpeg NVENC, Intel Quick Sync, or OBS alpha.");
+        ffmpegStatusLabel_->setText("NVIDIA H.264 uses the bundled FFmpeg. Select FFmpeg NVENC (Advanced) for custom options.");
 #endif
         ffmpegStatusLabel_->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
         return;
@@ -5805,6 +5850,10 @@ QString MainWindow::audioSourceSummaryText() const {
     if (!audioSourceSelect_) {
         return QStringLiteral("Primary: -");
     }
+#ifdef _WIN32
+    if (chunkcastSelected() && audioSourceSelect_->currentData() == "default-microphone")
+        return QStringLiteral("Primary: No game audio");
+#endif
     const QString text = audioSourceSelect_->currentText().trimmed();
     const int gain = primaryAudioGainSpin_ ? primaryAudioGainSpin_->value() : 100;
 #ifdef __linux__
@@ -5851,7 +5900,7 @@ void MainWindow::refreshMicrophoneWarning() {
 QString MainWindow::microphoneSourceSummaryText() const {
     if (microphoneMuteButton_ && microphoneMuteButton_->isEnabled() && microphoneMuteButton_->isChecked()) return "Mic/input: Muted";
     const QString primarySource = audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString();
-    if (primarySource == QStringLiteral("default-microphone")
+    if ((primarySource == QStringLiteral("default-microphone") && !chunkcastSelected())
 #ifdef __linux__
         || (isLive_ && core_ && core_->microphoneIsPrimary())
 #endif

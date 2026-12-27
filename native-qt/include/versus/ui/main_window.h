@@ -232,6 +232,9 @@ class MainWindow : public QMainWindow {
     QSpinBox *outputLatencySpin_ = nullptr;
     QSpinBox *aacBitrateSpin_ = nullptr;
     QString previousOutput_ = QStringLiteral("vdo");
+#ifdef _WIN32
+    bool pendingChunkcastMicGainMigration_ = false;
+#endif
     bool switchingOutput_ = false;
     QHash<QString, output::Config> outputProfiles_;
 #if defined(__APPLE__) || defined(__linux__)

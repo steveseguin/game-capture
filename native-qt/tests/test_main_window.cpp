@@ -270,6 +270,9 @@ private slots:
     void testPersistedCameraOptions();
     void testPersistedTextureSourceUsesNoAudio();
     void testPersistedCameraModeLeavesMicrophoneOff();
+#ifdef _WIN32
+    void testLegacyChunkcastMicGain();
+#endif
     void testMissingSavedMicrophoneDisablesCapture();
     void testExactSpoutSelection();
     void testTextureSourceSelectionPreviewMessaging();
@@ -792,6 +795,33 @@ void TestMainWindow::testPersistedTextureSourceUsesNoAudio() {
     QCOMPARE(sourceCombo->currentData().toString(), QString(textureSourceMode));
     QCOMPARE(audioCombo->currentData().toString(), QString("none"));
 }
+
+#ifdef _WIN32
+void TestMainWindow::testLegacyChunkcastMicGain() {
+    delete window_;
+    window_ = nullptr;
+    QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    settings.setValue("output/protocol", "vdo");
+    settings.setValue("audio/source", "default-microphone");
+    settings.setValue("audio/includeMicrophone", true);
+    settings.setValue("audio/microphoneDeviceId", "");
+    settings.setValue("audio/primaryGainPercent", 0);
+    settings.setValue("audio/microphoneGainPercent", 90);
+    settings.remove("audio/chunkcastMicGain");
+    settings.sync();
+    window_ = new versus::ui::MainWindow(nullptr);
+    auto *output = window_->findChild<QComboBox *>("outputSelect");
+    auto *gain = window_->findChild<QSpinBox *>("microphoneAudioGainSpin");
+    QVERIFY(output && gain);
+    QCOMPARE(gain->value(), 90);
+    output->setCurrentIndex(output->findData("chunkcast"));
+    QCOMPARE(gain->value(), 0);
+    gain->setValue(40);
+    output->setCurrentIndex(output->findData("vdo"));
+    output->setCurrentIndex(output->findData("chunkcast"));
+    QCOMPARE(gain->value(), 40);
+}
+#endif
 
 void TestMainWindow::testPersistedCameraModeLeavesMicrophoneOff() {
     delete window_;
@@ -2696,6 +2726,22 @@ void TestMainWindow::testBrowserAlphaSelection() {
     alpha->setChecked(false);
     QVERIFY(!options->isEnabled());  // Ordinary H.264 with the automatic encoder never used this field.
     QVERIFY(options->toolTip().contains("Advanced FFmpeg output options"));
+#ifdef _WIN32
+    auto *helper = window_->findChild<QLineEdit *>("ffmpegPathInput");
+    QVERIFY(helper);
+    helper->setText("saved-advanced.exe");
+    for (const auto *mode : {"auto", "nvenc", "ffmpeg_nvenc"}) {
+        encoder->setCurrentIndex(encoder->findData(mode));
+        config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1280, 720, 60, 4000);
+        const bool advanced = QString(mode) == "ffmpeg_nvenc";
+        QCOMPARE(config.ffmpegOptions.empty(), !advanced);
+        QCOMPARE(config.ffmpegPath.empty(), !advanced);
+        if (QString(mode) == "nvenc")
+            QVERIFY(!window_->findChild<QCheckBox *>("adaptiveBitrateCheck")->isEnabled());
+    }
+    helper->clear();
+    encoder->setCurrentIndex(encoder->findData("auto"));
+#endif
     alpha->setChecked(true);
     QVERIFY(options->isEnabled());
     config = versus::ui::MainWindowTestAccess::buildEncoderConfigFromUi(*window_, 1280, 720, 60, 4000);

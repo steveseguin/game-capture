@@ -2,6 +2,16 @@
 
 These are local Windows x64 Release builds staged with the packaged runtime, Qt plugins and bundled FFmpeg. They retain the 0.2.71 version number. No public release was made. The local WebRTC receiver was Chrome on the same machine, with host ICE and loopback signaling. The console display was 1600×900 at 60 Hz on Intel graphics. The encoder was a TITAN RTX.
 
+## Follow-up review
+
+On Windows, the packaged GUI reproduced an unwanted switch to the default microphone after choosing **No audio** in Camera mode and returning to Window. The corrected build retained **No microphone** across restart and the switch back. The local stream check reported audio off at 59.9 fps. A one-input ASIO fixture showed equal stereo meters after Reset and reopening the dialog.
+
+Four audio-only Chunkcast runs used a local relay and a synthetic six-input ASIO interface. Each yielded 268,488 decoded mono samples. With a legacy added microphone, game/mic gains of 100/0 produced silence and 0/100 produced a peak of 8,062 in signed 16-bit PCM. A legacy explicit primary mic at 0/100 remained silent after migration. Starting on VDO.Ninja at 0/99 and switching to Chunkcast also produced silence.
+
+For H.264 Auto, a local copy of the active NVENC helper was stopped and made unavailable for restart. The original Chrome receiver stalled at 33 decoded frames. With recovery enabled, the same session switched to H264 Encoder MFT and the decoded count advanced from 31 before the interruption to 126 after four seconds and 298 after ten. A repeat on the final build advanced from 32 to 150 and 336 frames. Both recovery runs failed the uninterrupted-stream check for missing frames. In each run the only two unmatched submissions were at the forced stop, and the output timestamps remained strictly increasing. The final run had a 335 ms maximum packet gap. A normal Auto comparison had zero unmatched submissions and zero receiver drops. With NVIDIA explicitly selected, losing the helper instead produced one fatal runtime message and exit code 3, as expected for an unavailable required encoder. This exercise simulated a missing helper. A GPU driver reset remains unverified.
+
+The DirectShow OBS virtual camera also ran at 640x480 output. Rows sampled in Chrome were black at 10, 50, 435 and 465 pixels from the top and contained picture at 75, 240 and 410, consistent with fitting widescreen video into a 4:3 frame.
+
 ## Audio selection and routing
 
 For [#34](https://github.com/steveseguin/game-capture/issues/34) and [#32](https://github.com/steveseguin/game-capture/issues/32), the GUI started with the old combination of a saved input, enabled microphone and primary source set to none. It showed the selected microphone as primary. Clearing the device, choosing the default input, then switching to the named interface kept the source selector in sync. Choosing **No audio** cleared the device and persisted the disabled state.

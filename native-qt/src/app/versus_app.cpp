@@ -3345,15 +3345,16 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
     const auto startMicrophoneAsPrimary = [&]() {
         // Chunkcast routes an added mic through the additional channel even
         // when it is the only input, retaining its independent gain and meter.
-        audio::WindowAudioCaptureCore::StreamCallback callback = primaryCallback;
-        if (audioSourceMode != AudioSourceMode::DefaultMicrophone) {
-            callback = [this](audio::StreamChunk &&chunk) {
-                if (auto output = externalOutput_.load(); output && output->isChunkcast())
-                    handleAdditionalAudioChunk(std::move(chunk));
-                else
-                    handlePrimaryAudioChunk(std::move(chunk));
-            };
-        }
+        auto callback = [this, audioSourceMode](audio::StreamChunk &&chunk) {
+            // The destination is installed after capture starts.
+            const auto output = externalOutput_.load();
+            if (output && output->isChunkcast()
+#ifndef _WIN32
+                && audioSourceMode != AudioSourceMode::DefaultMicrophone
+#endif
+            ) handleAdditionalAudioChunk(std::move(chunk));
+            else handlePrimaryAudioChunk(std::move(chunk));
+        };
         const bool started = startMicrophone(callback, "Primary");
 #ifdef __linux__
         if (started) {
@@ -7236,6 +7237,8 @@ void VersusApp::adjustVideoRateLocked(const std::vector<std::shared_ptr<PeerSess
         adaptiveTarget_ = next == ceiling ? 0 : next;
     } else if (current == ceiling) {
         adaptiveTarget_ = -1;
+        emitRuntimeEvent("Adaptive bitrate unavailable with " + videoEncoder_.activeEncoderName() +
+                         ". The configured bitrate will stay in use.", false);
     }
 }
 
@@ -7570,7 +7573,29 @@ bool VersusApp::encodeAndSendVideoFrame(const video::CapturedFrame &frame,
             }
         }
 
-        if (hardwareEncodingBefore && !externalFfmpegEncoder && !outputPending) {
+        if (hardwareEncodingBefore && encodeFailureKind == video::EncodeFailureKind::RestartFailed &&
+            videoConfig_.codec == video::VideoCodec::H264) {
+            // The child already tried to restart. Waiting for the MFT failure
+            // window here would leave viewers frozen with no encoder running.
+            const auto failed = videoEncoder_.activeEncoderName();
+            videoEncoder_.shutdown();
+            auto recovery = videoConfig_;
+            if (hardwareRecoveryAttemptCount_ >= kHardwareMaxSelfRecoveries)
+                recovery.preferredHardware = video::HardwareEncoder::None;
+            // Auto probes available adapters in order and can fall back to software.
+            if (!videoConfig_.explicitEncoderSelection && videoEncoder_.initialize(recovery)) {
+                ++hardwareRecoveryAttemptCount_;
+                hardwareEncodeSampleCount_ = hardwareEncodeFailCount_ = 0;
+                videoConfig_ = recovery;
+                updateRoomQualityDecisionForCodecLocked();
+                publishVideoStateSnapshotLocked();
+                pendingGlobalKeyframe_.store(true, std::memory_order_relaxed);
+                lastKeyframeSendMs_.store(0, std::memory_order_relaxed);
+                emitRuntimeEvent(failed + " stopped. Auto resumed with " + videoEncoder_.activeEncoderName() + ".", false);
+            } else {
+                emitRuntimeEvent(failed + " stopped and could not restart. Choose another encoder.", true);
+            }
+        } else if (hardwareEncodingBefore && !externalFfmpegEncoder && !outputPending) {
             hardwareEncodeSampleCount_++;
             if (!encodeOk) {
                 hardwareEncodeFailCount_++;

@@ -270,7 +270,7 @@ CaptureResult startAsioInput(const std::string &id, WindowAudioCaptureCore::Stre
                     while (capturing && steady_clock::now() < deadline)
                         std::this_thread::sleep_until(std::min(deadline, steady_clock::now() + milliseconds(20)));
                     if (!capturing) break;
-                    if (retries < 6) ++retries; // cap backoff at 1.6 seconds
+                    if (retries < 6) ++retries; // cap backoff at 3.2 seconds
                 }
                 Input input;
                 const auto error = input.open(clsid);

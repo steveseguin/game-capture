@@ -20,6 +20,7 @@ inline SoftwareEncoderFailureDisposition classifySoftwareEncoderFailure(
         case video::EncodeFailureKind::Backpressure:
         case video::EncodeFailureKind::OutputPending:
             return SoftwareEncoderFailureDisposition::Transient;
+        case video::EncodeFailureKind::RestartFailed:
         case video::EncodeFailureKind::OutputStalled:
             return SoftwareEncoderFailureDisposition::ImmediateFallback;
         case video::EncodeFailureKind::None:

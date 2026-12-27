@@ -50,7 +50,9 @@ enum class EncodeFailureKind {
     Unsupported,
     // Input was accepted, but the bounded pipeline needs its next input before
     // returning a packet. This is neither a timeout nor an encode failure.
-    OutputPending
+    OutputPending,
+    // The external process exited and no replacement pipeline is running.
+    RestartFailed
 };
 
 struct EncoderConfig {

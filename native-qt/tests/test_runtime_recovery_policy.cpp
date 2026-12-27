@@ -86,6 +86,10 @@ void TestRuntimeRecoveryPolicy::testBoundedOutputStallFallsBackImmediately() {
         versus::app::classifySoftwareEncoderFailure(
             versus::video::EncodeFailureKind::OutputStalled),
         versus::app::SoftwareEncoderFailureDisposition::ImmediateFallback);
+    QCOMPARE(
+        versus::app::classifySoftwareEncoderFailure(
+            versus::video::EncodeFailureKind::RestartFailed),
+        versus::app::SoftwareEncoderFailureDisposition::ImmediateFallback);
 }
 
 void TestRuntimeRecoveryPolicy::testHardSoftwareEncoderFailuresUseCountedRecovery() {
