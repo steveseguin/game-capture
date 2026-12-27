@@ -51,15 +51,15 @@ Select one **Microphone / Input** device. Shared Windows inputs use the channel 
 
 1. Open **Show advanced settings → Audio encoding** and select **6 channels (experimental)**.
 2. Open **Route inputs and check levels**. Each row sends one device input to one output. Select **None** for silence. You can use the same input on more than one row.
-3. In 0.2.70, click **Start preview**. In builds from `main` after 0.2.70, the dialog opens the selected input for local preview automatically. Choose inputs by number or by the name supplied by the ASIO driver. Click **Stop preview** to release the device. Missing inputs stay silent.
+3. In 0.2.71, the dialog opens the selected input for local preview automatically. Choose inputs by number or by the name supplied by the ASIO driver. Click **Stop preview** to release the device. Missing inputs stay silent.
 4. Check one input at a time using the six peak meters. Preview shows levels before stream gain and mute. If all selected ASIO inputs stay below −60 dB for three seconds, preview suggests checking the signal path.
-5. Click **OK** to save this device's routing. Switching to stereo leaves the six-channel map saved. Game or system audio mixes separately. In builds from `main` after 0.2.70, the six live meters under **Audio Sources** show the mixed output after gain, mute and limiting.
+5. Click **OK** to save this device's routing. Switching to stereo leaves the six-channel map saved. Game or system audio mixes separately. In 0.2.71, the six live meters under **Audio Sources** show the mixed output after gain, mute and limiting.
 
 For headless use, find the device ID with `--list-sources=audio-inputs`. Add `--audio-source=none --microphone-device="<device ID>" --audio-channels=6 --microphone-map=7,8,1,2,3,4` to your publishing command. This puts inputs 7 and 8 on the first two channels and inputs 1 through 4 on the remaining channels. The six comma-separated numbers each accept 0 through 256. Omitting the map keeps the original channel order.
 
 ASIO input is experimental. It uses the [cwASIO](https://github.com/s13n/cwASIO/tree/a7f1080f3b38df6cd750ffc042f883a24d17ad5d) interface headers and supports little-endian 16-, 24- and 32-bit integer or 32-bit float inputs. Drivers registered for the computer or the current Windows user appear once per driver ID. A registered driver may be listed while its hardware is unplugged. If the meters stay dark, check the selected inputs in the driver's control panel. For example, ASIO4ALL can be listening to an unused Line In while Windows audio plays through Digital Output. When a running driver requests a reset or changes its rate or buffer size, Game Capture tries to reopen that same driver. Expect a brief audio interruption. If the driver stops delivering buffers without a reset, you’ll see a warning. Check the interface and restart capture if needed. An unavailable selected device stays off. The app does not substitute the default microphone.
 
-**ASIO rate warning in 0.2.70.** A driver can keep the meters moving while delivering too few audio samples. If preview or the live audio banner reports an unexpected rate, stop capture and close other apps using the interface. Set the buffer size and sample rate in the driver's control panel, then reopen preview and check the sound. The warning clears when the rate stabilizes. Game Capture leaves the driver's settings alone.
+**ASIO rate warning.** A driver can keep the meters moving while delivering too few audio samples. If preview or the live audio banner reports an unexpected rate, stop capture and close other apps using the interface. Set the buffer size and sample rate in the driver's control panel, then reopen preview and check the sound. The warning clears when the rate stabilizes. Game Capture leaves the driver's settings alone.
 
 **Scarlett Solo after driver installation.** If **ASIO - Focusrite USB ASIO** appears but reports `ASIO initialization failed`, stop any active recording and close apps using the interface. Unplug the Solo's USB cable, wait five seconds and reconnect it. Reselect the USB driver and start preview. On the Solo 3rd Gen, this brought up **Input 1** and **Input 2** at 48 kHz. If Windows still requests a restart, save your work before restarting. A quiet preamp can sometimes cross the −60 dB warning threshold. Use a known signal on each input to verify routing.
 
@@ -119,9 +119,9 @@ Game Capture can publish a local Spout2 sender from VTube Studio, Warudo, VSeeFa
 
 Spout2 carries video only. Game Capture defaults Spout2 sources to no audio, so choose an output mix or microphone separately when needed. If the sender is missing, enable its Spout output and refresh the list. If it appears but renders black, configure Game Capture and the sender app to use the same GPU in Windows Graphics settings.
 
-**Remembering the sender** is available on `main` after 0.2.70. When you reopen Game Capture in Spout2 mode, it waits for the exact sender name you chose. A similarly named sender stays unselected. Select a different sender to replace the saved choice. You still need to click **Go Live**.
+**Remembering the sender in 0.2.71.** When you reopen Game Capture in Spout2 mode, it waits for the exact sender name you chose. A similarly named sender stays unselected. Select a different sender to replace the saved choice. You still need to click **Go Live**.
 
-**Checking sync in 0.2.70.** If you added `-delay 0` as a workaround for FFmpeg NVENC, remove that override. The low-latency H.264 and HEVC defaults already set it. Leave **FFmpeg Options** empty to use the [low-delay defaults for NVIDIA, Intel and AMD](windows-encoder-followup-2026-12-23.md). Check a short recording at the receiver using a visible event with a matching sound. If the picture still lags, try **Prefer newest frame** and check motion as well. The source app and receiver can each add delay.
+**Checking sync.** If you added `-delay 0` as a workaround for FFmpeg NVENC, remove that override. The low-latency H.264 and HEVC defaults already set it. Leave **FFmpeg Options** empty to use the [low-delay defaults for NVIDIA, Intel and AMD](windows-encoder-followup-2026-12-23.md). Check a short recording at the receiver using a visible event with a matching sound. If the picture still lags, try **Prefer newest frame** and check motion as well. The source app and receiver can each add delay.
 
 See the [Game Capture and Spout2 setup guide](https://docs.vdo.ninja/guides/using-game-capture-with-vdo.ninja) for the receiver choices and troubleshooting steps.
 
@@ -135,7 +135,7 @@ The Windows installer adds an inbound UDP firewall rule for its installed execut
 
 ## Compatibility window capture
 
-In builds from `main` after 0.2.70, window statistics show the output frame rate and the number of frames **captured** each second. The output can repeat a frame while waiting for the window to update. A static window can have a low capture rate, and two captured frames can show the same picture. See the [Windows validation results](windows-incoming-issues-2026-12-25.md) for a moving-window example.
+In 0.2.71, window statistics show the output frame rate and the number of frames **captured** each second. The output can repeat a frame while waiting for the window to update. A static window can have a low capture rate, and two captured frames can show the same picture. See the [Windows validation results](windows-incoming-issues-2026-12-25.md) for a moving-window example.
 
 If Windows rejects a selected window with `CreateForWindow` error `0x80070057`, or returns an empty capture surface, Game Capture automatically tries compatibility capture. It captures the selected top-level window at up to 30 FPS and shows a compatibility notice when it starts. Keep the player visible and restored, with transparency disabled. Capture exclusion still applies. Child windows are rejected because they can include their parent's picture; refresh the list and select the player's main window.
 
@@ -173,7 +173,7 @@ If **Go Live** crashes with H.264 and Auto or NVIDIA, open **Show advanced setti
 
 The OBS plugin v1.1.68 native receiver supports H.264 and VP9. HEVC/AV1 encoding availability does not imply that this receiver can play them. Hardware codec support depends on the GPU and driver; check the selected encoder and runtime log instead of assuming a hardware path is active.
 
-For **Software** with **HEVC**, Game Capture 0.2.70 uses the Kvazaar encoder in the bundled FFmpeg. A custom FFmpeg installation still needs libx265. Verify that your intended receiver can decode HEVC before going live.
+For **Software** with **HEVC**, Game Capture uses the Kvazaar encoder in the bundled FFmpeg. A custom FFmpeg installation still needs libx265. Verify that your intended receiver can decode HEVC before going live.
 
 Explicit NVENC/QSV can fall below 30 FPS at 4K on the reviewed host. Auto/H.264 passed 4K30 there, but that result is not a guarantee for other hardware. See the [encoder/settings review](obs-encoder-settings-validation-0.2.56-2026-09-07.md) for measured results and the [0.2.70 Windows verification report](release-0.2.70-windows-validation.md) for coverage of this release.
 
@@ -181,7 +181,7 @@ VP9 alpha is CPU-encoded and software-heavy because Game Capture encodes both th
 
 ## Streaming defaults, direct receivers and microphones
 
-For audio dropouts during a VDO.Ninja video stream, try adding `&buffer=400` to the **viewer** URL and reload it. Replace any existing `buffer` value. Try `&buffer=200` if monitoring delay matters and losses are brief. In [local loss experiments](windows-packet-loss-2026-12-27.md) with Chrome 143 and the Windows candidate after 0.2.70, both settings recovered short audio bursts. At 12 Mbps, 400 ms kept audio intact during combined audio and video loss where 200 ms left gaps. Video still froze. Rehearse with your actual connection and publisher version.
+For audio dropouts during a VDO.Ninja video stream, try adding `&buffer=400` to the **viewer** URL and reload it. Replace any existing `buffer` value. Try `&buffer=200` if monitoring delay matters and losses are brief. In [local loss experiments](windows-packet-loss-2026-12-27.md) with Chrome 143 and a pre-release Windows build, both settings recovered short audio bursts. At 12 Mbps, 400 ms kept audio intact during combined audio and video loss where 200 ms left gaps. Video still froze. Rehearse with your actual connection and publisher version.
 
 If viewers see glitches during sudden scene changes, try **Advanced > Video pacing** for VDO.Ninja. This optional setting spreads video packets over a few milliseconds and can add delay. Use `--video-pacing` for headless publishing. Hover over the live media stats for reported loss, resends and pacing delay.
 
@@ -193,7 +193,7 @@ These VDO.Ninja options are off by default. **Prefer newest frame** is also avai
 | Protect audio | Limit video resends and combine repeated keyframe requests when audio breaks up. Some video may take longer to recover. | `--protect-audio` |
 | Per-viewer quality | Switch a struggling direct H.264 viewer to 360p while others stay at full quality. With one viewer, this only activates under severe loss. Requires a stream above 360p and 2 Mbps. On Windows the extra encoder adjusts its bitrate as the connection changes. It uses extra CPU. | `--viewer-fallback` |
 | Adaptive bitrate | Let a compatible Windows H.264 encoder lower its target during sustained congestion across all high-quality viewers, then restore it gradually. | `--adaptive-bitrate` |
-| Video FEC | Send extra recovery packets to compatible H.264 viewers during light loss. Allow extra upload bandwidth. | `--video-fec` |
+| Video FEC | Send extra recovery packets to compatible H.264 viewers during light loss. Allow extra upload bandwidth. If a viewer asks for a missing recovery packet, Game Capture pauses new recovery packets for that viewer for five seconds. Retransmissions continue. See the [0.2.71 results](release-0.2.71-windows-validation.md). | `--video-fec` |
 
 New streaming sessions default to **4,000 kbps video**. The encoder ceiling follows the selected target instead of allowing an extra 4,000 kbps. Saved bitrate choices and explicit CLI/API overrides are retained. This is a video encoding target, not a total upload cap: audio, transport headers, retransmissions and extra VDO.Ninja viewers add traffic. Independent Studio recording keeps its separate quality settings. Higher streaming bitrates remain in advanced settings.
 

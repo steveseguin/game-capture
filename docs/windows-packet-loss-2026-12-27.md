@@ -57,6 +57,8 @@ At 600 ms both receivers reported unrecovered packets without reporting a freeze
 
 ## Direct H.264 video FEC
 
+These measurements predate the five-second pause after a viewer requests a missing parity packet. See the [0.2.71 release measurements](release-0.2.71-windows-validation.md) for the updated behavior. The current parity comparison continues dropping ordinary H.264 packets during the pause to keep the total loss count comparable.
+
 Video FEC is opt-in. The direct H.264 viewer must accept both RED and ULPFEC. The HEVC runs above rely on retransmissions. Audio RED is independent. The publisher checks feedback about once a second. It needs a video report less than three seconds old, loss or repair demand of at least 0.25% and below 4%, and no round-trip time increase over 40 ms. A short burst can finish before protection starts. The sender also skips frames under ten packets and groups that would cost too much bandwidth.
 
 Previously the sender split each frame into groups of 16 packets and left a final group of one to nine unprotected. For a 23-packet frame, losing even one of the last seven packets required a retransmission. The fix includes those fragments in the previous group with the [long mask in RFC 5109](https://www.rfc-editor.org/rfc/rfc5109.html#section-7). This adds four header bytes to the affected parity packet. Each parity packet can restore one missing member of its group.
