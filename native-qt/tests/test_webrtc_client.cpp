@@ -7,6 +7,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
@@ -138,6 +139,38 @@ class VersusAppTestAccess {
         QCOMPARE(app.additionalAudioBuffer_.back(), 0.0f);
         app.handleAdditionalAudioChunk({std::vector<float>(960, 0.5f), 48000, 2, resume});
         QCOMPARE(app.additionalAudioBuffer_.back(), 0.25f);
+        app.live_ = false;
+    }
+
+    static void verifyMicQueueBoundaries() {
+        VersusApp app;
+        app.live_ = true;
+        app.additionalAudioGain_ = 1.f;
+        app.lastPrimaryAudioChunkMs_ = INT64_MAX; // Playback stays active throughout.
+        std::mt19937 rng(20261227);
+        for (uint32_t channels : {2u, 6u}) {
+            app.audioOutputChannels_ = channels;
+            for (int trial = 0; trial < 256; ++trial) {
+                const bool stalled = trial % 2;
+                const size_t reserve = rng() % (320 * 48 + 1);
+                const size_t limit = std::max<size_t>((stalled ? 370 : 250) * 48, reserve + 50 * 48);
+                // Vary callback sizes around the queue boundary, including
+                // single callbacks larger than the normal 250 ms budget.
+                const size_t frames = trial % 4 < 2 ? 1 + rng() % 2048 : limit - 1 + rng() % 3;
+                const size_t old = rng() % (limit + 1);
+                auto &queue = app.additionalAudioBuffer_;
+                queue.assign(old * channels, -0.5f);
+                app.micOverlap_ = {};
+                app.micOverlap_.reserveFrames = reserve;
+                app.micOverlap_.lastStallMs = stalled ? INT64_MAX : 0;
+                app.lastAdditionalAudioChunkMs_ = 0;
+                app.handleAdditionalAudioChunk({std::vector<float>(frames * channels, 0.5f), 48000, channels});
+                const size_t kept = std::min(old, limit > frames ? limit - frames : size_t{0});
+                QCOMPARE(queue.size(), (kept + frames) * channels);
+                QCOMPARE(queue.at(kept * channels), 0.5f);
+                if (kept) QCOMPARE(queue.at(kept * channels - 1), -0.5f);
+            }
+        }
         app.live_ = false;
     }
 
@@ -1173,6 +1206,7 @@ class TestWebRtcClient : public QObject {
     Q_OBJECT
 
   private slots:
+    void testMicQueueBoundaries() { versus::app::VersusAppTestAccess::verifyMicQueueBoundaries(); }
     void testMicCatchUp() { versus::app::VersusAppTestAccess::verifyMicCatchUp(); }
     void testRepeatedMicHandoff() { versus::app::VersusAppTestAccess::verifyRepeatedMicHandoff(); }
     void testMicHandoff() { versus::app::VersusAppTestAccess::verifyMicHandoff(); }

@@ -74,6 +74,7 @@ constexpr int64_t kPrimaryAudioActiveWindowMs = 250;
 constexpr size_t kAudioFramesPerMs = 48;
 constexpr size_t kMicRestartFrames = 40 * kAudioFramesPerMs;
 constexpr int64_t kMixWaitMs = 50;
+constexpr size_t kMixWaitFrames = static_cast<size_t>(kMixWaitMs) * kAudioFramesPerMs;
 constexpr size_t kMaxMicOverlapFrames = 240 * kAudioFramesPerMs;
 constexpr int64_t kMicRecoveryDelayMs = 3000;
 constexpr int64_t kRoomInitGracePeriodMs = 1500;
@@ -3525,8 +3526,8 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
             // Leave room for mic samples arriving while the mixer waits for
             // loopback to resume. Keep at least one whole input block.
             const size_t limit = micOverlap_.lastStallMs
-                ? (audio::AudioBurstMs + kMixWaitMs) * kAudioFramesPerMs : 48000 / 4;
-            const auto maxFrames = std::max(limit, micOverlap_.reserveFrames + kMixWaitMs * kAudioFramesPerMs);
+                ? audio::AudioBurstMs * kAudioFramesPerMs + kMixWaitFrames : 48000 / 4;
+            const auto maxFrames = std::max(limit, micOverlap_.reserveFrames + kMixWaitFrames);
             const size_t maxSamples = std::max(maxFrames * channels, normalizedSamples.size());
             while (additionalAudioBuffer_.size() > maxSamples) additionalAudioBuffer_.pop_front();
             return;

@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <random>
+#include <string>
 #include <vector>
 
 #include "versus/audio/audio_format_converter.h"
@@ -88,6 +90,40 @@ class TestAudioFormatConverter : public QObject {
         auto silent = original;
         routeInputChannels(silent, parseInputMap("5,0", 2).value(), 2);
         QCOMPARE(silent.samples, std::vector<float>(4, 0.f));
+    }
+    void testRandomizedInputRouting() {
+        using namespace versus::audio;
+        std::mt19937 rng(20261227);
+        for (uint32_t outputs : {1u, 2u, 6u}) {
+            for (int trial = 0; trial < 512; ++trial) {
+                const uint32_t inputs = 1 + rng() % 32;
+                const size_t frames = 1 + rng() % 64;
+                StreamChunk chunk{{}, 44100, inputs, 77};
+                for (size_t i = 0; i < frames * inputs; ++i)
+                    chunk.samples.push_back(static_cast<float>(i + 1) / 2048.f);
+                InputMap map{};
+                std::string text;
+                for (uint32_t ch = 0; ch < outputs; ++ch) {
+                    // Mix repeated, muted, available and absent inputs.
+                    map[ch] = rng() % (inputs + 3);
+                    if (ch) text += ',';
+                    text += std::to_string(map[ch]);
+                }
+                const auto parsed = parseInputMap(text, outputs);
+                QVERIFY(parsed && *parsed == map);
+                QVERIFY(!parseInputMap(text + ",0", outputs));
+                const auto input = chunk.samples;
+                routeInputChannels(chunk, *parsed, outputs);
+                QCOMPARE(chunk.channels, outputs);
+                QCOMPARE(chunk.samples.size(), frames * outputs);
+                for (size_t i = 0; i < chunk.samples.size(); ++i) {
+                    const auto source = map[i % outputs];
+                    const float expected = source && source <= inputs
+                        ? input[i / outputs * inputs + source - 1] : 0.f;
+                    QCOMPARE(chunk.samples[i], expected);
+                }
+            }
+        }
     }
     void testRouteInterfaceInputs() {
         using namespace versus::audio;
