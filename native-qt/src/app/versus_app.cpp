@@ -75,6 +75,7 @@ constexpr size_t kAudioFramesPerMs = 48;
 constexpr size_t kMicRestartFrames = 40 * kAudioFramesPerMs;
 constexpr int64_t kMixWaitMs = 50;
 constexpr size_t kMaxMicOverlapFrames = 240 * kAudioFramesPerMs;
+constexpr int64_t kMicRecoveryDelayMs = 3000;
 constexpr int64_t kRoomInitGracePeriodMs = 1500;
 constexpr int64_t kDirectInitGracePeriodMs = 1000;
 constexpr int64_t kDisconnectedPeerPruneMs = 90000;
@@ -3482,12 +3483,16 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
         if (lastMic && now - lastMic > kPrimaryAudioActiveWindowMs) {
             additionalAudioBuffer_.clear();
             micOverlap_ = {};
+            // A returning driver can still deliver a batch of late samples.
+            micOverlap_.lastStallMs = now;
         } else if (lastMic && now - lastMic > 40 && playbackFrames > kMicRestartFrames) {
             // Only playback actually sent during a mic gap needs covering.
             // Allow another 30 ms for the first packets on playback restart.
             const auto target = std::min(kMaxMicOverlapFrames, playbackFrames + 30 * kAudioFramesPerMs);
             micOverlap_.reserveFrames = std::max(micOverlap_.reserveFrames, target);
             micOverlap_.lastStallMs = now;
+            micOverlap_.catchUpPhase = 0;
+            micOverlap_.atFloorSinceMs = 0;
         }
         additionalAudioSampleRate_ = 48000;
         additionalAudioChannels_ = channels;
@@ -3498,16 +3503,17 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
         // Recover normal latency during silence after a temporary stall.
         // Sending the entire reserve would lengthen the output timeline.
         const auto normalSamples = kMicRestartFrames * channels;
-        if (micOverlap_.reserveFrames > kMicRestartFrames && now - micOverlap_.lastStallMs >= 3000 &&
+        if (micOverlap_.lastStallMs && now - micOverlap_.lastStallMs >= kMicRecoveryDelayMs &&
             additionalAudioBuffer_.size() >= normalSamples &&
             std::all_of(additionalAudioBuffer_.begin(), additionalAudioBuffer_.end(),
                         [](float sample) { return std::abs(sample) < 0.00003f; })) {
-            const auto excess = std::min(additionalAudioBuffer_.size() - normalSamples,
-                                         (micOverlap_.reserveFrames - kMicRestartFrames) * channels);
+            const auto excess = additionalAudioBuffer_.size() - normalSamples;
             additionalAudioBuffer_.erase(additionalAudioBuffer_.begin(), additionalAudioBuffer_.begin() + excess);
             // Keep the playback timestamp for a late but contiguous packet.
             micOverlap_.reserveFrames = 0;
             micOverlap_.lastStallMs = 0;
+            micOverlap_.catchUpPhase = 0;
+            micOverlap_.atFloorSinceMs = 0;
         }
 
         // Loopback stops delivering callbacks when the endpoint goes idle.
@@ -3540,13 +3546,68 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
             const size_t target = std::max(kMicRestartFrames, micOverlap_.reserveFrames);
             const size_t reserveFrames = lastPrimaryMs > 0 ? std::min(pendingFrames, target) : 0;
             additionalAudioBuffer_.insert(additionalAudioBuffer_.end(), normalizedSamples.begin(), normalizedSamples.end());
-            const auto end = additionalAudioBuffer_.end() - reserveFrames * channels;
-            normalizedSamples.assign(additionalAudioBuffer_.begin(), end);
-            additionalAudioBuffer_.erase(additionalAudioBuffer_.begin(), end);
+            if (micOverlap_.lastStallMs && now - micOverlap_.lastStallMs >= kMicRecoveryDelayMs)
+                micOverlap_.reserveFrames = reserveFrames;
+            normalizedSamples.assign(additionalAudioBuffer_.size() - reserveFrames * channels, 0.0f);
+            consumeMicrophoneLocked(normalizedSamples, channels, now);
         }
     }
 
     encodeNormalizedAudioLocked(normalizedSamples, chunk);
+}
+
+void VersusApp::consumeMicrophoneLocked(std::vector<float> &samples, uint32_t channels, int64_t nowMs) {
+    auto &queue = additionalAudioBuffer_;
+    const size_t mixCount = std::min(samples.size(), queue.size());
+    size_t i = 0;
+    if (micOverlap_.lastStallMs && nowMs - micOverlap_.lastStallMs >= kMicRecoveryDelayMs) {
+        // Real microphones rarely reach digital silence. Read 201 mic frames
+        // per 200 output frames until the excess is gone. Carry the fractional
+        // position between callbacks and use the same phase for all channels.
+        constexpr unsigned period = 200;
+        auto &phase = micOverlap_.catchUpPhase;
+        const auto queued = (queue.size() - mixCount) / channels;
+        auto remaining = queued;
+        while (i < mixCount && (remaining > kMicRestartFrames || phase)) {
+            if (queue.size() <= channels) {
+                phase = 0; // No lookahead at the very end of the input.
+                break;
+            }
+            const float fraction = static_cast<float>(phase) / period;
+            for (uint32_t ch = 0; ch < channels; ++ch) {
+                const float first = queue.front();
+                samples[i++] += first + fraction * (queue[channels] - first);
+                queue.pop_front();
+            }
+            // A late callback can leave us partway between two samples.
+            // Ease back to an integer position instead of jumping there.
+            if (remaining <= kMicRestartFrames) {
+                --phase;
+            } else if (++phase == period) {
+                for (uint32_t ch = 0; ch < channels; ++ch) queue.pop_front();
+                --remaining;
+                phase = 0;
+            }
+        }
+        // A playback restart or late mic callback temporarily empties the
+        // queue. Lower the target only by the extra frames actually read.
+        auto &target = micOverlap_.reserveFrames;
+        target -= std::min(target, queued - remaining);
+        if (remaining > kMicRestartFrames) {
+            micOverlap_.atFloorSinceMs = 0;
+        } else if (!micOverlap_.atFloorSinceMs) {
+            micOverlap_.atFloorSinceMs = nowMs;
+        } else if (nowMs - micOverlap_.atFloorSinceMs >= 1000) {
+            target = 0;
+            micOverlap_.lastStallMs = 0;
+            micOverlap_.atFloorSinceMs = 0;
+            phase = 0;
+        }
+    }
+    for (; i < mixCount; ++i) {
+        samples[i] += queue.front();
+        queue.pop_front();
+    }
 }
 
 size_t VersusApp::mixAdditionalAudioInto(std::vector<float> &samples, uint32_t channels,
@@ -3587,11 +3648,7 @@ size_t VersusApp::mixAdditionalAudioInto(std::vector<float> &samples, uint32_t c
     micOverlap_.primaryEnd100ns = captureTime100ns > 0
         ? captureTime100ns + static_cast<int64_t>(playbackFrames) * 10000000 / 48000 : 0;
     micOverlap_.playbackFrames = std::min(kMaxMicOverlapFrames, micOverlap_.playbackFrames + playbackFrames);
-    const size_t mixCount = std::min(samples.size(), additionalAudioBuffer_.size());
-    for (size_t i = 0; i < mixCount; ++i) {
-        samples[i] = samples[i] + additionalAudioBuffer_.front();
-        additionalAudioBuffer_.pop_front();
-    }
+    consumeMicrophoneLocked(samples, channels, nowMs);
     return prefix;
 }
 

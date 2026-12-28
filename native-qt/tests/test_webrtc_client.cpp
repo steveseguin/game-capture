@@ -141,6 +141,74 @@ class VersusAppTestAccess {
         app.live_ = false;
     }
 
+    static void verifyMicCatchUp() {
+        VersusApp app;
+        for (const uint32_t channels : {2u, 6u}) {
+            auto &queue = app.additionalAudioBuffer_;
+            queue.clear();
+            app.micOverlap_ = {};
+            app.micOverlap_.lastStallMs = 1000;
+            app.micOverlap_.reserveFrames = 3000;
+            // A quiet ramp in each channel makes skipped samples or
+            // interpolation across channels visible at callback boundaries.
+            for (int frame = 0; frame < 1923 + 602; ++frame)
+                for (uint32_t ch = 0; ch < channels; ++ch)
+                    queue.push_back(0.0001f * (ch + 1) + frame * 0.000001f);
+
+            std::vector<float> lead(2 * channels);
+            app.consumeMicrophoneLocked(lead, channels, 3999);
+            QCOMPARE(queue.size(), size_t{1923 + 600} * channels);
+            QCOMPARE(app.micOverlap_.catchUpPhase, 0u);
+            int output = 0;
+            for (int frames : {197, 403}) {
+                std::vector<float> mix(frames * channels, 0.125f);
+                app.consumeMicrophoneLocked(mix, channels, 4000);
+                QCOMPARE(mix.size(), size_t(frames) * channels);
+                for (int i = 0; i < frames; ++i, ++output) {
+                    const float position = 2 + output * 1.005f;
+                    for (uint32_t ch = 0; ch < channels; ++ch) {
+                        const float expected = 0.125f + 0.0001f * (ch + 1) + position * 0.000001f;
+                        QVERIFY(std::abs(mix[i * channels + ch] - expected) < 0.0000001f);
+                    }
+                }
+            }
+            QCOMPARE(queue.size(), size_t{1920} * channels);
+            QCOMPARE(app.micOverlap_.lastStallMs, int64_t{1000});
+            QCOMPARE(app.micOverlap_.reserveFrames, size_t{2997});
+            QCOMPARE(app.micOverlap_.atFloorSinceMs, int64_t{4000});
+
+            // A temporary dip in queued input must not end catch-up.
+            queue.insert(queue.end(), 480 * channels, 0.001f);
+            std::vector<float> block(200 * channels);
+            app.consumeMicrophoneLocked(block, channels, 4050);
+            QCOMPARE(queue.size(), size_t{1920 + 480 - 201} * channels);
+            QCOMPARE(app.micOverlap_.atFloorSinceMs, int64_t{0});
+            QCOMPARE(app.micOverlap_.reserveFrames, size_t{2996});
+            queue.resize((1920 + 200) * channels);
+            app.consumeMicrophoneLocked(block, channels, 4100);
+            queue.insert(queue.end(), 200 * channels, 0.001f);
+            app.consumeMicrophoneLocked(block, channels, 5100);
+            QCOMPARE(app.micOverlap_.reserveFrames, size_t{0});
+            QCOMPARE(app.micOverlap_.lastStallMs, int64_t{0});
+            QCOMPARE(app.micOverlap_.catchUpPhase, 0u);
+
+            // A dip mid-cycle should preserve the fractional position and
+            // smoothly return to direct copying without spending the reserve.
+            for (size_t i = 0; i < queue.size(); ++i)
+                queue[i] = float(i / channels) / 2048.0f;
+            app.micOverlap_.lastStallMs = 1000;
+            app.micOverlap_.catchUpPhase = 80;
+            std::fill(block.begin(), block.end(), 0.0f);
+            app.consumeMicrophoneLocked(block, channels, 5200);
+            for (int i = 0; i < 200; ++i) {
+                const float pos = i + std::max(0, 80 - i) / 200.0f;
+                QCOMPARE(block[i * channels], pos / 2048.0f);
+            }
+            QCOMPARE(queue.size(), size_t{1720} * channels);
+            QCOMPARE(app.micOverlap_.catchUpPhase, 0u);
+        }
+    }
+
     static void verifyRepeatedMicHandoff() {
         VersusApp app;
         app.live_ = true;
@@ -199,11 +267,13 @@ class VersusAppTestAccess {
             QCOMPARE(app.additionalAudioBuffer_.size(), size_t(std::min(blocks + 3, 24)) * 960);
             QCOMPARE(app.micOverlap_.playbackFrames, size_t{0});
         }
-        // Time alone cannot discard speech. Silence can safely release the
-        // extra reserve without generating an extra block at the encoder.
+        // The 480-frame mic-only output should use 482 queued frames
+        // while catching up. Only silence can release the rest at once.
         app.micOverlap_.lastStallMs = 1;
+        const auto before = app.audioPts100ns_.load();
         mic();
-        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{24 * 960});
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{24 * 960 - 4});
+        QCOMPARE(app.audioPts100ns_.load(), before + block);
         std::fill(app.additionalAudioBuffer_.begin(), app.additionalAudioBuffer_.end(), 0.0f);
         app.micOverlap_.primaryEnd100ns = 20000000;
         app.lastPrimaryAudioChunkMs_ = INT64_MAX;
@@ -1090,6 +1160,7 @@ class TestWebRtcClient : public QObject {
     Q_OBJECT
 
   private slots:
+    void testMicCatchUp() { versus::app::VersusAppTestAccess::verifyMicCatchUp(); }
     void testRepeatedMicHandoff() { versus::app::VersusAppTestAccess::verifyRepeatedMicHandoff(); }
     void testMicHandoff() { versus::app::VersusAppTestAccess::verifyMicHandoff(); }
     void testVideoSendFailureClassification();

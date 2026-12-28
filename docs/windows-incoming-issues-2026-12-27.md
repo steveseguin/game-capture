@@ -96,6 +96,22 @@ When alternate playback starts came late in the stall, comparing playback timest
 
 With this build, the packaged GUI mute controls produced microphone silences of 1.66 and 1.49 seconds while all four system playback bursts remained audible in the decoded signal. In a separate 16.5-second local WebRTC run, Chrome received 792,480 audio samples and decoded 495 video frames. It reported zero lost audio packets and zero concealed samples. The waveform analyser detected signal in 176 of 177 observations across the session.
 
+## Microphone delay with background noise
+
+At `d56808b`, the extra microphone buffer could persist after a single stall. The silence detector required every queued sample to be below roughly -90 dBFS. In a packaged Windows run with 28 playback starts, a 100 ms stall and 700 ms of low-level hiss, microphone markers stayed 130 ms late. A separate 280 ms interruption during continuous playback left them 210 ms late. Neither ASIO run dropped blocks.
+
+After three seconds without another qualifying stall, the mixer now reads 201 microphone frames per 200 output frames while the queue exceeds the normal 40 ms reserve. It shares one interpolation position across channels. A brief dip eases the position back to a whole sample. Recovery ends after a second at or below the normal reserve. Digital silence still permits immediate trimming after the three-second wait.
+
+This removes about 5 ms of backlog per second. The temporary 0.5% speed increase raises pitch by about nine cents and linear interpolation can soften high frequencies. Repeated stalls can postpone recovery. The playback samples and number of output frames stay unchanged during catch-up.
+
+For the packaged reruns, a synthetic 48 kHz ASIO source sent 480-frame blocks. A local Chunkcast receiver decoded the stream and measured 700 Hz microphone markers in 10 ms windows against the media timeline. These offsets include startup timing and are not measurements of device-to-listener latency. With a 100 ms interruption followed by two shorter pauses during recovery, the offset fell from 100 ms to 20 ms. The receiver got 32.4 seconds of media in 32.422 seconds. A separate run with 53 playback restarts retained every playback tone while the marker offset went from 120 ms to 20 ms. Both runs finished without dropped ASIO blocks.
+
+In the uninterrupted control, the left-channel tone measured 300 Hz at both 8 and 24 seconds and marker offsets settled at 10 ms. With a 100 ms stall and a quiet tone in place of the hiss, the same 300 Hz input measured 301.5 Hz at 8 seconds and 300 Hz at 24 seconds. In a separate run, the receiver detected the quiet 900 Hz tone (about -56 dBFS peak) in 69 ten-millisecond windows during the 700 ms passage.
+
+The driver also simulated a 280 ms stall during continuous playback. Releasing the backlog all at once exceeded the ASIO queue capacity of 16 blocks in this run. The queue dropped nine blocks. Marker offsets still fell from 180 ms to 20 ms. With 1 ms pauses between returning callbacks, the same stall produced zero dropped blocks and marker offsets fell from 220 ms to 20 ms. The initial 280 ms audio gap remained in both recordings. Catch-up shortens the remaining delay but cannot recover discarded audio.
+
+In the packaged GUI, muting the microphone during idle and active playback produced 1.72 and 1.51 seconds of microphone silence respectively. All four system playback bursts remained in the decoded stream. During a separate 16.5-second local WebRTC measurement, Chrome received another 792,480 audio samples and decoded 495 video frames. The lost audio packet counter stayed at zero. The concealed sample counter stayed at its initial value of 960. The waveform analyser detected signal in 177 of 178 observations.
+
 ## Audio selection and routing
 
 For [#34](https://github.com/steveseguin/game-capture/issues/34) and [#32](https://github.com/steveseguin/game-capture/issues/32), the GUI started with the old combination of a saved input, enabled microphone and primary source set to none. It showed the selected microphone as primary. Clearing the device, choosing the default input, then switching to the named interface kept the source selector in sync. Choosing **No audio** cleared the device and persisted the disabled state.
