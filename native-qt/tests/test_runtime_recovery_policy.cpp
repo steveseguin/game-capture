@@ -33,8 +33,8 @@ void TestRuntimeRecoveryPolicy::testChunkcastAudioClock() {
         QCOMPARE(clock.advance(now + 10ms, 480, 480), 0);
         QCOMPARE(clock.advance(now + 20ms, 480, 480), 0);
         QCOMPARE(clock.advance(now + 260ms, 0, 0), 0);
-        QCOMPARE(clock.advance(now + 270ms, 0, 0), 12);
-        QCOMPARE(clock.advance(now + 1020ms, 0, 0), 38);
+        QCOMPARE(clock.advance(now + 370ms, 0, 0), 17);
+        QCOMPARE(clock.advance(now + 1020ms, 0, 0), 33);
         now += 1020ms;
     }
     QCOMPARE(clock.advance(now + 10s, 0, 0), 100);
@@ -58,9 +58,10 @@ void TestRuntimeRecoveryPolicy::testChunkcastAudioClock() {
     QVERIFY(clock.mayHaveGap(now, 480));
     QVERIFY(!clock.mayHaveGap(now, 24000));
     QCOMPARE(clock.advance(now, 24000, 480), 0);
-    QCOMPARE(clock.advance(now + 260ms, 0, 0), 13);
-    QCOMPARE(clock.advance(now + 270ms, 12480, 480), 0);
-    QCOMPARE(clock.advance(now + 530ms, 0, 0), 0);
+    // Late callbacks already cover the gap. Never pad it twice.
+    QCOMPARE(clock.advance(now + 260ms, 0, 0), 0);
+    QCOMPARE(clock.advance(now + 290ms, 13920, 480), 0);
+    QCOMPARE(clock.advance(now + 640ms, 0, 0), 17);
     clock.reset(now);
     QCOMPARE(clock.advance(now + 19ms, 480, 480), 0);
     QCOMPARE(clock.advance(now + 20ms, 480, 480), 0);

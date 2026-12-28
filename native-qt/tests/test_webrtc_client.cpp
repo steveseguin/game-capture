@@ -300,6 +300,19 @@ class VersusAppTestAccess {
         app.lastPrimaryAudioChunkMs_ = 1;
         mic(1);
         QVERIFY(app.additionalAudioBuffer_.empty());
+        // A 280 ms gap followed by 29 blocks must survive both the mixer
+        // limit and a handoff to mic-only output before catch-up starts.
+        app.lastPrimaryAudioChunkMs_ = INT64_MAX;
+        mic(1);
+        for (int i = 1; i < 29; ++i) mic();
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{29 * 960});
+        playback.assign(960, 0.0f);
+        app.mixAdditionalAudioInto(playback, 2, app.micOverlap_.lastStallMs + 10, 0);
+        QCOMPARE(app.micOverlap_.reserveFrames, size_t{28 * 480});
+        app.lastPrimaryAudioChunkMs_ = 1;
+        mic();
+        QCOMPARE(app.additionalAudioBuffer_.size(), size_t{28 * 960});
+        app.micOverlap_ = {};
         // First packet after 160 ms of idle time covers the last 10 ms.
         // Only the actual playback counts towards the next overlap.
         app.additionalAudioBuffer_.assign(20 * 960, 0.25f);

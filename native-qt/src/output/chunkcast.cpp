@@ -188,7 +188,9 @@ struct Chunkcast::Impl {
             pending.clear();
             pendingBytes = 0;
         }
-        if (pendingBytes + data.size() > maxFragment || pending.size() >= (audioOnly ? 100 : 16)) return false;
+        // One ASIO burst can consist of hundreds of 1 ms PCM blocks.
+        // Retain the byte budget for large blocks and video fragments.
+        if (pendingBytes + data.size() > maxFragment || pending.size() >= (audioOnly ? 512 : 16)) return false;
         pendingBytes += data.size();
         pending.push_back(std::move(data));
         wake.notify_one();

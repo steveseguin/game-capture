@@ -3518,13 +3518,15 @@ void VersusApp::handleAdditionalAudioChunk(versus::audio::StreamChunk &&chunk) {
 
         // Loopback stops delivering callbacks when the endpoint goes idle.
         // Allow normal callback jitter, but drain before the output fills
-        // the same interval with silence after 250 ms.
+        // the same interval with silence.
         const int64_t lastPrimaryMs = lastPrimaryAudioChunkMs_.load(std::memory_order_relaxed);
         if (lastPrimaryMs > 0 && now - lastPrimaryMs <= kMixWaitMs) {
             additionalAudioBuffer_.insert(additionalAudioBuffer_.end(), normalizedSamples.begin(), normalizedSamples.end());
             // Leave room for mic samples arriving while the mixer waits for
             // loopback to resume. Keep at least one whole input block.
-            const auto maxFrames = std::max<size_t>(48000 / 4, micOverlap_.reserveFrames + kMixWaitMs * kAudioFramesPerMs);
+            const size_t limit = micOverlap_.lastStallMs
+                ? (audio::AudioBurstMs + kMixWaitMs) * kAudioFramesPerMs : 48000 / 4;
+            const auto maxFrames = std::max(limit, micOverlap_.reserveFrames + kMixWaitMs * kAudioFramesPerMs);
             const size_t maxSamples = std::max(maxFrames * channels, normalizedSamples.size());
             while (additionalAudioBuffer_.size() > maxSamples) additionalAudioBuffer_.pop_front();
             return;
@@ -3649,6 +3651,12 @@ size_t VersusApp::mixAdditionalAudioInto(std::vector<float> &samples, uint32_t c
         ? captureTime100ns + static_cast<int64_t>(playbackFrames) * 10000000 / 48000 : 0;
     micOverlap_.playbackFrames = std::min(kMaxMicOverlapFrames, micOverlap_.playbackFrames + playbackFrames);
     consumeMicrophoneLocked(samples, channels, nowMs);
+    // A long outage cleared the old overlap estimate. Remember the actual
+    // returning backlog so a playback pause doesn't send it all at once.
+    if (micOverlap_.lastStallMs && nowMs - micOverlap_.lastStallMs < kMixWaitMs) {
+        const auto backlog = std::min(audio::AudioBurstMs * kAudioFramesPerMs, additionalAudioBuffer_.size() / channels);
+        micOverlap_.reserveFrames = std::max(micOverlap_.reserveFrames, backlog);
+    }
     return prefix;
 }
 

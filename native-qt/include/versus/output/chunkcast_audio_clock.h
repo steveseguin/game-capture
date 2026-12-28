@@ -1,5 +1,6 @@
 #pragma once
 
+#include "versus/audio/sample_clock.h"
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -48,7 +49,7 @@ class ChunkcastAudioClock {
             // Check the entire batch before filling a short gap. Delayed
             // callbacks can arrive together and already cover that time.
             lastInput_ = now;
-            waitUntil_ = now + std::max(250ms, milliseconds(largestBlock / 48) + 50ms);
+            waitUntil_ = now + std::max(milliseconds(audio::AudioSilenceWaitMs), milliseconds(largestBlock / 48) + 50ms);
         } else if (now < waitUntil_) {
             return 0;
         }

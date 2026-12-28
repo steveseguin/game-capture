@@ -1,4 +1,5 @@
 #include "versus/output/output_session.h"
+#include "versus/audio/sample_clock.h"
 #include "matroska_stream.h"
 #ifdef _WIN32
 #include "chunkcast.h"
@@ -598,7 +599,7 @@ struct Session::Impl {
             for (const auto &audio : initialAudio) writeAudio(audio);
             const QByteArray silentAudio(480 * bytesPerAudioFrame, char(0)); // 10 ms at 48 kHz.
             auto fillMissingAudio = [&](int64_t videoPts) {
-                if (!media.audioEnabled || Clock::now() - lastRealAudio < std::chrono::milliseconds(250)) return;
+                if (!media.audioEnabled || Clock::now() - lastRealAudio < std::chrono::milliseconds(audio::AudioSilenceWaitMs)) return;
                 {
                     std::lock_guard lock(mutex);
                     // A blocked pipe can leave real audio queued. Drain it first.

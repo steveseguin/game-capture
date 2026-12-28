@@ -4,6 +4,11 @@
 
 namespace versus::audio {
 
+// Allow a delayed device to return a 300 ms batch plus one input block.
+// Silence becomes final once an output has published it.
+inline constexpr int AudioBurstMs = 320;
+inline constexpr int AudioSilenceWaitMs = AudioBurstMs + 30;
+
 // A queue overrun can be shorter than the jitter threshold. Account for
 // missing samples once, without advancing past the capture clock or
 // mistaking a late callback for more missing audio.

@@ -5,14 +5,14 @@
 #include <iostream>
 
 using versus::audio::detail::asioQueueCapacity;
-static_assert(asioQueueCapacity(48000, 48) == 64);
-static_assert(asioQueueCapacity(48000, 64) == 64);
-static_assert(asioQueueCapacity(48000, 480) == 16);
-static_assert(asioQueueCapacity(48000, 512) == 16);
+static_assert(asioQueueCapacity(48000, 48) == 512);
+static_assert(asioQueueCapacity(48000, 64) == 256);
+static_assert(asioQueueCapacity(48000, 480) == 32);
+static_assert(asioQueueCapacity(48000, 512) == 32);
 static_assert(asioQueueCapacity(44100, 2048) == 8);
 static_assert(asioQueueCapacity(384000, 1024) == 32);
 static_assert(asioQueueCapacity(384000, 32768) == 8);
-static_assert(asioQueueCapacity(384000, 1) == 64);
+static_assert(asioQueueCapacity(384000, 1) == 512);
 using versus::audio::advancePastDroppedAudio;
 static_assert(advancePastDroppedAudio(1000000, 1270000, 250000) == 1250000);
 static_assert(advancePastDroppedAudio(1000000, 1240000, 250000) == 1240000);
@@ -34,6 +34,20 @@ static_assert(monitorBlockStart(-1, 11200, 10480, 10000) == 11200);
 
 // Arithmetic regression gate, not packaged-application testing.
 int main() {
+    using versus::audio::detail::AsioBlockClock;
+    for (const bool backlog : {false, true}) {
+        AsioBlockClock clock(100000);
+        if (clock.capture(1000000) != 1000000) return 4;
+        const int64_t resume = 3900000;
+        if (clock.expectedBacklog(resume) != 28) return 8;
+        if (clock.capture(resume, backlog ? 28 : 0) !=
+            (backlog ? 1100000 : resume)) return 5;
+        if (backlog) {
+            for (int i = 1; i <= 28; ++i)
+                if (clock.capture(resume + i * 100 + (i >= 10 ? 200000 : 0)) != 1100000 + i * 100000) return 6;
+        }
+        if (clock.capture(4000000) != 4000000) return 7;
+    }
     for (const uint32_t block : {128u, 512u, 1024u}) {
         versus::audio::SampleClockFraction clock;
         uint64_t frames = 0;

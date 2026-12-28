@@ -208,13 +208,52 @@ struct Input {
         }
     }
 
+    // A driver can release a delayed batch in parts. Wait on the worker
+    // only after a gap, and only extend the wait if two rapid callbacks
+    // confirm a burst. Stop at the expected count or a bounded deadline.
+    unsigned collectBacklog(unsigned next, unsigned expected, uint64_t sequence,
+                            int64_t arrival, int64_t duration, std::chrono::steady_clock::time_point lastDelivery) {
+        using namespace std::chrono;
+        // Leave time for the output worker to drain before silence is final.
+        const auto deadline = std::min(steady_clock::now() + milliseconds(35),
+                                       lastDelivery + milliseconds(AudioSilenceWaitMs - 15));
+        const auto budget = duration_cast<milliseconds>(deadline - steady_clock::now()).count();
+        if (budget > 0 && next == written.load(std::memory_order_acquire))
+            WaitForSingleObject(ready, static_cast<DWORD>(std::min<int64_t>(budget, 5)));
+        if (next == written.load(std::memory_order_acquire) ||
+            firstSampleTime[next % capacity] - arrival >= duration / 2)
+            return 0;
+
+        expected = std::min(expected, capacity - 1);
+        while (written.load(std::memory_order_acquire) - next < expected && !invalidated) {
+            const auto left = duration_cast<milliseconds>(deadline - steady_clock::now());
+            if (left.count() <= 0) break;
+            WaitForSingleObject(ready, static_cast<DWORD>(left.count()));
+        }
+        // Count only consecutive blocks. Normal arrivals during the wait
+        // represent elapsed time, not more audio from before the gap.
+        const auto available = written.load(std::memory_order_acquire) - next;
+        unsigned count = 0;
+        for (unsigned i = 0; i < available; ++i) {
+            const auto slot = (next + i) % capacity;
+            if (callbackSequence[slot] != sequence + i + 1) break;
+            const auto elapsed = (firstSampleTime[slot] - arrival + duration / 2) / duration;
+            if (elapsed < i + 1) count = std::max(count, i + 1 - static_cast<unsigned>(elapsed));
+            if (count >= expected) return expected;
+        }
+        return count;
+    }
+
     void deliver(std::atomic<bool> &capturing, const WindowAudioCaptureCore::StreamCallback &callback,
                  const InputStatusCallback &status) {
         using Clock = std::chrono::steady_clock;
         auto lastBlock = Clock::now();
+        auto lastDelivery = lastBlock;
         const auto timeout = std::chrono::milliseconds(std::max(2000L, long(3000.0 * frames / rate)));
         using Rate = detail::AsioCallbackRate;
         Rate cadence(rate, frames);
+        const auto duration = std::llround(frames * 10000000.0 / rate);
+        detail::AsioBlockClock blockClock(duration);
         uint64_t previousSequence = 0;
         bool stalled = false;
         while (capturing && !invalidated) {
@@ -251,7 +290,15 @@ struct Input {
                     spdlog::info("[Audio] ASIO callback rate recovered at {:.1f} callbacks/s", cadence.measured());
                     if (status) status(InputState::RateRecovered, format());
                 }
+                if (chunk.droppedDuration100ns)
+                    blockClock = detail::AsioBlockClock(duration);
+                const auto expected = blockClock.expectedBacklog(chunk.captureTime100ns);
+                const auto following = expected ? collectBacklog(next, expected, sequence,
+                                                                 chunk.captureTime100ns, duration, lastDelivery) : 0;
+                chunk.captureTime100ns = blockClock.capture(chunk.captureTime100ns, following);
+                if (!capturing || invalidated) break;
                 dispatchBlock(std::move(chunk), capturing, callback);
+                lastDelivery = Clock::now();
             }
         }
         if (invalidated) spdlog::warn("[Audio] ASIO driver requested reset or changed format");

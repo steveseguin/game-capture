@@ -1,21 +1,54 @@
 #pragma once
 
+#include "versus/audio/sample_clock.h"
 #include <cmath>
 #include <cstdint>
 
 namespace versus::audio::detail {
 
-// A driver can release a full 100 ms of callbacks in a burst. Aim for
-// 128 ms of capacity, drained immediately, with power-of-two ring sizes
-// for counter wrap. Keep the eight-block minimum for large buffers.
-inline constexpr unsigned MaxAsioBlocks = 64;
+// Drain immediately. Keep power-of-two sizes for unsigned counter wrap
+// and enough slots for short blocks (including 1 ms at 48 kHz).
+inline constexpr unsigned MaxAsioBlocks = 512;
 constexpr unsigned asioQueueCapacity(double sampleRate, long frames) {
     unsigned blocks = 8;
     // Limit growth to 32768 frames per channel (32 MiB at 256 inputs).
-    while (blocks < MaxAsioBlocks && blocks * frames < sampleRate * .128 &&
+    while (blocks < MaxAsioBlocks && blocks * frames < sampleRate * AudioBurstMs / 1000 &&
            2 * blocks * frames <= 32768) blocks *= 2;
     return blocks;
 }
+
+// A stalled driver can replay past blocks in rapid succession. Only
+// backdate them when another callback confirms the burst. A real outage
+// followed by normal cadence must retain its original time gap.
+class AsioBlockClock {
+  public:
+    explicit AsioBlockClock(int64_t duration) : duration_(duration) {}
+
+    unsigned expectedBacklog(int64_t arrival) const {
+        const auto lag = arrival - previousArrival_ - duration_;
+        if (remaining_ || !previousArrival_ || lag <= 500000 || lag > AudioBurstMs * 10000)
+            return 0;
+        return static_cast<unsigned>((lag + duration_ / 2) / duration_);
+    }
+
+    int64_t capture(int64_t arrival, unsigned following = 0) {
+        previousArrival_ = arrival;
+        if (remaining_) {
+            --remaining_;
+            capture_ += duration_;
+            return capture_;
+        }
+        remaining_ = following;
+        capture_ = arrival - following * duration_;
+        return capture_;
+    }
+
+  private:
+    int64_t duration_;
+    int64_t previousArrival_ = 0;
+    int64_t capture_ = 0;
+    unsigned remaining_ = 0;
+};
 
 // Observe the driver clock, not how quickly the worker drains its queue.
 // The sequence includes callbacks discarded because the queue was full.
