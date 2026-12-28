@@ -1,5 +1,26 @@
 'use strict';
 // Shared real browser receiver observations for packaged Mac workflows.
+// Chrome's updater can inherit stdout/stderr beyond the browser lifetime.
+// Release only our launcher's log pipes, and only once Chrome has exited.
+// A regular chromium.launch() can otherwise wait indefinitely on teardown.
+async function launchBrowser(options, launchers) {
+  const {chromium} = require('playwright');
+  const launcher = await chromium.launchServer({...options, host:'127.0.0.1'});
+  const chrome = launcher.process();
+  chrome.once('exit', () => {
+    chrome.stdout?.destroy();
+    chrome.stderr?.destroy();
+  });
+  try {
+    const browser = await chromium.connect(launcher.wsEndpoint());
+    launchers.set(browser, launcher);
+    return browser;
+  } catch (error) {
+    await launcher.close();
+    throw error;
+  }
+}
+
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 // The captured native cursor can cover a single barcode sample. Read the same
 // vertically repeated barcode on three separated rows and require two complete
@@ -286,4 +307,4 @@ async function closeAudioObserver(page) {
     if(observer){await observer.context.close();delete window.reviewAudioSnapshotObserver;}
   });
 }
-module.exports = {sleep, waitFor, receiver, receiverAt, installReceiverProbe, observe, observeDecoded, requireMoving, observeAudio,closeAudioObserver,decodeAnchoredRows};
+module.exports = {launchBrowser, sleep, waitFor, receiver, receiverAt, installReceiverProbe, observe, observeDecoded, requireMoving, observeAudio,closeAudioObserver,decodeAnchoredRows};

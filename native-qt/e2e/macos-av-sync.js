@@ -5,7 +5,7 @@
 const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),http=require('node:http');
 const {spawn,spawnSync,execFileSync}=require('node:child_process');
 const {chromium}=require('playwright');
-const {receiver,sleep,waitFor}=require('./macos-media-receiver');
+const {launchBrowser,receiver,sleep,waitFor}=require('./macos-media-receiver');
 const recorder=require('./macos-continuous-audio');
 const opts=Object.fromEntries(process.argv.slice(2).map(a=>{const i=a.indexOf('=');return[a.slice(2,i),a.slice(i+1)];}));
 if(process.platform!=='darwin'||!opts.app||!opts.reports||!opts['source-ui-helper'])throw Error('Use --app, --reports and --source-ui-helper on macOS');
@@ -22,20 +22,7 @@ const result={scope:'Recorded source/received-media A/V timing; software referen
   encoder,seconds,holdSeconds:hold,requested:{width,height,fps,bitrateKbps:bitrate},executableSha256:hash(exe),harnessSha256:hash(__filename),phases:[],samples:[],passed:false};
 for(const file of ['macos-av-sync.js','macos-av-source.html','macos-media-receiver.js','macos-continuous-audio.js','macos-analyze-av-sync.py'])
   fs.copyFileSync(path.join(__dirname,file),path.join(report,file));
-const browserServers=[],recordings=new Set();let server,child,log,control;
-async function launchBrowser(options) {
-  // Chrome's updater can inherit stdout/stderr beyond the browser lifetime.
-  // Use the owned process handle and release only its log pipes after exit.
-  // Otherwise Playwright waits for the updater even after Chrome has quit.
-  const launcher=await chromium.launchServer({...options,host:'127.0.0.1'});
-  browserServers.push(launcher);
-  const chrome=launcher.process();
-  chrome.once('exit',()=>{
-    chrome.stdout?.destroy();
-    chrome.stderr?.destroy();
-  });
-  return chromium.connect(launcher.wsEndpoint());
-}
+const browserServers=new Map(),recordings=new Set();let server,child,log,control;
 const save=()=>{fs.writeFileSync(path.join(report,'results.pending.json'),JSON.stringify(result,null,2));fs.renameSync(path.join(report,'results.pending.json'),path.join(report,'results.json'));};
 const api=async(route,body)=>{
   const r=await fetch(control.base_url+route,{method:body?'POST':'GET',headers:{Authorization:'Bearer '+control.token,'Content-Type':'application/json'},
@@ -50,7 +37,7 @@ const api=async(route,body)=>{
     server=http.createServer((req,res)=>{res.writeHead(200,{'Content-Type':'text/html'});res.end(fixture);});
     await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
     const sourceBrowser=await launchBrowser({...browserOptions,headless:false,args:['--window-size=1000,700','--window-position=80,80',
-      '--autoplay-policy=no-user-gesture-required','--disable-background-timer-throttling','--disable-renderer-backgrounding']});
+      '--autoplay-policy=no-user-gesture-required','--disable-background-timer-throttling','--disable-renderer-backgrounding']},browserServers);
     const source=await sourceBrowser.newPage({viewport:{width:960,height:540}});
     await source.goto('http://127.0.0.1:'+server.address().port);
     const title='Mac AV Fixture '+crypto.randomBytes(8).toString('hex');await source.evaluate(t=>document.title=t,title);
@@ -65,7 +52,7 @@ const api=async(route,body)=>{
     execFileSync(path.resolve(opts['source-ui-helper']),[String(sourcePid),'activate'],{timeout:5000});await cdp.detach();
     result.sourceActivation={pid:sourcePid,helperSha256:hash(path.resolve(opts['source-ui-helper']))};
     await source.screenshot({path:path.join(report,'source.png')});
-    const viewerBrowser=await launchBrowser({...browserOptions,headless:true,args:['--autoplay-policy=no-user-gesture-required','--mute-audio']});
+    const viewerBrowser=await launchBrowser({...browserOptions,headless:true,args:['--autoplay-policy=no-user-gesture-required','--mute-audio']},browserServers);
     result.browserVersions={source:sourceBrowser.version(),receiver:viewerBrowser.version()};
     if(browserOptions.executablePath)result.browserExecutableSha256=hash(browserExe);
     const stream='macsync'+crypto.randomBytes(12).toString('hex'),discovery=path.join(report,'control.json');
@@ -151,7 +138,7 @@ const api=async(route,body)=>{
       result.cleanupError='Browser or fixture server shutdown timed out';
       result.passed=false;save();console.error(result.cleanupError);process.exit(1);
     },15000);
-    const closed=await Promise.allSettled(browserServers.map(launcher=>launcher.close()));
+    const closed=await Promise.allSettled(Array.from(browserServers.values(),launcher=>launcher.close()));
     if(server)await new Promise(resolve=>{
       server.close(resolve);
       server.closeAllConnections();

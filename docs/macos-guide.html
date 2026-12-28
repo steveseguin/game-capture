@@ -127,17 +127,18 @@
         <tr><td><strong>Selected window/app audio</strong></td><td>Audio from the selected application, including its child processes and other windows. Available with Window video capture.</td></tr>
         <tr><td><strong>System audio (all apps)</strong></td><td>The Mac’s application audio mix. Other apps’ sounds may be included.</td></tr>
         <tr><td><strong>Selected microphone/input</strong></td><td>The device chosen in <strong>Microphone / Input</strong>.</td></tr>
-        <tr><td><strong>No audio</strong></td><td>No primary audio. Also leave the microphone disabled if you want a silent stream.</td></tr>
+        <tr><td><strong>No audio</strong></td><td>No primary audio. For a silent stream, also choose <strong>No microphone</strong> under <strong>Microphone / Input</strong>.</td></tr>
       </tbody>
     </table></div>
     <h3>Add your voice over app audio</h3>
     <ol>
-      <li>Select your microphone in <strong>Microphone / Input</strong>.</li>
-      <li>Enable <strong>Also add microphone/input</strong> in advanced settings.</li>
+      <li>Choose <strong>Selected window/app audio</strong> for the window you’re sharing.</li>
+      <li>Select your microphone in <strong>Microphone / Input</strong>. Game Capture adds it to the mix automatically.</li>
       <li>Use headphones if you listen to your own viewer, to avoid feedback.</li>
     </ol>
-    <p class="note"><strong>Mute / Unmute</strong> affects the microphone; app audio keeps playing.</p>
+    <p class="note"><strong>Mute / Unmute</strong> affects only the microphone. App audio keeps playing.</p>
     <p>Keep the default <strong>Opus</strong> audio for normal VDO.Ninja viewing. Use the generated viewer link so the receiver gets the selected audio-channel settings.</p>
+    <p>At very low bitrates, such as 6 kbps, Opus can deliver the same sound to both stereo channels. For separate left and right audio, raise the bitrate and check playback. If bandwidth is tight, choose mono.</p>
   </section>
   <section id="encoders">
     <h2>4. Pick an encoder</h2>

@@ -43,10 +43,14 @@ function barriers(){
 (async()=>{console.log('Reports: '+report);try{
  if(matrix==='boundaries'){
   result.invalidArguments=[];
-  for(const argument of ['--audio-bitrate-kbps=5','--audio-bitrate-kbps=511','--audio-bitrate-kbps=abc','--audio-channels=6','--audio-codec=invalid']){
-   const invalid=spawnSync(exe,['--headless',argument,'--duration-ms=1000'],{encoding:'utf8',timeout:10000});
-   result.invalidArguments.push({argument,exitCode:invalid.status,signal:invalid.signal,error:invalid.error?.message});
+  for(const argument of ['--audio-bitrate-kbps=5','--audio-bitrate-kbps=511','--audio-bitrate-kbps=abc','--audio-channels=3','--audio-codec=invalid']){
+   // Six channels is valid for Opus. An unrelated missing-source error also
+   // exits with 2, so verify which option actually failed before capture.
+   const invalid=spawnSync(exe,['--headless','--output=local-test','--source=camera','--camera-id=missing-audio-qa-camera',argument],{encoding:'utf8',timeout:10000});
+   const reasonObserved=(invalid.stdout+invalid.stderr).includes(argument.split('=')[0]+' must be ');
+   result.invalidArguments.push({argument,exitCode:invalid.status,signal:invalid.signal,error:invalid.error?.message,reasonObserved});
    assert.equal(invalid.status,2,'Invalid audio argument was not rejected before capture');
+   assert(reasonObserved,'Missing diagnostic for '+argument);
   }
  }
  const sourceName='Audio codec fixture '+crypto.randomUUID();

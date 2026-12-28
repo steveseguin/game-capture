@@ -17,7 +17,7 @@ const app = path.resolve(opts.app), executable = path.join(app, 'Contents/MacOS/
 if (!fs.existsSync(path.join(app, 'Contents/Frameworks'))) throw Error('Use a deployed app bundle');
 const report = path.resolve(opts.reports, crypto.randomUUID());
 fs.mkdirSync(report, {recursive:true});
-const {sleep, waitFor, receiver, observe, observeDecoded, requireMoving: requireCodecMoving, observeAudio} = require('./macos-media-receiver');
+const {launchBrowser, sleep, waitFor, receiver, observe, observeDecoded, requireMoving: requireCodecMoving, observeAudio} = require('./macos-media-receiver');
 const {exerciseWindowSuspension} = require('./macos-window-suspension');
 const continuousAudio = require('./macos-continuous-audio');
 const codec = opts.codec || 'h264';
@@ -26,7 +26,7 @@ if (!['h264','h265','vp9','av1'].includes(codec) || (codec === 'h265' && (opts.e
 if (['vp9','av1'].includes(codec) && (opts.encoder !== 'software' || opts.gui))
   throw Error('VP9/AV1 workflow requires --encoder=software without --gui');
 const requireMoving = (observation, label) => requireCodecMoving(observation, label, 'video/' + codec);
-const children = new Set(), browsers = new Set();
+const children = new Set(), browserServers = new Map();
 const audioRecordings = new Set();
 let interference,interferenceError,stoppingFixtures=false;
 const audioMode = opts.audio || 'none';
@@ -178,9 +178,9 @@ function saveReport() {
       if (result.initialAvailableBytes < 512 * 1024 * 1024)
         throw Error('Endurance requires at least 512 MiB free before launching its fixtures');
     }
-    const sourceBrowser = await chromium.launch({headless:false, args:[
-      '--autoplay-policy=no-user-gesture-required', '--window-position=80,80', '--window-size=1000,700', '--disable-background-timer-throttling', '--disable-renderer-backgrounding']});
-    browsers.add(sourceBrowser);
+    const sourceExecutable = opts['source-executable'] ? path.resolve(opts['source-executable']) : chromium.executablePath();
+    const sourceBrowser = await launchBrowser({headless:false, executablePath:sourceExecutable, args:[
+      '--autoplay-policy=no-user-gesture-required', '--window-position=80,80', '--window-size=1000,700', '--disable-background-timer-throttling', '--disable-renderer-backgrounding']},browserServers);
     const source = await sourceBrowser.newPage({viewport:performanceSeconds?{width,height}:{width:960,height:540}, deviceScaleFactor:1});
     const title = 'Mac Capture Fixture ' + crypto.randomBytes(6).toString('hex');
     await source.setContent(`<title>${title}</title><style>html,body{margin:0;overflow:hidden}canvas{display:block}</style><canvas></canvas>
@@ -248,18 +248,17 @@ function saveReport() {
       if(!ownedBrowser||!Number.isInteger(ownedBrowser.id))throw Error('Owned source browser PID unavailable');
       const command=execFileSync('/bin/ps',['-p',String(ownedBrowser.id),'-o','command='],{encoding:'utf8'});
       const profile=command.match(/--user-data-dir=(\S+)/)?.[1];
-      const browserExecutable=chromium.executablePath(),bundleAt=browserExecutable.indexOf('.app/Contents/MacOS/');
+      const bundleAt=sourceExecutable.indexOf('.app/Contents/MacOS/');
       if(!profile||!profile.includes('/playwright_chromiumdev_profile-')||bundleAt<0)
         throw Error('Cannot bind Launch Services activation to the owned source profile');
-      execFileSync('/usr/bin/open',['-a',browserExecutable.slice(0,bundleAt+4),'--args','--user-data-dir='+profile],{timeout:5000});
+      execFileSync('/usr/bin/open',['-a',sourceExecutable.slice(0,bundleAt+4),'--args','--user-data-dir='+profile],{timeout:5000});
       await sleep(500);await source.bringToFront();
       execFileSync(path.resolve(opts['source-ui-helper']),[String(ownedBrowser.id),'activate'],{timeout:5000});
       result.sourceActivation={pid:ownedBrowser.id,helperSha256:crypto.createHash('sha256').update(fs.readFileSync(path.resolve(opts['source-ui-helper']))).digest('hex')};
       await session.detach();await sleep(1000);
     }
     await source.screenshot({path:path.join(report,'source.png')});
-    const viewerBrowser = await chromium.launch({headless:true,...(opts['receiver-executable'] ? {executablePath:path.resolve(opts['receiver-executable'])} : {}),args:['--autoplay-policy=no-user-gesture-required','--mute-audio']});
-    browsers.add(viewerBrowser);
+    const viewerBrowser = await launchBrowser({headless:true,...(opts['receiver-executable'] ? {executablePath:path.resolve(opts['receiver-executable'])} : {}),args:['--autoplay-policy=no-user-gesture-required','--mute-audio']},browserServers);
     result.browserVersions={source:sourceBrowser.version(),receiver:viewerBrowser.version()};
     const encoders = opts.encoder ? [opts.encoder] : ['videotoolbox','x264'];
     if (encoders.some(value => !['videotoolbox','x264','software'].includes(value))) throw Error('Unknown encoder');
@@ -292,10 +291,14 @@ function saveReport() {
       await waitFor(() => { if(child.exitCode !== null || child.signalCode) throw Error(`${encoder}: publisher exited before ready`);
         return fs.existsSync(discovery); }, 15000, 'No local-control discovery');
       const control = JSON.parse(fs.readFileSync(discovery));
-      const ui = (action,name,value) => execFileSync(path.resolve(opts['ui-helper']),[String(child.pid),action,...(name ? [name] : []),...(value !== undefined ? [value] : [])],{encoding:'utf8',timeout:15000});
+      const ui = (action,name,value) => execFileSync(path.resolve(opts['ui-helper']),[String(child.pid),action,...(name ? [name] : []),...(value !== undefined ? [value] : [])],{encoding:'utf8',timeout:15000,stdio:['ignore','pipe','pipe']});
       if (opts.gui) {
-        ui('activate'); await sleep(1000);
-        ui('click',title); await sleep(250);
+        ui('activate');
+        await waitFor(() => {
+          try { ui('source-ready',title); return true; } catch { return false; }
+        }, 10000, 'Fixture window did not appear in the capture source list');
+        ui('select-source',title);
+        ui('verify-selected',title);
         fs.writeFileSync(path.join(report,encoder+'-ui-before.json'),ui('dump'));
         ui('set','streamIdInput',stream); ui('set','passwordInput','false');
         ui('press','microphoneDeviceSelect'); await sleep(250);
@@ -612,7 +615,7 @@ function saveReport() {
           entry.retainedWindowDiagnostics = await api(control,'/diagnostics');
           if (!entry.retainedWindowDiagnostics.app.live || !entry.retainedWindowDiagnostics.app.capturing)
             throw Error('Retained native window did not preserve its suspended capture session');
-          await sourceBrowser.close(); browsers.delete(sourceBrowser);
+          await browserServers.get(sourceBrowser).close(); browserServers.delete(sourceBrowser);
           entry.closedSourceBrowser = true;
         }
         await waitFor(() => child.exitCode !== null, 10000, 'Publisher did not report source closure');
@@ -642,7 +645,12 @@ function saveReport() {
       catch(error) {result.recordingError=String(error);result.passed=false;process.exitCode=1;}
     }
     for (const child of children) child.kill('SIGTERM');
-    for (const browser of browsers) await browser.close().catch(() => {});
+    const closed = await Promise.allSettled(Array.from(browserServers.values(), launcher => launcher.close()));
+    const failures = closed.filter(c => c.status === 'rejected');
+    if (failures.length) {
+      result.cleanupError = failures.map(c => String(c.reason)).join(', ');
+      result.passed = false; process.exitCode = 1; console.error(result.cleanupError);
+    }
     try { saveReport(); }
     catch (error) { result.passed=false;process.exitCode=1;console.error('Final report write failed; retain the last complete saved interval: '+error.message); }
     console.log(JSON.stringify({report,passed:result.passed}));

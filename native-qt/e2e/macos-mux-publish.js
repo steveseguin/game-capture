@@ -6,8 +6,14 @@ const fs=require('fs'),path=require('path'),crypto=require('crypto'),net=require
 const assert=require('assert/strict'),{spawn,execFileSync}=require('child_process');
 const {sleep,waitFor}=require('./macos-media-receiver');
 const opts=Object.fromEntries(process.argv.slice(2).map(a=>{const i=a.indexOf('=');return[a.slice(2,i),a.slice(i+1)];}));
-for(const key of ['app','reports','server','ffmpeg','camera-device','camera-helper','tone-helper','microphone-device'])assert(opts[key],'Required --'+key);
+for(const key of ['app','reports','ffmpeg','camera-device','camera-helper','tone-helper','microphone-device'])assert(opts[key],'Required --'+key);
 assert.equal(process.platform,'darwin');
+const protocols=(opts.protocols||(opts.gui?'rtmp':'rtmp,srt,rtsp,rtsp-udp,udp,rist')).split(',');
+const isDirect=protocol=>protocol==='udp'||protocol==='rist';
+const needsServer=protocols.some(protocol=>!isDirect(protocol));
+if(needsServer)assert(opts.server,'Required --server for MediaMTX protocols');
+const swapInputs=opts['swap-inputs']==='true';
+if(opts['swap-inputs'])assert(['true','false'].includes(opts['swap-inputs'])&&!opts.gui,'--swap-inputs requires CLI publishing');
 const defaultAac=opts['default-aac']==='true';
 if(opts['default-aac'])assert(['true','false'].includes(opts['default-aac']),'--default-aac must be true or false');
 if(defaultAac)assert(!opts.gui,'Default AAC workflow uses CLI publishing');
@@ -21,8 +27,8 @@ const ffmpeg=path.resolve(opts.ffmpeg),ffprobe=path.join(path.dirname(ffmpeg),'f
 assert(fs.existsSync(path.join(app,'Contents/Frameworks'))&&fs.existsSync(helper),'Use the deployed bundle');
 const hash=f=>crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
 const result={started:new Date().toISOString(),executableSha256:hash(exe),helperSha256:hash(helper),harnessSha256:hash(__filename),
-  receiverSha256:hash(ffmpeg),serverSha256:hash(path.resolve(opts.server)),gui:!!opts.gui,scope:'Local packaged camera/microphone mux workflows; WAN, physical devices and release qualification excluded',cases:[],passed:false};
-result.receiverProtocol=opts['receiver-protocol']||'rtsp';
+  receiverSha256:hash(ffmpeg),serverSha256:needsServer?hash(path.resolve(opts.server)):null,swapInputs,gui:!!opts.gui,scope:'Local packaged camera/microphone mux workflows; WAN, physical devices and release qualification excluded',cases:[],passed:false};
+result.receiverProtocol=needsServer?(opts['receiver-protocol']||'rtsp'):protocols.join(',');
 result.audioBitratePolicy=defaultAac?'Omit CLI bitrate; require configured AAC default 128 kbps':'Existing explicit 192 kbps CLI / GUI selected value';
 result.receiverVersion=execFileSync(ffmpeg,['-version'],{encoding:'utf8'}).split('\n')[0];
 result.probeSha256=hash(ffprobe);
@@ -93,24 +99,29 @@ function decode(file,seconds,staticAndSilent=false){
     return {rms:Math.sqrt(square/samples),tones:sums.map(([x,y])=>20*Math.log10(Math.max(1e-12,2*Math.hypot(x,y)/samples)))};
   });
   if(staticAndSilent)for(const level of levels)assert(level.rms<.0005,'Expected received silence');
-  else for(let channel=0;channel<2;channel++){assert(levels[channel].rms>.001,'Audio silent');assert(levels[channel].tones[channel]>-65&&levels[channel].tones[channel]>levels[channel].tones[1-channel]+20,'Stereo channels crossed or mixed');}
+  else for(let channel=0;channel<2;channel++){
+    const input=swapInputs?1-channel:channel;
+    const {rms,tones}=levels[channel];
+    assert(rms>.001,'Audio silent');
+    assert(tones[input]>-65&&tones[input]>tones[1-input]+20,'Stereo channels did not match the requested routing');
+  }
   return {file:path.basename(file),sha256:hash(file),frames:identities.length,distinctFrames:distinct,firstIdentity:identities[0],lastIdentity:identities.at(-1),timelines,audio:levels,
     videoProfile:video.profile,bFrames:decoded.filter(frame=>frame.pict_type==='B').length,
     keyframes:keys.length,maxKeyframeGapFrames:keyframeGaps.length?Math.max(...keyframeGaps):null};
 }
 (async()=>{console.log('Reports: '+report);try{
-  const ports={api:await port(),rtsp:await port(),rtmp:await port(),srt:await port(true),...await rtpPorts()};
+  const ports=needsServer?{api:await port(),rtsp:await port(),rtmp:await port(),srt:await port(true),...await rtpPorts()}:null;
   const passphrase='qa:+%2B?&= '+crypto.randomBytes(10).toString('hex');
   const config=path.join(report,'mediamtx.yml');
-  fs.writeFileSync(config,`logLevel: info\napi: true\napiAddress: 127.0.0.1:${ports.api}\nrtspAddress: 127.0.0.1:${ports.rtsp}\nrtspTransports: [tcp, udp]\nrtpAddress: 127.0.0.1:${ports.rtp}\nrtcpAddress: 127.0.0.1:${ports.rtcp}\nrtmpAddress: 127.0.0.1:${ports.rtmp}\nsrtAddress: 127.0.0.1:${ports.srt}\nwebrtc: false\nhls: false\nmoq: false\npaths:\n  '~^encrypted':\n    srtPublishPassphrase: ${JSON.stringify(passphrase)}\n  all_others:\n`);
+  if(needsServer)fs.writeFileSync(config,`logLevel: info\napi: true\napiAddress: 127.0.0.1:${ports.api}\nrtspAddress: 127.0.0.1:${ports.rtsp}\nrtspTransports: [tcp, udp]\nrtpAddress: 127.0.0.1:${ports.rtp}\nrtcpAddress: 127.0.0.1:${ports.rtcp}\nrtmpAddress: 127.0.0.1:${ports.rtmp}\nsrtAddress: 127.0.0.1:${ports.srt}\nwebrtc: false\nhls: false\nmoq: false\npaths:\n  '~^encrypted':\n    srtPublishPassphrase: ${JSON.stringify(passphrase)}\n  all_others:\n`);
   let generation=0;
   async function startServer(){server=launch(opts.server,[config],'server-'+generation++);await waitFor(async()=>{assert.equal(server.exitCode,null,'MediaMTX exited');return fetch(`http://127.0.0.1:${ports.api}/v3/paths/list`).then(r=>r.ok).catch(()=>false);},10000,'No MediaMTX API');}
-  await startServer();
+  if(needsServer)await startServer();
   const fixture=launch(opts['camera-helper'],[opts['camera-device']],'camera'),tone=launch(opts['tone-helper'],[opts['microphone-device'],'440','880'],'tone');
   for(const p of [fixture,tone])await waitFor(()=>{assert.equal(p.exitCode,null,'Fixture exited');return p.output().includes('READY');},5000,'Fixture not ready');
-  for(const protocol of (opts.protocols||(opts.gui?'rtmp':'rtmp,srt,rtsp,rtsp-udp,udp,rist')).split(','))for(const encoder of (opts.gui?'videotoolbox':opts.encoders||'videotoolbox,x264').split(',')){
+  for(const protocol of protocols)for(const encoder of (opts.gui?'videotoolbox':opts.encoders||'videotoolbox,x264').split(',')){
     const id=protocol+'-'+encoder,entry={protocol,encoder,phases:[],passed:false};result.cases.push(entry);
-    const stream=(protocol==='srt'?'encrypted':'stream')+crypto.randomBytes(8).toString('hex'),direct=['udp','rist'].includes(protocol),directPort=await port(true);
+    const stream=(protocol==='srt'?'encrypted':'stream')+crypto.randomBytes(8).toString('hex'),direct=isDirect(protocol),directPort=await port(true);
     const url=protocol==='rtmp'?`rtmp://127.0.0.1:${ports.rtmp}/live`:protocol==='srt'?`srt://127.0.0.1:${ports.srt}?passphrase=${encodeURIComponent(passphrase)}`:protocol.startsWith('rtsp')?`rtsp://127.0.0.1:${ports.rtsp}/${stream}`:`${protocol}://127.0.0.1:${directPort}`;
     const rtmpReceiver=opts['receiver-protocol']==='rtmp';
     entry.receiverProtocol=direct?protocol:rtmpReceiver?'rtmp':'rtsp';
@@ -127,6 +138,7 @@ function decode(file,seconds,staticAndSilent=false){
     const discovery=path.join(report,id+'-control.json');
     const publisher=launch(exe,opts.gui?['--temporary-settings','--local-control','--local-control-port=0',`--local-control-discovery=${discovery}`]:['--headless','--source=camera',`--camera-id=${opts['camera-device']}`,`--output=${protocol}`,`--output-url=${url}`,
       ...(protocol==='rtmp'?[`--output-key=${stream}`]:protocol==='srt'?[`--srt-stream-id=publish:${stream}`]:[]),
+      ...(swapInputs?['--microphone-map=2,1']:[]),
       '--audio-source=none','--include-microphone',`--microphone-device=${opts['microphone-device']}`,'--audio-channels=2',...(defaultAac?[]:['--aac-bitrate-kbps=192']),
       `--video-encoder=${encoder}`,'--video-codec=h264','--resolution=640x360','--fps=30','--bitrate-kbps=2000','--duration-ms=180000',
       '--local-control','--local-control-port=0',`--local-control-discovery=${discovery}`],id+'-publisher');
