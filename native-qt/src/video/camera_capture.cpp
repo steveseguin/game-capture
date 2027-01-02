@@ -129,6 +129,10 @@ void appendDirectShowCameras(std::vector<WindowInfo> &cameras) {
         if (SUCCEEDED(hr) && value.vt == VT_BSTR) info.name = wideToUtf8(value.bstrVal);
         VariantClear(&value);
         if (info.name.empty()) continue;
+        QString devicePath;
+        if (SUCCEEDED(properties->Read(L"DevicePath", &value, nullptr)) && value.vt == VT_BSTR)
+            devicePath = QString::fromWCharArray(value.bstrVal);
+        VariantClear(&value);
         LPOLESTR display = nullptr;
         if (FAILED(moniker->GetDisplayName(context.Get(), nullptr, &display))) continue;
         auto alternative = wideToUtf8(display);
@@ -137,10 +141,18 @@ void appendDirectShowCameras(std::vector<WindowInfo> &cameras) {
         std::replace(alternative.begin(), alternative.end(), ':', '_');
         info.id = "dshow:" + alternative;
         info.executableName = "DirectShow video input";
-        // Prefer Media Foundation when both backends advertise the same
-        // camera. Keep separate same-name DirectShow-only devices selectable.
+        // The same camera can advertise KSCATEGORY_CAPTURE in DirectShow
+        // and KSCATEGORY_VIDEO_CAMERA in Media Foundation. Keep the instance
+        // and reference string intact, even for identical friendly names.
+        QString cameraPath = devicePath;
+        cameraPath.replace(QStringLiteral("#{65e8773d-8f56-11d0-a3b9-00a0c9223196}"),
+                           QStringLiteral("#{e5323777-f976-4f5b-9b55-b94699c46e44}"), Qt::CaseInsensitive);
         if (std::none_of(cameras.begin(), cameras.end(), [&](const WindowInfo &other) {
-                return other.id == info.id || (!other.id.starts_with("dshow:") && other.name == info.name);
+                if (other.id.starts_with("dshow:")) return other.id == info.id;
+                if (devicePath.isEmpty()) return false;
+                const auto link = QString::fromStdString(other.id);
+                return devicePath.compare(link, Qt::CaseInsensitive) == 0 ||
+                       cameraPath.compare(link, Qt::CaseInsensitive) == 0;
             })) cameras.push_back(std::move(info));
     }
 }
@@ -766,24 +778,17 @@ class CameraCapture::Impl {
             reader.start(cameraFfmpeg(), args);
             return reader.waitForStarted(2000);
         };
-        if (!startReader(true)) {
+        const qint64 bytes = qint64(width) * height * 4;
+        bool started = false;
+        bool requestedMode = true;
+        capturing_.store(true);
+        if (!startReader(requestedMode)) {
             setLastError("Could not start the bundled FFmpeg DirectShow reader");
+            capturing_.store(false);
             report(false);
             return;
         }
-        bool started = false;
-        capturing_.store(true);
-        // Some virtual cameras expose only one fixed mode. Retry once on
-        // startup failure, never after frames have arrived or on user stop.
-        while (capturing_.load() && reader.state() == QProcess::Running && !reader.bytesAvailable())
-            reader.waitForReadyRead(50);
-        if (capturing_.load() && reader.state() == QProcess::NotRunning && !reader.bytesAvailable()) {
-            spdlog::warn("[CameraCapture] DirectShow could not start {}x{} at {} fps, trying the camera default",
-                         width, height, fps);
-            startReader(false);
-        }
-        const qint64 bytes = qint64(width) * height * 4;
-        while (capturing_.load() && reader.state() == QProcess::Running) {
+        while (capturing_.load()) {
             CapturedFrame frame;
             frame.width = width;
             frame.height = height;
@@ -793,6 +798,7 @@ class CameraCapture::Impl {
             qint64 offset = 0;
             while (capturing_.load() && offset < bytes) {
                 if (!reader.bytesAvailable() && !reader.waitForReadyRead(50)) {
+                    if (reader.bytesAvailable()) continue;
                     if (reader.state() != QProcess::Running) break;
                     continue;
                 }
@@ -800,7 +806,19 @@ class CameraCapture::Impl {
                 if (count <= 0) break;
                 offset += count;
             }
-            if (offset != bytes || !capturing_.load()) break;
+            if (!capturing_.load()) break;
+            if (offset != bytes) {
+                // Retry the same moniker once, discarding any partial first frame.
+                if (!started && requestedMode && reader.state() == QProcess::NotRunning) {
+                    requestedMode = false;
+                    spdlog::warn("[CameraCapture] DirectShow could not start {}x{} at {} fps, trying the camera default",
+                                 width, height, fps);
+                    if (capturing_.load() && startReader(false)) continue;
+                }
+                setLastError(started ? "DirectShow camera stopped" :
+                    "No video from the selected DirectShow camera. Check the source and camera permissions.");
+                break;
+            }
             frame.timestamp = steadyTimestamp100ns();
             if (!started) {
                 started = true;
@@ -814,9 +832,7 @@ class CameraCapture::Impl {
                 spdlog::warn("[CameraCapture] DirectShow frame callback failed");
             }
         }
-        if (capturing_.exchange(false))
-            setLastError(started ? "DirectShow camera stopped" :
-                "No video from the selected DirectShow camera. Check the source and camera permissions.");
+        capturing_.store(false);
         if (!started) report(false);
         if (reader.state() != QProcess::NotRunning) {
             reader.kill();

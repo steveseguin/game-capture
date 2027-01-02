@@ -1543,6 +1543,10 @@ uint64_t WindowCapture::framesSkippedBeforeReadback() const {
 
 QPixmap WindowCapture::captureWindowThumbnail(const std::string &windowId, int maxWidth, int maxHeight) {
 #ifdef _WIN32
+    // Skip both the picker and the idle preview without changing live capture.
+    static const bool disabled = QGuiApplication::arguments().contains(QStringLiteral("--no-window-previews"));
+    if (disabled) return {};
+
     HWND hwnd = nullptr;
     if (!tryParseWindowHandle(windowId, hwnd) || !IsWindow(hwnd) || maxWidth <= 0 || maxHeight <= 0) {
         return {};

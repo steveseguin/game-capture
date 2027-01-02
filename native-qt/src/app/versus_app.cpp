@@ -8789,6 +8789,11 @@ void VersusApp::startVideoMaintenanceThread() {
 #ifdef __APPLE__
         bool windowSuspended = false;
 #endif
+#ifdef _WIN32
+        const bool directShowCamera = sourceMode == VideoSourceMode::Camera &&
+            getSourceHealth().sourceId.starts_with("dshow:");
+        bool cameraPaused = false;
+#endif
         while (videoMaintenanceRunning_.load()) {
             bool sourceCapturing = false;
             switch (sourceMode) {
@@ -8947,6 +8952,22 @@ void VersusApp::startVideoMaintenanceThread() {
 #endif
 
             const int64_t nowMs = steadyNowMs();
+#ifdef _WIN32
+            if (directShowCamera) {
+                // A virtual camera can pause without closing its pipe. Keep
+                // the reader alive and resume only on a complete frame.
+                const auto frame = getCachedVideoFrame();
+                const bool paused = frame && nowMs - frame->timestamp / 10000 >= 8000;
+                if (paused != cameraPaused) {
+                    cameraPaused = paused;
+                    const char *message = paused
+                        ? "DirectShow camera paused. Check the camera or its source app."
+                        : "DirectShow camera resumed.";
+                    spdlog::info("[CameraCapture] {}", message);
+                    emitRuntimeEvent(message, false);
+                }
+            }
+#endif
             pruneTimedOutPeerInits(nowMs);
             const bool trackActive = hasAnyActiveVideoTrack();
             const bool wasTrackActive = videoTrackActive_.exchange(trackActive, std::memory_order_relaxed);
