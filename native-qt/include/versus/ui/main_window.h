@@ -172,6 +172,16 @@ class MainWindow : public QMainWindow {
     QString invitationStreamId_;
     QString invitationPasswordCheck_;
     QComboBox *sourceModeSelect_ = nullptr;
+#ifdef _WIN32
+    QWidget *gameOptions_ = nullptr;
+    QComboBox *followGameSelect_ = nullptr;
+    QStringList approvedGames_;
+    video::GameWindow selectedGame_;
+    QTimer *gameWait_ = nullptr;
+    bool gamePickerEnabled() const;
+    void waitForGame(const video::GameSelection &game);
+    void cancelGameWait();
+#endif
 #ifdef __APPLE__
     QComboBox *syphonAlphaSelect_ = nullptr;
 #endif
@@ -314,7 +324,11 @@ class MainWindow : public QMainWindow {
     QAction *compareAction_ = nullptr;
     void prepareComparison(int width, int height, int fps, const QString &encoder, bool camera);
     void showComparisonResults();
+#ifdef _WIN32
+    void togglePublishing(bool localTest, bool compare = false, video::GameSelection game = {});
+#else
     void togglePublishing(bool localTest, bool compare = false);
+#endif
     void rebuildProfilesMenu();
     void showLivePanel(bool details);
     QMenu *profilesMenu_ = nullptr;

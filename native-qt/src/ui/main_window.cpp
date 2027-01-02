@@ -42,6 +42,7 @@
 #include <QEvent>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QFontDatabase>
@@ -1098,6 +1099,9 @@ void MainWindow::maybeQuitAfterPendingOperations() {
 
 void MainWindow::requestQuit() {
     quitRequested_ = true;
+#ifdef _WIN32
+    cancelGameWait();
+#endif
 #ifdef __linux__
     if (core_ && (startInProgress_ || (startFuture_.isValid() && !startFuture_.isFinished()))) {
         core_->cancelCaptureStart();
@@ -1120,6 +1124,9 @@ void MainWindow::requestQuit() {
 }
 
 void MainWindow::requestStop() {
+#ifdef _WIN32
+    if (gameWait_) { cancelGameWait(); return; }
+#endif
     if (!core_) {
         return;
     }
@@ -1581,6 +1588,9 @@ bool MainWindow::resetPersistedSettingsToDefaults() {
 
     loadPersistedSettings();
     selectedWindowId_.clear();
+#ifdef _WIN32
+    followGameSelect_->setCurrentIndex(0);
+#endif
     if (windowListWidget_) {
         windowListWidget_->clearSelection();
         windowListWidget_->requestThumbnailRefresh();
@@ -2459,6 +2469,55 @@ void MainWindow::setupUI() {
     groupsInput_->setPlaceholderText("Optional, comma-separated");
     groupsInput_->setToolTip("Use the group names from your director, for example game,team1.");
     advancedForm->addRow("Groups", groupsInput_);
+
+#ifdef _WIN32
+    gameOptions_ = new QWidget(this);
+    auto *gameRow = new QHBoxLayout(gameOptions_);
+    gameRow->setContentsMargins(0, 0, 0, 0);
+    followGameSelect_ = new QComboBox(gameOptions_);
+    followGameSelect_->setObjectName("followGameSelect");
+    followGameSelect_->setAccessibleName("Follow game");
+    followGameSelect_->addItem("Off", "off");
+    followGameSelect_->addItem("After restart", "restart");
+    followGameSelect_->addItem("Fullscreen only", "fullscreen");
+    followGameSelect_->setToolTip("Keep streaming between rounds. Follow only the selected game and games you add. Fullscreen follows the active game.");
+    installComboWheelGuard(followGameSelect_);
+    gameRow->addWidget(followGameSelect_, 1);
+    auto *games = new QPushButton("Add games...", gameOptions_);
+    games->setToolTip("Choose additional game or replay .exe files for this session. Choose the game itself, not its launcher.");
+    games->hide();
+    gameRow->addWidget(games);
+    auto *clearGames = new QPushButton("Clear", gameOptions_);
+    clearGames->setToolTip("Remove all additional games.");
+    clearGames->hide();
+    gameRow->addWidget(clearGames);
+    advancedForm->addRow("Follow game", gameOptions_);
+    connect(followGameSelect_, &QComboBox::currentIndexChanged, this, [this, games, clearGames](int index) {
+        games->setVisible(index > 0);
+        if (!index) clearGames->click();
+        updateGoLiveButton();
+    });
+    connect(games, &QPushButton::clicked, this, [this, games, clearGames] {
+        const auto files = QFileDialog::getOpenFileNames(this, "Choose game or replay programs", {}, "Programs (*.exe)");
+        for (const auto &file : files) {
+            const auto path = QDir::toNativeSeparators(QFileInfo(file).canonicalFilePath());
+            if (path.endsWith(".exe", Qt::CaseInsensitive) && !approvedGames_.contains(path, Qt::CaseInsensitive))
+                approvedGames_.append(path);
+        }
+        if (approvedGames_.isEmpty()) return;
+        games->setText(QString("Add games (%1)...").arg(approvedGames_.size()));
+        games->setToolTip(approvedGames_.join('\n'));
+        clearGames->show();
+        updateGoLiveButton();
+    });
+    connect(clearGames, &QPushButton::clicked, this, [this, games, clearGames] {
+        approvedGames_.clear();
+        games->setText("Add games...");
+        games->setToolTip("Choose additional game or replay .exe files for this session.");
+        clearGames->hide();
+        updateGoLiveButton();
+    });
+#endif
 
     resolutionSelect_ = new QComboBox(this);
     resolutionSelect_->setObjectName("resolutionSelect");
@@ -3588,8 +3647,69 @@ void MainWindow::applyDarkTheme() {
     qApp->setStyleSheet(styleSheet);
 }
 
+#ifdef _WIN32
+bool MainWindow::gamePickerEnabled() const {
+    return outputSelect_ && outputSelect_->currentData() == "vdo" &&
+        sourceModeSelect_->currentData() == "window" && platform::capabilities().canPublish();
+}
+
+void MainWindow::cancelGameWait() {
+    if (!gameWait_) return;
+    gameWait_->stop();
+    gameWait_->deleteLater();
+    gameWait_ = nullptr;
+    setConfigControlsEnabled(true);
+    windowListWidget_->setAutoRefreshEnabled(true);
+    updateGoLiveButton();
+    updateSourceStatus();
+}
+
+void MainWindow::waitForGame(const video::GameSelection &game) {
+    // No devices or signaling until the player returns to the game.
+    gameWait_ = new QTimer(this);
+    setConfigControlsEnabled(false);
+    windowListWidget_->setAutoRefreshEnabled(false);
+    updateGoLiveButton();
+    updateStatus(game.fullscreenOnly ? "Waiting for an approved fullscreen game" :
+        "Waiting for the game. Open or restore it to go live.", "connecting");
+    connect(gameWait_, &QTimer::timeout, this, [this, game, prior = video::GameWindow{}]() mutable {
+        auto current = video::identifyGameWindow(game.selected.id);
+        if (!game.selected.sameInstance(current)) {
+            if (!game.follow) {
+                cancelGameWait();
+                updateStatus("The game closed. Select the new window.", "error");
+                return;
+            }
+            current = game.findReplacement();
+        } else if (game.follow && (current.minimized || (game.fullscreenOnly && !current.fullscreen))) {
+            current = game.findReplacement();
+        }
+        if (!current.pid || current.minimized || (game.fullscreenOnly && !current.fullscreen)) {
+            prior = {};
+            return;
+        }
+        if (!current.sameInstance(prior)) { prior = current; return; }
+        cancelGameWait();
+        refreshWindowList();
+        if (!windowListWidget_->selectWindowId(QString::fromStdString(current.id)) ||
+            !current.sameInstance(video::identifyGameWindow(current.id))) {
+            updateStatus("Select the game again to go live.", "error");
+            return;
+        }
+        auto ready = game;
+        ready.firstWindow = current;
+        togglePublishing(false, false, std::move(ready));
+    });
+    gameWait_->start(400);
+}
+#endif
+
 void MainWindow::onWindowSelected(const QString &windowId) {
     selectedWindowId_ = windowId;
+#ifdef _WIN32
+    selectedGame_ = gamePickerEnabled() && !windowId.isEmpty()
+        ? video::identifyGameWindow(windowId.toStdString()) : video::GameWindow{};
+#endif
     if (!windowId.isEmpty() && sourceModeSelect_->currentData().toString() == "spout") {
         restoreSpoutSelection_ = false;
         // A live Chunkcast selection is a preview until Switch source succeeds.
@@ -3614,6 +3734,12 @@ void MainWindow::onWindowSelected(const QString &windowId) {
 }
 
 void MainWindow::updateSourceStatus() {
+#ifdef _WIN32
+    if (gamePickerEnabled() && selectedGame_.minimized) {
+        updateStatus("Click Go Live, then return to your game.", "ready");
+        return;
+    }
+#endif
     if (!selectedWindowId_.isEmpty()) {
         const QString sourceMode = sourceModeSelect_ ? sourceModeSelect_->currentData().toString() : QString("window");
         updateStatus(
@@ -3670,6 +3796,9 @@ void MainWindow::showSpoutSenders(std::vector<versus::video::WindowInfo> senders
 }
 
 void MainWindow::refreshWindowList() {
+#ifdef _WIN32
+    if (gameWait_) return;
+#endif
     if (!platform::capabilities().canCapture()) {
         windowListWidget_->setHeaderText("Capture unavailable");
         windowListWidget_->setEmptyText(platform::capabilities().unavailableReason);
@@ -3728,12 +3857,25 @@ void MainWindow::refreshWindowList() {
             windowListWidget_->setCameraModeEnabled(false);
             windowListWidget_->setHeaderText("Select Game/Window:");
             windowListWidget_->setEmptyText("No windows detected. Launch a game and click Refresh.");
+#ifdef _WIN32
+            auto windows = gamePickerEnabled() ? video::WindowCapture::pickerWindows() : core_->listWindows();
+#else
             auto windows = core_->listWindows();
+#endif
 #ifdef __APPLE__
             const auto captureStatus = platform::screenCaptureStatus();
             if (!captureStatus.empty()) windowListWidget_->setEmptyText(QString::fromStdString(captureStatus));
 #endif
             windowListWidget_->setWindowList(windows);
+#ifdef _WIN32
+            if (gamePickerEnabled() && selectedGame_.pid && !isLive_ && !startInProgress_) {
+                const auto current = video::identifyGameWindow(selectedGame_.id);
+                if (current.sameInstance(selectedGame_) && current.minimized != selectedGame_.minimized) {
+                    selectedGame_.minimized = current.minimized;
+                    if (!invalidField_) updateSourceStatus();
+                }
+            }
+#endif
             if (selectedWindowId_.isEmpty()) {
                 updateStatus(windows.empty() ? "Waiting for window" : "Select a window to capture", "idle");
             }
@@ -4308,7 +4450,12 @@ void MainWindow::showComparisonResults() {
     updateStatus("Stream settings applied", "idle");
 }
 
+#ifdef _WIN32
+void MainWindow::togglePublishing(bool localTest, bool compare, video::GameSelection game) {
+    if (gameWait_) { cancelGameWait(); return; }
+#else
 void MainWindow::togglePublishing(bool localTest, bool compare) {
+#endif
     if (!core_) {
         return;
     }
@@ -4614,6 +4761,34 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
             return;
         }
 
+#ifdef _WIN32
+        if (gamePickerEnabled() && !game.firstWindow.pid) {
+            const auto current = video::identifyGameWindow(selectedWindowId);
+            if (localTest && current.minimized) {
+                updateStatus("Restore your game before testing the stream.", "error");
+                return;
+            }
+            game.follow = !localTest && followGameSelect_->currentIndex() != 0;
+            game.fullscreenOnly = game.follow && followGameSelect_->currentData() == "fullscreen";
+            if (game.follow) {
+                for (const auto &path : approvedGames_) game.alsoAllow.push_back(path.toStdWString());
+            }
+            if (selectedGame_.pid && !selectedGame_.sameInstance(current)) {
+                updateStatus("The selected window changed. Select the game again.", "error");
+                return;
+            }
+            if (game.follow && !current.pid && (!selectedWindowId.empty() || game.alsoAllow.empty())) {
+                updateStatus("Select the main game window or turn off Follow game.", "error");
+                return;
+            }
+            if (game.follow || current.minimized || selectedGame_.minimized) game.selected = current;
+            if (current.minimized || (game.follow && (!current.pid || (game.fullscreenOnly && !current.fullscreen)))) {
+                waitForGame(game);
+                return;
+            }
+            game.firstWindow = game.selected;
+        }
+#endif
         if (compare) {
             if (externalOutput || config.codec != video::VideoCodec::H264) {
                 updateStatus("Choose VDO.Ninja and H.264 to compare stream settings.", "error");
@@ -4649,6 +4824,9 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                                            core,
                                            startOpId,
                                            selectedWindowId,
+#ifdef _WIN32
+                                           game,
+#endif
                                            sourceModeValue,
                                            config,
                                            options,
@@ -4727,7 +4905,11 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
                         failureStatus = audioChannels == 6 && pcmAudio
                             ? "Six-channel audio requires Opus. Select Opus to start."
                             : "Failed to apply audio encoding settings";
+#ifdef _WIN32
+                    } else if (!core->startCapture(sourceMode, selectedWindowId, options.output.audioOnly, game)) {
+#else
                     } else if (!core->startCapture(sourceMode, selectedWindowId, options.output.audioOnly)) {
+#endif
                         const std::string detail = core->lastCaptureError();
 #ifdef __linux__
                         if (core->captureStartCancelled()) {
@@ -5043,6 +5225,19 @@ void MainWindow::updateGoLiveButton() {
     testStreamButton_->setVisible(!chunkcastSelected() && !isLive_ && !startInProgress_ && !stopInProgress_);
     testStreamButton_->setEnabled(!selectedWindowId_.isEmpty() && platform::capabilities().canPublish());
     compareAction_->setEnabled(!chunkcastSelected() && testStreamButton_->isEnabled() && !isLive_ && !startInProgress_ && !stopInProgress_);
+#ifdef _WIN32
+    if (gameWait_) {
+        testStreamButton_->setEnabled(false);
+        compareAction_->setEnabled(false);
+        goLiveButton_->setText("CANCEL");
+        goLiveButton_->setAccessibleName("Cancel waiting for the game");
+        goLiveButton_->setToolTip("Cancel waiting for the game");
+        goLiveButton_->setEnabled(true);
+        if (goLiveAction_) goLiveAction_->setText("Cancel");
+        if (goLiveMenuAction_) goLiveMenuAction_->setText("Cancel");
+        return;
+    }
+#endif
     if (startInProgress_) {
         goLiveButton_->setText("STARTING...");
         goLiveButton_->setAccessibleName("Starting stream");
@@ -5106,7 +5301,11 @@ void MainWindow::updateGoLiveButton() {
             goLiveMenuAction_->setEnabled(true);
         }
     } else {
-        const bool sourceSelected = !selectedWindowId_.isEmpty() && platform::capabilities().canPublish();
+        bool sourceSelected = !selectedWindowId_.isEmpty() && platform::capabilities().canPublish();
+#ifdef _WIN32
+        if (gamePickerEnabled() && followGameSelect_ && followGameSelect_->currentIndex() && !approvedGames_.isEmpty())
+            sourceSelected = true;
+#endif
         goLiveButton_->setText(sourceSelected ? "GO LIVE" : "SELECT A SOURCE");
         goLiveButton_->setAccessibleName(sourceSelected ? "Go live" : "Go live unavailable");
         goLiveButton_->setAccessibleDescription(
@@ -5401,6 +5600,10 @@ bool MainWindow::chunkcastSelected() const {
 void MainWindow::switchOutputProtocol() {
     if (switchingOutput_) return;
     switchingOutput_ = true;
+#ifdef _WIN32
+    const bool changePicker = !loadingPersistedSettings_ && sourceModeSelect_->currentData() == "window" &&
+        (previousOutput_ == "vdo") != (outputSelect_->currentData() == "vdo");
+#endif
     if (previousOutput_ != "vdo" && previousOutput_ != "chunkcast") {
         auto old = outputConfigFromUi();
         old.protocol = output::parseProtocol(previousOutput_.toStdString());
@@ -5433,6 +5636,9 @@ void MainWindow::switchOutputProtocol() {
     aacBitrateSpin_->setValue(config.aacBitrateKbps);
     switchingOutput_ = false;
     updateOutputControls();
+#ifdef _WIN32
+    if (changePicker) refreshWindowList();
+#endif
     syncCodecUiState();
     updateGoLiveButton();
     savePersistedSettings();
@@ -5443,6 +5649,11 @@ void MainWindow::updateVideoFormatControls() {
     const bool video = !chunkcastSelected() || !audioOnlyCheck_->isChecked();
     if (cameraOptionsPanel_) cameraOptionsPanel_->setVisible(camera && video);
 #ifdef _WIN32
+    if (gameOptions_) {
+        const bool show = gamePickerEnabled();
+        setFormRowVisible(advancedForm_, gameOptions_, show);
+        if (!show) followGameSelect_->setCurrentIndex(0);
+    }
     // Camera capture publishes at the size and rate selected above the preview.
     setFormRowVisible(advancedForm_, resolutionSelect_, video && !camera);
     setFormRowVisible(advancedForm_, fpsSelect_, video && !camera);
@@ -6358,6 +6569,9 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     for (auto *margin : cropMargins_) margin->setEnabled(captureEditable);
 #endif
     configControlsEnabled_ = enabled;
+#ifdef _WIN32
+    gameOptions_->setEnabled(enabled);
+#endif
     if (enabled && !isLive_ && chunkcastSelected() &&
         previousSourceMode_ != sourceModeSelect_->currentData().toString()) {
         // Stopped while browsing an unconfirmed source. Apply its idle preferences now.
@@ -6868,6 +7082,15 @@ void MainWindow::refreshPublisherPreview() {
 #endif
     const auto sourceMode = sourceModeSelect_->currentData().toString();
     const bool camera = sourceMode == QStringLiteral("camera");
+#ifdef _WIN32
+    if (gamePickerEnabled() && !testingLocally_ && followGameSelect_->currentIndex() != 0) {
+        const auto id = QString::fromStdString(core_->getSourceHealth().sourceId);
+        static_cast<WindowsThumbnail *>(previewLabel_)->setSource(id);
+        previewLabel_->setText(!windowListWidget_->previewsCheck()->isChecked() ? "Window previews off" :
+            id.isEmpty() ? "Waiting for the game" : "Preview unavailable for this window");
+        return;
+    }
+#endif
     if (!camera
 #ifdef __linux__
         && sourceMode != QStringLiteral("window")
@@ -6943,6 +7166,9 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 #endif
 
     if (!runtimeOptions_.systemIntegrationsEnabled) {
+#ifdef _WIN32
+        cancelGameWait();
+#endif
         QMainWindow::closeEvent(event);
         return;
     }
@@ -6974,6 +7200,9 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         return;
     }
 
+#ifdef _WIN32
+    cancelGameWait();
+#endif
     if (hasPendingAsyncOperation() && !forceQuitRequested_) {
         quitRequested_ = true;
 #ifdef __linux__

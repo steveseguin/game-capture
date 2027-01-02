@@ -19,7 +19,35 @@ struct WindowInfo {
     uint32_t processId = 0;
     int width = 0;
     int height = 0;
+#ifdef _WIN32
+    bool minimized = false;
+#endif
 };
+
+#ifdef _WIN32
+struct GameWindow {
+    std::string id;
+    std::wstring path;
+    std::wstring windowClass;
+    uint32_t pid = 0;
+    uint64_t created = 0;
+    uint64_t observed = 0;
+    bool minimized = false;
+    bool fullscreen = false;
+    bool sameInstance(const GameWindow &other) const;
+};
+
+struct GameSelection {
+    GameWindow selected;
+    GameWindow firstWindow;
+    std::vector<std::wstring> alsoAllow;
+    bool fullscreenOnly = false;
+    bool follow = false;
+    GameWindow findReplacement() const;
+};
+
+GameWindow identifyGameWindow(const std::string &id);
+#endif
 
 const WindowInfo *findBestWindowMatch(const std::vector<WindowInfo> &windows, const std::string &filter);
 
@@ -103,6 +131,8 @@ class WindowCapture {
 
     void setFrameCallback(FrameCallback cb);
 #ifdef _WIN32
+    static std::vector<WindowInfo> pickerWindows();
+    bool startGame(const GameWindow &window, bool fullscreenOnly, int width, int height, int fps, bool preserveAlpha);
     // Call from the frame callback to return the pixels after the last reader.
     std::shared_ptr<const CapturedFrame> shareReadback(CapturedFrame frame);
 #endif

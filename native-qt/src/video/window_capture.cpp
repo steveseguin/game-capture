@@ -286,6 +286,88 @@ bool hasPackageIdentity() {
 
 }  // namespace
 
+bool GameWindow::sameInstance(const GameWindow &other) const {
+    return pid && pid == other.pid && created == other.created && id == other.id &&
+        windowClass == other.windowClass && path == other.path;
+}
+
+GameWindow identifyGameWindow(const std::string &id) {
+    HWND hwnd = nullptr;
+    DWORD pid = 0;
+    if (!tryParseWindowHandle(id, hwnd) || !GetWindowThreadProcessId(hwnd, &pid) ||
+        !pid || pid == GetCurrentProcessId() || !IsWindowVisible(hwnd) ||
+        GetAncestor(hwnd, GA_ROOT) != hwnd || GetWindow(hwnd, GW_OWNER) ||
+        (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)) return {};
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return {};
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return {};
+    wchar_t path[2048], windowClass[256];
+    DWORD count = static_cast<DWORD>(std::size(path));
+    FILETIME created{}, ended{}, kernel{}, user{};
+    const bool ok = QueryFullProcessImageNameW(process, 0, path, &count) &&
+        GetProcessTimes(process, &created, &ended, &kernel, &user);
+    CloseHandle(process);
+    DWORD owner = 0;
+    if (!ok || !GetClassNameW(hwnd, windowClass, 256) || !GetWindowThreadProcessId(hwnd, &owner) || owner != pid) return {};
+    // Several unrelated packaged apps can share this window class and
+    // ApplicationFrameHost process. They cannot be tracked by executable.
+    const auto slash = wcsrchr(path, L'\\');
+    if (wcscmp(windowClass, L"ApplicationFrameWindow") == 0 ||
+        _wcsicmp(slash ? slash + 1 : path, L"ApplicationFrameHost.exe") == 0)
+        return {};
+    GameWindow result{id, path, windowClass, pid,
+        (uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime};
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    result.observed = (uint64_t(now.dwHighDateTime) << 32) | now.dwLowDateTime;
+    result.minimized = IsIconic(hwnd) != FALSE;
+    if (!result.minimized && hwnd == GetForegroundWindow()) {
+        MONITORINFO monitor{sizeof(MONITORINFO)};
+        RECT client{};
+        POINT origin{};
+        if (GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL), &monitor) &&
+            GetClientRect(hwnd, &client) && ClientToScreen(hwnd, &origin)) {
+            const RECT &screen = monitor.rcMonitor;
+            result.fullscreen = origin.x == screen.left && origin.y == screen.top &&
+                origin.x + client.right == screen.right && origin.y + client.bottom == screen.bottom;
+        }
+    }
+    return result;
+}
+
+GameWindow GameSelection::findReplacement() const {
+    // Do not request titles from our own UI thread while it may be
+    // waiting for this worker to stop. No previews are needed here.
+    std::vector<HWND> windows;
+    EnumWindows([](HWND hwnd, LPARAM data) -> BOOL {
+        DWORD pid = 0;
+        RECT rect{};
+        if (GetWindowThreadProcessId(hwnd, &pid) && pid != GetCurrentProcessId() &&
+            IsWindowVisible(hwnd) && !IsIconic(hwnd) && GetWindowRect(hwnd, &rect) &&
+            rect.right - rect.left >= 100 && rect.bottom - rect.top >= 100 && GetWindowTextLengthW(hwnd))
+            reinterpret_cast<std::vector<HWND> *>(data)->push_back(hwnd);
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&windows));
+    GameWindow match;
+    for (const auto hwnd : windows) {
+        const auto candidate = identifyGameWindow(std::to_string(reinterpret_cast<uintptr_t>(hwnd)));
+        if (!candidate.pid || candidate.minimized || (fullscreenOnly && !candidate.fullscreen)) continue;
+        if (!selected.path.empty() &&
+            CompareStringOrdinal(selected.path.c_str(), -1, candidate.path.c_str(), -1, TRUE) == CSTR_EQUAL) {
+            if (candidate.windowClass != selected.windowClass) continue;
+            // A second, already running instance is not a restart.
+            if (!candidate.sameInstance(selected) && candidate.created <= selected.observed) continue;
+        } else if (std::none_of(alsoAllow.begin(), alsoAllow.end(), [&](const auto &path) {
+            return CompareStringOrdinal(path.c_str(), -1, candidate.path.c_str(), -1, TRUE) == CSTR_EQUAL;
+        })) continue;
+        // Never guess between two instances, even with identical titles.
+        if (match.pid) return {};
+        match = candidate;
+    }
+    return match;
+}
+
 class WindowCapture::Impl {
   public:
     bool initialize() {
@@ -354,11 +436,13 @@ class WindowCapture::Impl {
         return true;
     }
 
-    std::vector<WindowInfo> enumerateWindows() {
-        std::vector<WindowInfo> windows;
+    static std::vector<WindowInfo> enumerateWindows(bool includeMinimized = false) {
+        struct WindowList { std::vector<WindowInfo> windows; bool includeMinimized; };
+        WindowList list{{}, includeMinimized};
         EnumWindows([](HWND hwnd, LPARAM lParam) -> BOOL {
-            auto *list = reinterpret_cast<std::vector<WindowInfo> *>(lParam);
-            if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) {
+            auto &items = *reinterpret_cast<WindowList *>(lParam);
+            const bool minimized = IsIconic(hwnd) != FALSE;
+            if (!IsWindowVisible(hwnd) || (minimized && !items.includeMinimized)) {
                 return TRUE;
             }
 
@@ -396,8 +480,12 @@ class WindowCapture::Impl {
                 CloseHandle(hProcess);
             }
 
-            RECT rect;
-            GetWindowRect(hwnd, &rect);
+            RECT rect{};
+            if (minimized) {
+                WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
+                if (!GetWindowPlacement(hwnd, &placement)) return TRUE;
+                rect = placement.rcNormalPosition;
+            } else if (!GetWindowRect(hwnd, &rect)) return TRUE;
             int width = rect.right - rect.left;
             int height = rect.bottom - rect.top;
             if (width < 100 || height < 100) {
@@ -411,13 +499,15 @@ class WindowCapture::Impl {
             info.processId = processId;
             info.width = width;
             info.height = height;
-            list->push_back(std::move(info));
+            info.minimized = minimized;
+            if (minimized && !identifyGameWindow(info.id).pid) return TRUE;
+            items.windows.push_back(std::move(info));
             return TRUE;
-        }, reinterpret_cast<LPARAM>(&windows));
-        return windows;
+        }, reinterpret_cast<LPARAM>(&list));
+        return std::move(list.windows);
     }
 
-    bool startCapture(HWND hwnd, int width, int height, int fps, bool preserveAlpha) {
+    bool startCapture(HWND hwnd, int width, int height, int fps, bool preserveAlpha, bool game = false) {
         spdlog::info("[Capture::Impl] startCapture hwnd={} {}x{} @{}fps preserveAlpha={}",
                      (void*)hwnd,
                      width,
@@ -448,6 +538,10 @@ class WindowCapture::Impl {
                 return startCompatibilityCapture(hwnd);
             }
             return started;
+        }
+        if (game) {
+            setLastError("Game tracking requires Windows Graphics Capture.");
+            return false;
         }
         spdlog::info("[Capture::Impl] Using Desktop Duplication fallback");
         return startDesktopDuplication();
@@ -1472,6 +1566,31 @@ void WindowCapture::setFrameRate(int fps) {
 std::vector<WindowInfo> WindowCapture::getWindows() {
     return impl_->enumerateWindows();
 }
+
+#ifdef _WIN32
+std::vector<WindowInfo> WindowCapture::pickerWindows() {
+    return Impl::enumerateWindows(true);
+}
+
+bool WindowCapture::startGame(const GameWindow &window, bool fullscreenOnly, int width, int height, int fps, bool preserveAlpha) {
+    HWND hwnd = nullptr;
+    const auto current = identifyGameWindow(window.id);
+    if (!window.sameInstance(current) || current.minimized || (fullscreenOnly && !current.fullscreen) ||
+        !tryParseWindowHandle(window.id, hwnd)) {
+        impl_->setLastError("Game window changed. Select it again.");
+        return false;
+    }
+    if (!impl_->startCapture(hwnd, width, height, fps, preserveAlpha, true)) return false;
+    const auto opened = identifyGameWindow(window.id);
+    if (!window.sameInstance(opened) || opened.minimized || (fullscreenOnly && !opened.fullscreen)) {
+        stopCapture();
+        impl_->setLastError("The game closed during startup. Select it again.");
+        return false;
+    }
+    capturing_.store(true, std::memory_order_release);
+    return true;
+}
+#endif
 
 WindowInfo *WindowCapture::findWindowByName(const std::string &partialName) {
     static std::vector<WindowInfo> cached;

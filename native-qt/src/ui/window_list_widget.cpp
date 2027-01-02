@@ -200,6 +200,9 @@ void WindowListWidget::applyThumbnail(QLabel *thumbnailLabel,
 
 QString WindowListWidget::secondaryTextFor(const versus::video::WindowInfo &window) const {
     QString text = QString::fromStdString(window.executableName).trimmed();
+#ifdef _WIN32
+    if (window.minimized) return text.isEmpty() ? "Minimized" : text + " - Minimized";
+#endif
     if (window.width > 0 && window.height > 0) {
         const QString dimensions = QString("%1x%2").arg(window.width).arg(window.height);
         text = text.isEmpty() ? dimensions : QString("%1 - %2").arg(text).arg(dimensions);

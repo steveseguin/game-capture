@@ -200,7 +200,12 @@ class VersusApp {
     std::vector<versus::audio::AudioDeviceInfo> listAudioInputDevices();
     std::string lastCaptureError() const;
     bool startCapture(const std::string &windowId);
+#ifdef _WIN32
+    bool startCapture(VideoSourceMode mode, const std::string &sourceId, bool audioOnly = false,
+                      const video::GameSelection &game = {});
+#else
     bool startCapture(VideoSourceMode mode, const std::string &sourceId, bool audioOnly = false);
+#endif
     void stopCapture();
 #ifdef __linux__
     void setDesktopCaptureOptions(const video::DesktopCaptureOptions &options) { windowCapture_.setDesktopOptions(options); }
@@ -1020,6 +1025,19 @@ class VersusApp {
     uint32_t additionalAudioChannels_ = 0;
 
     versus::video::WindowCapture windowCapture_;
+#ifdef _WIN32
+    // Owned by the maintenance worker between startup and its join in Stop.
+    video::GameSelection game_;
+    video::GameWindow activeGame_;
+    std::atomic<bool> gameReady_{true};
+    std::mutex gameFrameMutex_;
+    std::optional<video::CapturedFrame> pendingGameFrame_;
+    bool startGameWindow(const video::GameWindow &window, const video::EncoderConfig &config);
+    void releaseGameFrames();
+    bool startGameAudio(uint32_t pid);
+    void suspendGame();
+    bool resumeGame(const video::GameWindow &window);
+#endif
     versus::video::SpoutCapture spoutCapture_;
 #ifdef __APPLE__
     versus::platform::MacSyphonCapture syphonCapture_;

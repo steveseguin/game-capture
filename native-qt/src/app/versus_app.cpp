@@ -46,6 +46,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <roapi.h>
 #endif
 
 namespace versus::app {
@@ -928,7 +929,12 @@ bool VersusApp::startCapture(const std::string &windowId) {
     return startCapture(lifecycleStateSnapshot().videoSourceMode, windowId);
 }
 
+#ifdef _WIN32
+bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, bool audioOnly,
+                             const video::GameSelection &game) {
+#else
 bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, bool audioOnly) {
+#endif
     // A previous startup can fail after one of the capture backends has
     // already opened but before capturing_ becomes true. Always begin from a
     // fully stopped state (or a video-only granted preview), then arm rollback.
@@ -1024,6 +1030,15 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
         cachedVideoFrame_.reset();
     }
     const auto frameCallback = [this](video::CapturedFrame frame) {
+#ifdef _WIN32
+        if (!gameReady_.load()) {
+            std::lock_guard<std::mutex> lock(gameFrameMutex_);
+            if (!gameReady_) {
+                pendingGameFrame_ = std::move(frame);
+                return;
+            }
+        }
+#endif
         handleVideoFrame(std::move(frame));
     };
 #ifdef __linux__
@@ -1077,7 +1092,19 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
             std::lock_guard<std::mutex> lock(videoSendMutex_);
             captureConfig = videoConfig_;
         }
-#ifdef __linux__
+#ifdef _WIN32
+        if (game.firstWindow.pid) {
+            game_ = game;
+            gameReady_ = false;
+            if (game.firstWindow.id != sourceId || !startGameWindow(game.firstWindow, captureConfig)) {
+                std::lock_guard<std::mutex> lock(captureErrorMutex_);
+                lastCaptureError_ = windowCapture_.lastError();
+                return false;
+            }
+            activeGame_ = game.firstWindow;
+            releaseGameFrames();
+        } else
+#elif defined(__linux__)
         if (reuseWindowPreview) {
             windowCapture_.setFrameRate(captureConfig.frameRate > 0 ? captureConfig.frameRate : 60);
             spdlog::info("[App] Reusing granted window preview for publishing");
@@ -1097,6 +1124,10 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
         if (windowCapture_.usingCompatibilityCapture()) {
             emitRuntimeEvent("Using compatibility window capture (up to 30 FPS). If the video is blank, try a different video renderer in the player.", false);
         }
+#ifdef _WIN32
+        if (activeGame_.pid) selectedWindowProcessId = activeGame_.pid;
+        else
+#endif
         selectedWindowProcessId = windowProcessId();
     } else if (mode == VideoSourceMode::Spout) {
         video::EncoderConfig captureConfig;
@@ -1328,6 +1359,12 @@ void VersusApp::stopCapture() {
     syphonCapture_.stopCapture();
 #endif
     windowCapture_.stopCapture();
+#ifdef _WIN32
+    game_ = {};
+    activeGame_ = {};
+    pendingGameFrame_.reset();
+    gameReady_ = true;
+#endif
 #ifdef __linux__
     windowPreview_.store(false);
 #endif
@@ -3395,6 +3432,14 @@ void VersusApp::startAudioCapture(uint32_t selectedWindowProcessId) {
         return started;
     };
 
+#ifdef _WIN32
+    if (game_.follow && audioSourceMode == AudioSourceMode::SelectedWindow) {
+        if (!startGameAudio(selectedWindowProcessId))
+            emitRuntimeEvent("Game audio unavailable. Check the game audio meter.", false);
+        if (includeMicrophone) startMicrophone(additionalCallback, "Additional");
+        return;
+    }
+#endif
     audio::CaptureResult result;
     switch (audioSourceMode) {
         case AudioSourceMode::DefaultOutput:
@@ -8786,6 +8831,87 @@ void VersusApp::stopSignalingRecoveryThread() {
     signalingRecoveryThread_.join();
 }
 
+#ifdef _WIN32
+bool VersusApp::startGameWindow(const video::GameWindow &window, const video::EncoderConfig &config) {
+    pendingGameFrame_.reset();
+    return windowCapture_.startGame(window, game_.fullscreenOnly, config.width > 0 ? config.width : 1920,
+        config.height > 0 ? config.height : 1080, config.frameRate > 0 ? config.frameRate : 60,
+        config.enableAlpha || config.packedAlpha || config.alphaBackgroundMode != video::AlphaBackgroundMode::None);
+}
+
+void VersusApp::releaseGameFrames() {
+    // A paused game may produce a single image while we verify the window
+    // and reopen its audio. Never publish it until the identity checks pass.
+    std::lock_guard<std::mutex> lock(gameFrameMutex_);
+    if (pendingGameFrame_) handleVideoFrame(std::move(*pendingGameFrame_));
+    pendingGameFrame_.reset();
+    gameReady_ = true;
+}
+
+bool VersusApp::startGameAudio(uint32_t pid) {
+    if (!pid) return false;
+    const auto result = audioCapture_.StartStreamCapture(pid, [this](audio::StreamChunk &&chunk) {
+        if (gameReady_.load()) handlePrimaryAudioChunk(std::move(chunk));
+    }, audioOutputChannels_.load() == 6 ? 6 : 2);
+    if (result.success && audioOutputChannels_.load() == 6 && result.channels == 2)
+        emitRuntimeEvent("Windows only provided stereo audio for this game.", false);
+    return result.success;
+}
+
+void VersusApp::suspendGame() {
+    gameReady_ = false;
+    windowCapture_.stopCapture();
+    pendingGameFrame_.reset();
+    if (lifecycleStateSnapshot().audioSourceMode == AudioSourceMode::SelectedWindow) {
+        audioCapture_.StopCapture();
+        primaryAudioResampler_ = {};
+        lastPrimaryAudioChunkMs_ = 0;
+    }
+    activeGame_ = {};
+    setSelectedWindow({});
+    resetSourceHealth(VideoSourceMode::Window, {});
+    // Retire queued pixels as well as the paced encoder's last frame. Keep
+    // the existing tracks, clock, encoder and optional mic running.
+    auto blank = std::make_shared<video::CapturedFrame>();
+    const auto state = videoStateSnapshot();
+    blank->width = std::max(2, state.hqWidth);
+    blank->height = std::max(2, state.hqHeight);
+    blank->stride = blank->width * 4;
+    blank->data.resize(size_t(blank->stride) * blank->height);
+    for (size_t i = 3; i < blank->data.size(); i += 4) blank->data[i] = 255;
+    {
+        std::lock_guard<std::mutex> lock(latestVideoFrameMutex_);
+        pendingVideoFrames_.clear();
+        cachedVideoFrame_ = std::move(blank);
+    }
+    pendingGlobalKeyframe_ = true;
+    emitRuntimeEvent(game_.fullscreenOnly ? "LIVE - Waiting for a fullscreen game" :
+        "LIVE - Waiting for the game to return", false);
+}
+
+bool VersusApp::resumeGame(const video::GameWindow &window) {
+    if (!startGameWindow(window, videoStateSnapshot().config)) {
+        windowCapture_.stopCapture();
+        return false;
+    }
+    const bool withAudio = lifecycleStateSnapshot().audioSourceMode == AudioSourceMode::SelectedWindow;
+    const bool audioOk = !withAudio || (!stopRequested_ && startGameAudio(window.pid));
+    const auto current = video::identifyGameWindow(window.id);
+    if (!window.sameInstance(current) || current.minimized ||
+        (game_.fullscreenOnly && !current.fullscreen) || stopRequested_ || !videoMaintenanceRunning_) {
+        suspendGame();
+        return false;
+    }
+    activeGame_ = current;
+    setSelectedWindow(window.id);
+    resetSourceHealth(VideoSourceMode::Window, window.id);
+    pendingGlobalKeyframe_ = true;
+    releaseGameFrames();
+    emitRuntimeEvent(audioOk ? "LIVE - Game reconnected" : "LIVE - Game reconnected without game audio", false);
+    return true;
+}
+#endif
+
 void VersusApp::startVideoMaintenanceThread() {
     if (videoMaintenanceRunning_.exchange(true)) {
         return;
@@ -8806,6 +8932,9 @@ void VersusApp::startVideoMaintenanceThread() {
         const bool directShowCamera = sourceMode == VideoSourceMode::Camera &&
             getSourceHealth().sourceId.starts_with("dshow:");
         bool cameraPaused = false;
+        int64_t nextGameCheck = 0;
+        video::GameWindow candidate;
+        const bool gameApartment = game_.follow && SUCCEEDED(RoInitialize(RO_INIT_MULTITHREADED));
 #endif
         while (videoMaintenanceRunning_.load()) {
             bool sourceCapturing = false;
@@ -8826,6 +8955,37 @@ void VersusApp::startVideoMaintenanceThread() {
                     sourceCapturing = windowCapture_.isCapturing();
                     break;
             }
+#ifdef _WIN32
+            if (game_.follow && sourceMode == VideoSourceMode::Window && capturing_) {
+                if (!live_ || stopRequested_) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    continue;
+                }
+                try {
+                    if (activeGame_.pid) {
+                        const auto current = video::identifyGameWindow(activeGame_.id);
+                        if (!sourceCapturing || !activeGame_.sameInstance(current) || current.minimized ||
+                            (game_.fullscreenOnly && !current.fullscreen)) suspendGame();
+                    } else if (steadyNowMs() >= nextGameCheck) {
+                        nextGameCheck = steadyNowMs() + 600;
+                        const auto found = game_.findReplacement();
+                        // Ignore short-lived windows and ambiguous matches.
+                        if (!found.sameInstance(candidate)) {
+                            candidate = found;
+                        } else if (!stopRequested_ && videoMaintenanceRunning_) {
+                            candidate = {};
+                            if (!resumeGame(found)) nextGameCheck = steadyNowMs() + 2500;
+                        }
+                    }
+                    // Keep servicing peers while the video track carries black.
+                    sourceCapturing = true;
+                } catch (...) {
+                    gameReady_ = false;
+                    emitRuntimeEvent("Game capture could not resume. Stop and select the game again.", true);
+                    break;
+                }
+            }
+#endif
             if (capturing_.load(std::memory_order_relaxed) && !sourceCapturing) {
                 videoTrackActive_.store(false, std::memory_order_relaxed);
                 pendingGlobalKeyframe_.store(false, std::memory_order_relaxed);
@@ -9047,6 +9207,9 @@ void VersusApp::startVideoMaintenanceThread() {
 
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+#ifdef _WIN32
+        if (gameApartment) RoUninitialize();
+#endif
     });
 }
 

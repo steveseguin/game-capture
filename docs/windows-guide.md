@@ -6,8 +6,18 @@ Detailed setup and troubleshooting for the stable Windows app. For downloads and
 
 1. [Download the Windows installer](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe), or choose the portable version from the release page.
 2. Launch Game Capture and pick a game window, camera/webcam, or Spout2 sender.
-3. Paste your invitation into **Stream / URL** or enter a stream ID, then click **Go Live**. An invitation fills in the room, password, label and groups. To change the label or groups, open **Show advanced settings**.
-4. Click **Copy Link** and open the full link in a browser or OBS. Game Capture replaces hyphens in a VDO.Ninja stream ID with underscores, so `my-game` appears as `my_game` in the viewer link. For transparent playback, follow the [alpha workflow](#alpha-workflow).
+3. Paste your guest or screen share link into **Stream / URL**. Enter the room password if prompted, check your audio and click **Go Live**. Game Capture fills in the room, label and groups and creates a stream ID if the link has none.
+4. If you need a viewer link for a browser or OBS, click **Copy Link**. Use the full link. Game Capture replaces hyphens in a VDO.Ninja stream ID with underscores, so `my-game` appears as `my_game` in the viewer link. For transparent playback, follow the [alpha workflow](#alpha-workflow).
+
+### Fullscreen games and new rounds
+
+If switching to Game Capture minimizes your game, select its **Minimized** entry, click **Go Live** and return to the game. Capture starts when the game is back on screen.
+
+If the game closes between rounds, open **Show advanced settings** and set **Follow game** to **After restart** before going live. Use **Add games** if replays use a separate `.exe`. Choose **Fullscreen only** to follow an approved game only while it fills the active screen.
+
+While waiting between rounds, viewers see black. Game audio follows the selected game. A separate microphone or system audio stays live if enabled. Click **Stop** to end the stream.
+
+### Checking your stream
 
 Use **Test stream** to check your source privately for eight seconds. It decodes video and Opus on this PC and reports frame rate, encoding time, local delay and audio activity. The suggested settings reflect local performance. Turn off transparency for this check. To check the connection too, open the viewer link after going live.
 
