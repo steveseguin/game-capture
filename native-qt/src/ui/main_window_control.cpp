@@ -58,6 +58,9 @@ QJsonObject MainWindow::controlUi(const QJsonObject &action) {
     };
     const auto output = outputSelect_->currentData().toString();
     const auto mode = sourceModeSelect_->currentData().toString();
+#ifdef _WIN32
+    controls.insert("windowPreviews", windowListWidget_->previewsCheck());
+#endif
     if (output == "vdo") controls.insert("streamId", streamIdInput_);
     if (!isLive_ && (output == "vdo" || output == "chunkcast")) controls.insert("goLive", goLiveButton_);
 

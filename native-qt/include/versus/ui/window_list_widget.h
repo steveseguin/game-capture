@@ -7,6 +7,9 @@
 #include <QMap>
 #include <QLabel>
 #include <QPixmap>
+#ifdef _WIN32
+#include <QCheckBox>
+#endif
 #ifdef __APPLE__
 #include <QLineEdit>
 #endif
@@ -30,6 +33,9 @@ class WindowListWidget : public QWidget {
     void setHeaderText(const QString &text);
     void setEmptyText(const QString &text);
     void setSpoutModeEnabled(bool enabled);
+#ifdef _WIN32
+    QCheckBox *previewsCheck() const { return previewsCheck_; }
+#endif
 #ifdef __APPLE__
     void setSyphonModeEnabled(bool enabled);
 #endif
@@ -60,6 +66,9 @@ class WindowListWidget : public QWidget {
 #endif
     QLabel *headerLabel_ = nullptr;
     QPushButton *refreshButton_ = nullptr;
+#ifdef _WIN32
+    QCheckBox *previewsCheck_ = nullptr;
+#endif
     QTimer *autoRefreshTimer_ = nullptr;
     QString selectedWindowId_;
     QMap<QString, QListWidgetItem*> windowItems_;  // Track items by window ID

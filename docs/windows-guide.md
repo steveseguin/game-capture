@@ -163,7 +163,9 @@ This video path passed end-to-end on the review build with DVB Dream 3.7.2 Trial
 
 ## Logs and Crash Reports
 
-If a game closes while you browse or select windows, quit Game Capture and run `game-capture.exe --no-window-previews` from its folder (Windows 0.2.72 or newer). This skips window thumbnails and the idle preview for that launch. You can still select a window by name and use **Test stream** or **Go Live**.
+If a game closes while you browse windows, open Game Capture before starting the game. Choose **Window** and uncheck **Previews** beside **Refresh**. Game Capture remembers this setting. You can still select the game by name and use **Test stream** or **Go Live**.
+
+For one launch, double-click **Start without previews.cmd** if included in your ZIP, or run `game-capture.exe --no-window-previews` (0.2.72 or newer). This leaves the saved setting unchanged.
 
 - Runtime logs are written to `%LOCALAPPDATA%\GameCapture\logs\game-capture-debug.log`.
 - On Windows, hard crashes write best-effort reports to `%LOCALAPPDATA%\GameCapture\crashes`.

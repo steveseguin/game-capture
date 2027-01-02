@@ -10,6 +10,9 @@
 #include <QStyle>
 
 #include "versus/video/window_capture.h"
+#ifdef _WIN32
+#include "windows_thumbnail.h"
+#endif
 #ifdef __APPLE__
 #include "versus/platform/macos_source_list.h"
 #endif
@@ -32,6 +35,17 @@ WindowListWidget::WindowListWidget(QWidget *parent)
 
     headerLayout->addWidget(headerLabel_);
     headerLayout->addStretch();
+#ifdef _WIN32
+    previewsCheck_ = new QCheckBox("Previews", this);
+    previewsCheck_->setObjectName("windowPreviewsCheck");
+    previewsCheck_->setAccessibleName("Window previews");
+    const bool disabled = QCoreApplication::arguments().contains("--no-window-previews");
+    previewsCheck_->setChecked(!disabled);
+    previewsCheck_->setEnabled(!disabled);
+    previewsCheck_->setToolTip(disabled ? "Window previews are disabled for this launch."
+                                        : "Show window thumbnails and the selected window preview.");
+    headerLayout->addWidget(previewsCheck_);
+#endif
     headerLayout->addWidget(refreshButton_);
     layout->addLayout(headerLayout);
 
@@ -80,6 +94,10 @@ void WindowListWidget::applyThumbnail(QLabel *thumbnailLabel,
     }
 
     const QString windowId = QString::fromStdString(window.id);
+#ifdef _WIN32
+    static_cast<WindowsThumbnail *>(thumbnailLabel)->setSource(
+        spoutModeEnabled_ || cameraModeEnabled_ ? QString() : windowId);
+#endif
     if (spoutModeEnabled_ || cameraModeEnabled_
 #ifdef __APPLE__
         || syphonModeEnabled_
@@ -121,6 +139,7 @@ void WindowListWidget::applyThumbnail(QLabel *thumbnailLabel,
         return;
     }
 
+#ifndef _WIN32
     if (!forceRefresh) {
         const auto cached = thumbnailCache_.constFind(windowId);
         if (cached != thumbnailCache_.constEnd() && !cached.value().isNull()) {
@@ -141,6 +160,9 @@ void WindowListWidget::applyThumbnail(QLabel *thumbnailLabel,
         thumbnailCache_[windowId] = thumb;
         return;
     }
+#else
+    Q_UNUSED(forceRefresh)
+#endif
 
     QPixmap fallback(thumbnailLabel->size());
     fallback.fill(Qt::transparent);
@@ -198,7 +220,11 @@ QWidget* WindowListWidget::createItemWidget(const versus::video::WindowInfo &win
     itemLayout->setSpacing(8);
 
     // Thumbnail label
+#ifdef _WIN32
+    auto *thumbnailLabel = new WindowsThumbnail(previewsCheck_);
+#else
     auto *thumbnailLabel = new QLabel();
+#endif
     thumbnailLabel->setObjectName("thumbnail");
     thumbnailLabel->setFixedSize(120, 68);
     thumbnailLabel->setStyleSheet("background-color: #0a0a14; border-radius: 4px;");
@@ -249,6 +275,12 @@ void WindowListWidget::updateItemWidget(QWidget *widget,
             applyThumbnail(thumbnailLabel, window, true);
             return;
         }
+#ifdef _WIN32
+        if (!spoutModeEnabled_ && !cameraModeEnabled_) {
+            static_cast<WindowsThumbnail *>(thumbnailLabel)->setSource(QString::fromStdString(window.id));
+            return;
+        }
+#endif
 
         if (thumbnailLabel->property("hasThumbnail").toBool()) {
             return;
@@ -263,6 +295,9 @@ void WindowListWidget::updateItemWidget(QWidget *widget,
 }
 
 void WindowListWidget::setWindowList(const std::vector<versus::video::WindowInfo> &windows) {
+#ifdef _WIN32
+    previewsCheck_->setVisible(!spoutModeEnabled_ && !cameraModeEnabled_);
+#endif
     // Removing a selected row can briefly select its neighbor. Refresh must
     // preserve the user's source or clear it, never silently choose another.
     const QSignalBlocker selectionBlocker(listWidget_);

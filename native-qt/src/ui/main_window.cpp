@@ -86,6 +86,7 @@
 #include <windows.h>
 #include <wincrypt.h>
 #include <tlhelp32.h>
+#include "windows_thumbnail.h"
 #endif
 
 namespace versus::ui {
@@ -1080,6 +1081,11 @@ void MainWindow::loadPersistedSettings() {
     loadingPersistedSettings_ = true;
 
     QSettings settings = makeUiSettings();
+#ifdef _WIN32
+    if (auto *previews = windowListWidget_->previewsCheck(); previews->isEnabled()) {
+        previews->setChecked(settings.value("capture/windowPreviews", true).toBool());
+    }
+#endif
     preferredWindowAudioSource_ =
         settings.value("audio/windowSource", "selected-window").toString();
     const QByteArray geometry = settings.value("window/geometry").toByteArray();
@@ -1311,6 +1317,12 @@ void MainWindow::savePersistedSettings() {
         if (quitRequested_) QTimer::singleShot(0, this, &MainWindow::maybeQuitAfterPendingOperations);
     });
     QSettings settings = makeUiSettings();
+#ifdef _WIN32
+    // The command-line override only applies to this launch.
+    if (auto *previews = windowListWidget_->previewsCheck(); previews->isEnabled()) {
+        settings.setValue("capture/windowPreviews", previews->isChecked());
+    }
+#endif
 #ifdef __linux__
     settings.setValue("shortcuts/enabled", globalShortcutsCheck_->isChecked());
     settings.setValue("capture/showCursor", showCursorCheck_->isChecked());
@@ -2009,6 +2021,12 @@ void MainWindow::setupUI() {
     connect(windowListWidget_, &WindowListWidget::windowSelected, this, &MainWindow::onWindowSelected);
     connect(windowListWidget_, &WindowListWidget::refreshRequested, this, &MainWindow::onRefreshWindows);
     connect(windowListWidget_, &WindowListWidget::autoRefreshRequested, this, &MainWindow::onAutoRefreshWindows);
+#ifdef _WIN32
+    connect(windowListWidget_->previewsCheck(), &QCheckBox::toggled, this, [this] {
+        refreshSelectedWindowPreview();
+        savePersistedSettings();
+    });
+#endif
     captureSplitter->addWidget(windowListWidget_);
 
     // Selected window preview
@@ -2022,7 +2040,11 @@ void MainWindow::setupUI() {
     previewTitle->setStyleSheet(QString("color: %1; font-weight: bold;").arg(COLOR_TEXT_DIM));
     previewLayout->addWidget(previewTitle);
 
+#ifdef _WIN32
+    previewLabel_ = new WindowsThumbnail(windowListWidget_->previewsCheck(), this);
+#else
     previewLabel_ = new QLabel("Select a window to see live preview", this);
+#endif
     previewLabel_->setObjectName("selectedPreview");
     previewLabel_->setAccessibleName("Selected source preview");
     previewLabel_->setAlignment(Qt::AlignCenter);
@@ -6430,6 +6452,20 @@ void MainWindow::refreshSelectedWindowPreview() {
     const bool texturePreview = sourceMode == "spout" || sourceMode == "syphon";
     previewLabel_->setWordWrap(sourceMode == "spout");
     previewLabel_->setAccessibleName(texturePreview ? QString() : QStringLiteral("Selected source preview"));
+#ifdef _WIN32
+    auto *thumbnail = static_cast<WindowsThumbnail *>(previewLabel_);
+    if (sourceMode == "window") {
+        thumbnail->setSource(selectedWindowId_);
+        if (!windowListWidget_->previewsCheck()->isChecked())
+            previewLabel_->setText("Window previews off");
+        else if (selectedWindowId_.isEmpty())
+            previewLabel_->setText("Select a window to see live preview");
+        else
+            previewLabel_->setText("Preview unavailable for this window");
+        return;
+    }
+    thumbnail->setSource({});
+#endif
 #ifdef __linux__
     if (core_ && core_->hasWindowPreview() && !startInProgress_ && !stopInProgress_ &&
         (sourceMode != "window" || !selectedWindowId_.startsWith("portal:") || !core_->isWindowPreviewActive())) {
@@ -6608,6 +6644,7 @@ void MainWindow::refreshSelectedWindowPreview() {
         return;
     }
 
+#ifndef _WIN32
     QPixmap preview = versus::video::WindowCapture::captureWindowThumbnail(
         selectedWindowId_.toStdString(), 420, 220);
     if (preview.isNull()) {
@@ -6628,6 +6665,7 @@ void MainWindow::refreshSelectedWindowPreview() {
         targetSize,
         Qt::KeepAspectRatio,
         Qt::SmoothTransformation));
+#endif
 }
 
 void MainWindow::refreshPublisherPreview() {
