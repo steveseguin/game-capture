@@ -736,6 +736,13 @@ static QString passwordHint(const QString &check) {
     return check.isEmpty() ? "Password (leave blank for default, 'false' to disable)" : "Enter the room password";
 }
 
+static bool matchesInvitationPassword(const QString &password, const QString &prefix) {
+    if (password.isEmpty() || password == "false" || password == "off" || password == "0") return false;
+    const auto encoded = QUrl::toPercentEncoding(password, "!~*'()");
+    const auto check = QCryptographicHash::hash(encoded + "vdo.ninja", QCryptographicHash::Sha256).toHex().left(6);
+    return check.startsWith(prefix.toLatin1());
+}
+
 MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString &input) {
     ParsedStreamTarget parsed;
     const QString trimmed = input.trimmed();
@@ -775,7 +782,9 @@ MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString 
     parsed.room = query.queryItemValue("room", QUrl::FullyDecoded).trimmed();
     if (parsed.streamId.isEmpty()) {
         if (parsed.room.isEmpty()) return parsed;
-        if (query.hasQueryItem("miconly") || query.hasQueryItem("novideo")) {
+        // &novideo only controls playback in the browser. A screen share
+        // invitation can include it and still publish video.
+        if (query.hasQueryItem("miconly")) {
             parsed.error = "This is a voice link. Paste your game or screen link.";
             parsed.room.clear();
             return parsed;
@@ -790,6 +799,17 @@ MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString 
     for (const auto key : {"hash", "crc", "check"}) {
         parsed.passwordCheck = query.queryItemValue(key, QUrl::FullyDecoded).trimmed();
         if (!parsed.passwordCheck.isEmpty()) break;
+    }
+    if (!parsed.passwordCheck.isEmpty()) {
+        static const QRegularExpression prefix("^[a-f0-9]{1,6}$");
+        if (!prefix.match(parsed.passwordCheck).hasMatch()) {
+            parsed = {};
+            parsed.isUrl = true;
+            parsed.error = "Invalid password check. Ask your host for a new guest link.";
+            return parsed;
+        }
+        // Only a password supplied by the invitation itself can be saved.
+        if (matchesInvitationPassword(parsed.password, parsed.passwordCheck)) parsed.passwordCheck.clear();
     }
     parsed.label = query.queryItemValue("label", QUrl::FullyDecoded);
     if (parsed.label.isEmpty()) parsed.label = query.queryItemValue("l", QUrl::FullyDecoded);
@@ -1650,6 +1670,12 @@ void MainWindow::connectSettingSignals() {
     }
     connect(groupsInput_, &QLineEdit::textChanged, this, saveNow);
     if (roomInput_) {
+        connect(roomInput_, &QLineEdit::textEdited, this, [this] {
+            if (invitationPasswordCheck_.isEmpty()) return;
+            invitationPasswordCheck_.clear();
+            passwordInput_->clear();
+            passwordInput_->setPlaceholderText(passwordHint({}));
+        });
         connect(roomInput_, &QLineEdit::textChanged, this, saveNow);
         connect(roomInput_, &QLineEdit::textChanged, this, &MainWindow::syncCodecUiState);
     }
@@ -4561,9 +4587,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         }
         if (!externalOutput && !localTest && !invitationPasswordCheck_.isEmpty()) {
             const auto password = passwordInput_->text().trimmed();
-            const auto encoded = QUrl::toPercentEncoding(password, "!~*'()");
-            const auto check = QCryptographicHash::hash(encoded + "vdo.ninja", QCryptographicHash::Sha256).toHex().left(6);
-            if (password.isEmpty() || !check.startsWith(invitationPasswordCheck_.toLatin1())) {
+            if (!matchesInvitationPassword(password, invitationPasswordCheck_)) {
                 showInputError(passwordInput_, password.isEmpty() ? "Enter the room password from your host."
                     : "The password doesn't match this invitation. Check it with your host.");
                 return;

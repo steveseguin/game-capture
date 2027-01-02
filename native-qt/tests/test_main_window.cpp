@@ -2427,8 +2427,13 @@ void TestMainWindow::testParseStreamTargetInput() {
         QCOMPARE(parsed.label, QString("Alex Screen"));
         QCOMPARE(parsed.groups, QString("game"));
         QCOMPARE(parsed.passwordCheck, QString("a123"));
+        const auto screen = versus::ui::MainWindow::parseStreamTargetInput(
+            "https://vdo.ninja/?room=Team&novideo&screenshare&pw=other&hash=705505");
+        QVERIFY(screen.valid && screen.passwordCheck.isEmpty());
+        QCOMPARE(screen.password, QString("other"));
         for (const auto query : {"room=", "view", "room=r&scene=main", "director=r&push=Alex",
-                                 "room=r&view=Alex&scene=0", "room=r&group=voice&miconly&novideo"}) {
+                                 "room=r&view=Alex&scene=0", "room=r&group=voice&miconly&novideo",
+                                 "room=r&hash=invalid"}) {
             const auto rejected = versus::ui::MainWindow::parseStreamTargetInput(
                 QString("https://vdo.ninja/?") + query);
             QVERIFY(!rejected.valid && rejected.isUrl);
@@ -2503,6 +2508,18 @@ void TestMainWindow::testInvitationReplacesDestination() {
     QVERIFY(!options.streamId.empty() && options.streamId != generated);
     QVERIFY(options.password.empty());
     QCOMPARE(options.groups, std::string("game"));
+    target->setText("https://vdo.ninja/?room=TeamTwo&hash=7055");
+    target->editingFinished();
+    password = window_->findChild<QLineEdit *>("passwordInput");
+    room = window_->findChild<QLineEdit *>("roomInput");
+    password->setText("other");
+    QSettings saved(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+    QVERIFY(saved.value("stream/password").toString().isEmpty());
+    QCOMPARE(saved.value("stream/invitationPasswordCheck").toString(), QString("7055"));
+    room->selectAll();
+    QTest::keyClicks(room, "AnotherRoom");
+    QVERIFY(password->text().isEmpty());
+    QVERIFY(saved.value("stream/invitationPasswordCheck").toString().isEmpty());
     target->setText("https://vdo.ninja/?room=TeamTwo&password=other&scene=main");
     delete window_;
     window_ = new versus::ui::MainWindow(nullptr);
