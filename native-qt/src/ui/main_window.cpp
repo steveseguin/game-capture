@@ -1,6 +1,7 @@
 #include "versus/ui/main_window.h"
 
 #include "versus/ui/update_checker.h"
+#include "versus/diagnostics/crash_reporter.h"
 #include "versus/video/ffmpeg_bundle_policy.h"
 #include "versus/platform/capabilities.h"
 #if defined(__APPLE__) || defined(__linux__)
@@ -23,6 +24,9 @@
 #include <QClipboard>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDateTime>
+#include <QPlainTextEdit>
+#include <QSysInfo>
 #include <QInputDialog>
 #include <QTableWidget>
 #include <QHeaderView>
@@ -1763,6 +1767,26 @@ void MainWindow::setupMenuBar() {
                 .arg(APP_BRAND, APP_VERSION_TEXT));
     });
     helpMenu->addSeparator();
+    auto *reportAction = helpMenu->addAction("Support Report...");
+    connect(reportAction, &QAction::triggered, this, [this] {
+        QDialog dialog(this);
+        dialog.setWindowTitle("Support Report");
+        auto *layout = new QVBoxLayout(&dialog);
+        layout->addWidget(new QLabel("Review before sharing. Nothing is sent automatically.", &dialog));
+        auto *report = new QPlainTextEdit(supportReport(), &dialog);
+        report->setReadOnly(true);
+        layout->addWidget(report);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dialog);
+        auto *copy = buttons->addButton("Copy report", QDialogButtonBox::ActionRole);
+        connect(copy, &QPushButton::clicked, &dialog, [report, copy] {
+            QApplication::clipboard()->setText(report->toPlainText());
+            copy->setText("Copied");
+        });
+        connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+        layout->addWidget(buttons);
+        dialog.resize(530, 390);
+        dialog.exec();
+    });
     auto *openLogsAction = helpMenu->addAction("Open Log Folder");
     connect(openLogsAction, &QAction::triggered, this, []() {
         QDesktopServices::openUrl(QUrl::fromLocalFile(defaultLogFolderPath()));
@@ -1772,6 +1796,52 @@ void MainWindow::setupMenuBar() {
     connect(openVdoAction, &QAction::triggered, this, []() {
         QDesktopServices::openUrl(QUrl("https://vdo.ninja/"));
     });
+}
+
+QString MainWindow::supportReport() const {
+    // Select technical fields explicitly. Diagnostics, raw error messages and
+    // logs can include room names, source titles, paths and connection URLs.
+    QStringList lines{
+        QString("Game Capture %1 | Qt %2").arg(APP_VERSION_TEXT, qVersion()),
+        QSysInfo::prettyProductName() + " " + QSysInfo::currentCpuArchitecture(),
+        QDateTime::currentDateTimeUtc().toString(Qt::ISODate),
+        QString("Activity %1 | Source %2 | Output %3").arg(diagnostics::activityName(),
+            sourceModeSelect_->currentData().toString(), outputSelect_->currentData().toString())
+    };
+#ifdef _WIN32
+    lines << (windowListWidget_->previewsCheck()->isChecked() ? "Window previews on" : "Window previews off");
+#endif
+    if (!lastSupportError_.isEmpty()) lines << "Last error " + lastSupportError_;
+    if (core_ && !startInProgress_ && !stopInProgress_) {
+        const auto health = core_->getConnectionHealth();
+        lines << QString("Encoder %1 | %2 | %3x%4 | %5 fps")
+            .arg(encoderSelect_->currentData().toString(), QString::fromStdString(health.encoderCategory))
+            .arg(health.width).arg(health.height).arg(health.frameRate, 0, 'f', 1);
+        lines << QString("Peers %1 | Captured %2 | Sent %3 | Dropped %4")
+            .arg(health.peerCount).arg(health.videoFramesCaptured).arg(health.videoFramesSent).arg(health.videoFramesDropped);
+        lines << QString("Encode failures %1 | Timeouts %2 | Video send failures %3 | Audio send failures %4")
+            .arg(health.videoEncodeFailures).arg(health.videoEncodeTimeouts)
+            .arg(health.videoSendFailures).arg(health.audioSendFailures);
+    }
+#ifdef _WIN32
+    const QDir crashes(QString::fromStdString(diagnostics::defaultCrashDirectory()));
+    const auto files = crashes.entryInfoList({"crash-*.json"}, QDir::Files | QDir::NoSymLinks, QDir::Time);
+    for (const auto &file : files) {
+        QFile input(file.absoluteFilePath());
+        if (!input.open(QIODevice::ReadOnly)) continue;
+        const auto info = QJsonDocument::fromJson(input.read(65536)).object();
+        if (info["schema"] != "game-capture-crash-report-v1") continue;
+        lines << "" << "Last Game Capture crash " + file.lastModified().toUTC().toString(Qt::ISODate);
+        for (const auto key : {"app_version", "activity", "reason", "exception_code", "access", "module", "module_offset"}) {
+            const auto value = info[key].toString();
+            if (QRegularExpression("^[a-zA-Z0-9._ +()-]{1,100}$").match(value).hasMatch())
+                lines << QString("%1 %2").arg(key, value);
+        }
+        lines << (info["dump_written"].toBool() ? "Dump written" : "No dump written");
+        break;
+    }
+#endif
+    return lines.join('\n');
 }
 
 void MainWindow::applySourceAudioPreference(const QString &sourceMode) {
@@ -4988,6 +5058,14 @@ void MainWindow::showInputError(QWidget *field, const QString &message) {
 }
 
 void MainWindow::updateStatus(const QString &text, const QString &statusClass) {
+    if (statusClass == "error") {
+        QString category = "general";
+        for (const auto type : {"FFmpeg", "encoder", "audio", "microphone", "camera", "capture",
+                                "target", "source", "password", "connect", "timeout", "stream"}) {
+            if (text.contains(type, Qt::CaseInsensitive)) { category = type; break; }
+        }
+        lastSupportError_ = category + " | " + QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+    }
     invalidField_ = nullptr;
 #if defined(__linux__) || defined(_WIN32)
     refreshAudioCaptureWarning();

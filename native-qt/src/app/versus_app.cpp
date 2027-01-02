@@ -1,4 +1,5 @@
 #include "versus/app/versus_app.h"
+#include "versus/diagnostics/crash_reporter.h"
 #include "versus/app/video_control_snapshot.h"
 #include "versus/app/encoder_recovery_policy.h"
 #include "versus/app/frame_trace.h"
@@ -829,6 +830,7 @@ bool VersusApp::initialize() {
         return false;
     }
     setupCallbacks();
+    diagnostics::setActivity(diagnostics::Activity::Idle);
     return true;
 }
 
@@ -937,6 +939,7 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
     if (!reuseWindowPreview)
 #endif
         stopCapture();
+    diagnostics::setActivity(diagnostics::Activity::Capture);
     {
         std::lock_guard<std::mutex> lock(captureErrorMutex_);
         lastCaptureError_.clear();
@@ -1310,10 +1313,12 @@ bool VersusApp::startCapture(VideoSourceMode mode, const std::string &sourceId, 
     startEncodeThread();
     startVideoMaintenanceThread();
     startupRollback.armed = false;
+    if (live_) diagnostics::setActivity(diagnostics::Activity::Live);
     return true;
 }
 
 void VersusApp::stopCapture() {
+    diagnostics::setActivity(diagnostics::Activity::Stopping);
     stopVideoMaintenanceThread();
 #ifdef __linux__
     audioReconnectInProgress_.store(false); audioReconnectRequested_.store(false);
@@ -1409,6 +1414,7 @@ void VersusApp::stopCapture() {
     // keep allocator trimming out of capture, encode and resize hot paths.
     malloc_trim(0);
 #endif
+    diagnostics::setActivity(diagnostics::Activity::Idle);
 }
 
 void VersusApp::setSelectedWindow(const std::string &windowId) {
@@ -1559,6 +1565,7 @@ bool VersusApp::goLive(const StartOptions &options) {
         return true;
     }
 
+    diagnostics::setActivity(diagnostics::Activity::Connecting);
     const std::string sessionSalt = options.salt.empty() ? "vdo.ninja" : options.salt;
     const RoomQualityWarningTicket roomQualityWarning =
         transitionRoomQualityLifecycle(&options, sessionSalt);
@@ -1669,6 +1676,7 @@ bool VersusApp::goLive(const StartOptions &options) {
         remoteControlEnabled_.store(false);
         externalOutput_.store(std::move(destination));
         live_ = true;
+        diagnostics::setActivity(options.testStream ? diagnostics::Activity::LocalTest : diagnostics::Activity::Live);
         if (!options.output.audioOnly) startVideoMaintenanceThread();
         spdlog::info("[Output] Starting {}", options.testStream ? "local decoder" : output::destinationLabel(options.output));
         return true;
@@ -1817,12 +1825,14 @@ bool VersusApp::goLive(const StartOptions &options) {
     spdlog::info("[App] ========================================");
 
     live_ = true;
+    diagnostics::setActivity(diagnostics::Activity::Live);
     startVideoMaintenanceThread();
     emitRoomQualityCodecUnavailable(roomQualityWarning);
     return true;
 }
 
 void VersusApp::stopLive() {
+    diagnostics::setActivity(diagnostics::Activity::Stopping);
     const bool wasLive = live_.exchange(false);
     auto external = externalOutput_.exchange({});
     stopRequested_.store(true);
@@ -1862,6 +1872,7 @@ void VersusApp::stopLive() {
     }
     clearPeerSessions();
     transitionRoomQualityLifecycle(nullptr, {});
+    diagnostics::setActivity(capturing_ ? diagnostics::Activity::Capture : diagnostics::Activity::Idle);
 }
 
 std::string VersusApp::getShareLink() const {

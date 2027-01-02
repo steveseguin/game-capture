@@ -169,7 +169,8 @@ For one launch, double-click **Start without previews.cmd** if included in your 
 
 - Runtime logs are written to `%LOCALAPPDATA%\GameCapture\logs\game-capture-debug.log`.
 - On Windows, hard crashes write best-effort reports to `%LOCALAPPDATA%\GameCapture\crashes`.
-- A crash report includes a small `.json` summary and a `.dmp` minidump. If startup or Go Live fails, attach the latest log and crash report when filing an issue.
+- Open **Help > Support Report** to review and copy a summary after an error or restart. Include what you were doing when the problem occurred. Game Capture can report its own crashes. If another app closes, check that app's crash report.
+- Share raw logs, crash summaries and memory dumps privately only when needed. They may contain personal information or connection details.
 
 ## Alpha Workflow
 

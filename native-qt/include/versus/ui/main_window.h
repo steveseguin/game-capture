@@ -264,6 +264,8 @@ class MainWindow : public QMainWindow {
     QLineEdit *ffmpegPathInput_ = nullptr;
     QLineEdit *ffmpegOptionsInput_ = nullptr;
     QLabel *statusLabel_ = nullptr;
+    QString lastSupportError_;
+    QString supportReport() const;
     QWidget *invalidField_ = nullptr;
 #ifdef __linux__
     bool statusIsError_ = false;

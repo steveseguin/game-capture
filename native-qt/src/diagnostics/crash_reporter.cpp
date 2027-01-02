@@ -20,6 +20,8 @@
 namespace versus::diagnostics {
 namespace {
 
+std::atomic<Activity> activity{Activity::Startup};
+
 #ifdef _WIN32
 
 struct CrashReporterState {
@@ -119,6 +121,7 @@ void writeTextFile(const std::filesystem::path &path,
         out << "  \"process_id\": " << processId << ",\n";
         out << "  \"thread_id\": " << threadId << ",\n";
         out << "  \"app_version\": \"" << jsonEscape(crashState().appVersion) << "\",\n";
+        out << "  \"activity\": \"" << activityName() << "\",\n";
         out << "  \"log_path\": \"" << jsonEscape(crashState().logPath) << "\",\n";
         out << "  \"dump_path\": \"" << jsonEscape(dumpPath.string()) << "\",\n";
         out << "  \"dump_written\": " << (dumpWritten ? "true" : "false");
@@ -130,6 +133,24 @@ void writeTextFile(const std::filesystem::path &path,
             out << ",\n  \"exception_code\": \"" << hexValue(record->ExceptionCode) << "\"";
             out << ",\n  \"exception_address\": \""
                 << hexValue(reinterpret_cast<uintptr_t>(record->ExceptionAddress)) << "\"";
+            if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && record->NumberParameters >= 2) {
+                const auto operation = record->ExceptionInformation[0];
+                out << ",\n  \"access\": \"" << (operation == 0 ? "read" : operation == 1 ? "write" :
+                    operation == 8 ? "execute" : "unknown") << "\"";
+            }
+            // The offset stays comparable across launches with randomized module bases.
+            MEMORY_BASIC_INFORMATION memory{};
+            if (VirtualQuery(record->ExceptionAddress, &memory, sizeof(memory)) && memory.Type == MEM_IMAGE) {
+                wchar_t module[MAX_PATH]{};
+                const auto length = GetModuleFileNameW(static_cast<HMODULE>(memory.AllocationBase), module, MAX_PATH);
+                if (length && length < MAX_PATH) {
+                    const auto name = std::filesystem::path(module).filename().u8string();
+                    out << ",\n  \"module\": \"" << jsonEscape(std::string(name.begin(), name.end())) << "\"";
+                    out << ",\n  \"module_offset\": \"" << hexValue(
+                        reinterpret_cast<uintptr_t>(record->ExceptionAddress) -
+                        reinterpret_cast<uintptr_t>(memory.AllocationBase)) << "\"";
+                }
+            }
         }
         out << "\n}\n";
     } catch (...) {
@@ -188,8 +209,10 @@ void writeCrashReport(const char *reason, EXCEPTION_POINTERS *exceptionPointers,
             std::to_string(GetCurrentProcessId());
         reportPath = state.crashDirectory / (baseName + ".json");
         dumpPath = state.crashDirectory / (baseName + ".dmp");
+        // A damaged process may not complete the dump. Leave a summary first.
+        writeTextFile(reportPath, reason, exceptionPointers, message, dumpPath, false);
         dumpWritten = writeMiniDump(dumpPath, exceptionPointers);
-        writeTextFile(reportPath, reason, exceptionPointers, message, dumpPath, dumpWritten);
+        if (dumpWritten) writeTextFile(reportPath, reason, exceptionPointers, message, dumpPath, true);
     } catch (...) {
     }
 
@@ -239,6 +262,23 @@ void terminateHandler() {
 #endif
 
 } // namespace
+
+void setActivity(Activity value) {
+    activity.store(value, std::memory_order_relaxed);
+}
+
+const char *activityName() {
+    switch (activity.load(std::memory_order_relaxed)) {
+        case Activity::Startup: return "startup";
+        case Activity::Idle: return "idle";
+        case Activity::Capture: return "starting capture";
+        case Activity::Connecting: return "connecting";
+        case Activity::LocalTest: return "local test";
+        case Activity::Live: return "live";
+        case Activity::Stopping: return "stopping";
+    }
+    return "unknown";
+}
 
 std::string defaultCrashDirectory() {
 #ifdef _WIN32
