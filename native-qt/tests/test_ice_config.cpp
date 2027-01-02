@@ -149,6 +149,11 @@ class TestIceConfig : public QObject {
     void testFilterSessionDescriptionForHostOnly();
     void testFilterSessionDescriptionForStunOnly();
     void testCandidateAllowedForMode();
+    void testParseCustomIceServersFormats();
+    void testCustomIceResolutionPoliciesAndModes();
+    void testCustomIceBindingRejectsTamperingAndFailClosed();
+    void testCustomIceDiagnosticsRedactCredentials();
+    void testBuildViewerStunQueryParameters();
 };
 
 void TestIceConfig::testModeRoutingFetchCountsAndRequestContract() {
@@ -707,6 +712,273 @@ void TestIceConfig::testCandidateAllowedForMode() {
     QVERIFY(!versus::webrtc::candidateAllowedForMode(hostCandidate, IceMode::Relay));
     QVERIFY(!versus::webrtc::candidateAllowedForMode(stunCandidate, IceMode::Relay));
     QVERIFY(versus::webrtc::candidateAllowedForMode(relayCandidate, IceMode::Relay));
+}
+
+void TestIceConfig::testParseCustomIceServersFormats() {
+    using versus::webrtc::CustomIcePolicy;
+    using versus::webrtc::parseCustomIcePolicy;
+    using versus::webrtc::parseCustomIceServers;
+
+    QCOMPARE(parseCustomIcePolicy("replace-stun"), std::optional<CustomIcePolicy>(CustomIcePolicy::ReplaceStun));
+    QCOMPARE(parseCustomIcePolicy("append"), std::optional<CustomIcePolicy>(CustomIcePolicy::Append));
+    QCOMPARE(parseCustomIcePolicy("replace-all"), std::optional<CustomIcePolicy>(CustomIcePolicy::ReplaceAll));
+    QCOMPARE(parseCustomIcePolicy("replace"), std::optional<CustomIcePolicy>(CustomIcePolicy::ReplaceAll));
+    QVERIFY(!parseCustomIcePolicy("invalid-policy").has_value());
+
+    const std::string validConfig =
+        "# comment line ; with semicolon\n"
+        "// another comment\n"
+        "  STUN:stun.chat.bilibili.com:3478 ; turn:my-turn.example.com:3478|alice|s3cr3t|extra\n"
+        "turns:turn.example.com:5349,bob,hunter2\n"
+        "turn:turn-kv.example.com:3478?transport=tcp username=carol credential=pass123\n"
+        "stun:stun.example.com; turns:[2001:db8::1]:5349?transport=tls";
+    const auto parsed = parseCustomIceServers(validConfig);
+    QCOMPARE(parsed.invalidEntryCount, std::size_t{0});
+    QCOMPARE(parsed.servers.size(), std::size_t{6});
+
+    compareServer(parsed.servers[0], "stun:stun.chat.bilibili.com:3478", "", "", true);
+    QVERIFY(parsed.servers[0].custom);
+    compareServer(parsed.servers[1], "turn:my-turn.example.com:3478", "alice", "s3cr3t|extra", true);
+    QVERIFY(parsed.servers[1].custom);
+    compareServer(parsed.servers[2], "turns:turn.example.com:5349", "bob", "hunter2", false);
+    compareServer(parsed.servers[3], "turn:turn-kv.example.com:3478?transport=tcp", "carol", "pass123", false);
+    compareServer(parsed.servers[4], "stun:stun.example.com", "", "", true);
+    compareServer(parsed.servers[5], "turns:[2001:db8::1]:5349?transport=tls", "", "", false);
+
+    const std::string malformedConfig =
+        "stuns:secure-stun.example.com:5349\n"
+        "https://not-ice.example.com\n"
+        "turn:turn.example.com:\n"
+        "turn:turn.example.com:notaport\n"
+        "turn:turn.example.com:0\n"
+        "turn:turn.example.com:65536\n"
+        "stun:user:pass@stun.example.com:3478\n"
+        "stun:valid.example.com:3478";
+    const auto malformed = parseCustomIceServers(malformedConfig);
+    QCOMPARE(malformed.servers.size(), std::size_t{1});
+    QCOMPARE(malformed.invalidEntryCount, std::size_t{7});
+    compareServer(malformed.servers[0], "stun:valid.example.com:3478", "", "", true);
+}
+
+void TestIceConfig::testCustomIceResolutionPoliciesAndModes() {
+    using versus::webrtc::CustomIceOptions;
+    using versus::webrtc::CustomIcePolicy;
+    using versus::webrtc::resolveIceConfigWithDependencies;
+    using versus::webrtc::validateCustomIceOptions;
+    using versus::webrtc::validateIceConfigBinding;
+
+    // 1. ReplaceStun in Auto mode: replaces Google/Cloudflare STUN, keeps VDO.Ninja TURN fetch.
+    {
+        ScriptedRegistry registry;
+        registry.responses.push_back(httpResponse(kValidSingleServer));
+        CustomIceOptions custom{"stun:stun.chat.bilibili.com:3478", CustomIcePolicy::ReplaceStun};
+        QVERIFY(validateCustomIceOptions(IceMode::All, custom).empty());
+
+        const ResolvedIceConfig result = resolveIceConfigWithDependencies(
+            IceMode::All, kTimeoutMs, registry.dependencies(), custom);
+        QCOMPARE(registry.requests.size(), std::size_t{1});
+        QVERIFY(result.usedCustomIceServers);
+        QCOMPARE(result.servers.size(), std::size_t{2});
+        compareServer(result.servers[0], "stun:stun.chat.bilibili.com:3478", "", "", true);
+        compareServer(result.servers[1], "turn:one.invalid:3478", "user-one", "credential-one", true);
+        QCOMPARE(result.customStunUrls.size(), std::size_t{1});
+        QCOMPARE(qString(result.customStunUrls[0]), QString("stun:stun.chat.bilibili.com:3478"));
+
+        const auto binding = validateIceConfigBinding(IceMode::All, result.servers, result.turn);
+        QVERIFY2(binding.accepted, binding.failureReason.c_str());
+    }
+
+    // 2. Append in Auto mode: keeps Google/Cloudflare STUN alongside custom STUN + custom TURN + registry TURN.
+    {
+        ScriptedRegistry registry;
+        registry.responses.push_back(httpResponse(kValidSingleServer));
+        CustomIceOptions custom{
+            "stun:stun.chat.bilibili.com:3478; stun:stun.cloudflare.com:3478; turn:my-turn.invalid:3478|me|secret",
+            CustomIcePolicy::Append};
+        const ResolvedIceConfig result = resolveIceConfigWithDependencies(
+            IceMode::All, kTimeoutMs, registry.dependencies(), custom);
+        QCOMPARE(registry.requests.size(), std::size_t{1});
+        // 2 custom STUNs + 1 non-duplicate default STUN (Google) + 1 custom TURN + 1 registry TURN = 5
+        QCOMPARE(result.servers.size(), std::size_t{5});
+        QCOMPARE(qString(result.servers[0].url), QString("stun:stun.chat.bilibili.com:3478"));
+        QCOMPARE(qString(result.servers[1].url), QString("stun:stun.cloudflare.com:3478"));
+        QCOMPARE(qString(result.servers[2].url), QString("stun:stun.l.google.com:19302"));
+        QCOMPARE(qString(result.servers[3].url), QString("turn:my-turn.invalid:3478"));
+        QVERIFY(result.servers[3].custom);
+        QCOMPARE(qString(result.servers[4].url), QString("turn:one.invalid:3478"));
+        QVERIFY(!result.servers[4].custom);
+
+        const auto binding = validateIceConfigBinding(IceMode::All, result.servers, result.turn);
+        QVERIFY2(binding.accepted, binding.failureReason.c_str());
+        QCOMPARE(binding.turnServerCount, std::size_t{2});
+    }
+
+    // 3. ReplaceAll in Auto & Relay mode: skips turnservers.vdo.ninja completely.
+    for (const IceMode mode : {IceMode::All, IceMode::Relay}) {
+        ScriptedRegistry registry;
+        registry.responses.push_back(httpResponse(kValidSingleServer));
+        CustomIceOptions custom{
+            "stun:my-coturn.invalid:3478; turn:my-coturn.invalid:3478|coturn-user|coturn-pass",
+            CustomIcePolicy::ReplaceAll};
+        QVERIFY(validateCustomIceOptions(mode, custom).empty());
+
+        const ResolvedIceConfig result = resolveIceConfigWithDependencies(
+            mode, kTimeoutMs, registry.dependencies(), custom);
+        QCOMPARE(registry.requests.size(), std::size_t{0});
+        QVERIFY(!result.turn.fetchAttempted);
+        QVERIFY(result.turn.customIceReplacedTurnRegistry);
+        QCOMPARE(result.servers.size(), std::size_t{2});
+        compareServer(result.servers[0], "stun:my-coturn.invalid:3478", "", "", true);
+        compareServer(result.servers[1], "turn:my-coturn.invalid:3478", "coturn-user", "coturn-pass", true);
+
+        const auto binding = validateIceConfigBinding(mode, result.servers, result.turn);
+        QVERIFY2(binding.accepted, binding.failureReason.c_str());
+        QCOMPARE(binding.turnServerCount, std::size_t{1});
+    }
+
+    // 4. StunOnly drops custom TURN entries and never fetches TURN registry.
+    {
+        ScriptedRegistry registry;
+        CustomIceOptions custom{
+            "stun:stun.chat.bilibili.com:3478; turn:my-turn.invalid:3478|u|p",
+            CustomIcePolicy::ReplaceStun};
+        const ResolvedIceConfig result = resolveIceConfigWithDependencies(
+            IceMode::StunOnly, kTimeoutMs, registry.dependencies(), custom);
+        QCOMPARE(registry.requests.size(), std::size_t{0});
+        QCOMPARE(result.servers.size(), std::size_t{1});
+        compareServer(result.servers[0], "stun:stun.chat.bilibili.com:3478", "", "", true);
+        QVERIFY(collectTurnServers(result).empty());
+        const auto binding = validateIceConfigBinding(IceMode::StunOnly, result.servers, result.turn);
+        QVERIFY2(binding.accepted, binding.failureReason.c_str());
+    }
+
+    // 5. HostOnly ignores custom servers and emits zero ICE servers.
+    {
+        ScriptedRegistry registry;
+        CustomIceOptions custom{"stun:stun.chat.bilibili.com:3478", CustomIcePolicy::ReplaceAll};
+        const ResolvedIceConfig result = resolveIceConfigWithDependencies(
+            IceMode::HostOnly, kTimeoutMs, registry.dependencies(), custom);
+        QCOMPARE(registry.requests.size(), std::size_t{0});
+        QVERIFY(result.servers.empty());
+        QVERIFY(result.customStunUrls.empty());
+        const auto binding = validateIceConfigBinding(IceMode::HostOnly, result.servers, result.turn);
+        QVERIFY2(binding.accepted, binding.failureReason.c_str());
+    }
+
+    // 6. Relay + Append/ReplaceStun with verified custom TURN survives public registry failure.
+    {
+        ScriptedRegistry registry;
+        registry.responses.push_back(httpResponse({}, 0, false));
+        CustomIceOptions custom{"turn:my-turn.invalid:3478|user|pass", CustomIcePolicy::ReplaceStun};
+        const ResolvedIceConfig result = resolveIceConfigWithDependencies(
+            IceMode::Relay, kTimeoutMs, registry.dependencies(), custom);
+        QCOMPARE(registry.requests.size(), std::size_t{1});
+        QCOMPARE(collectTurnServers(result).size(), std::size_t{1});
+        const auto binding = validateIceConfigBinding(IceMode::Relay, result.servers, result.turn);
+        QVERIFY2(binding.accepted, binding.failureReason.c_str());
+    }
+}
+
+void TestIceConfig::testCustomIceBindingRejectsTamperingAndFailClosed() {
+    using versus::webrtc::CustomIceOptions;
+    using versus::webrtc::CustomIcePolicy;
+    using versus::webrtc::resolveIceConfigWithDependencies;
+    using versus::webrtc::validateCustomIceOptions;
+    using versus::webrtc::validateIceConfigBinding;
+
+    // Validation catches invalid syntax, Relay+ReplaceAll without TURN, and StunOnly+ReplaceAll without STUN.
+    QVERIFY(!validateCustomIceOptions(IceMode::All, {"not-a-valid-url", CustomIcePolicy::ReplaceStun}).empty());
+    QVERIFY(!validateCustomIceOptions(IceMode::Relay, {"stun:only-stun.invalid:3478", CustomIcePolicy::ReplaceAll}).empty());
+    QVERIFY(!validateCustomIceOptions(IceMode::StunOnly, {"turn:only-turn.invalid:3478|u|p", CustomIcePolicy::ReplaceAll}).empty());
+
+    // Tampering with custom TURN credentials fails binding hash verification.
+    ScriptedRegistry registry;
+    CustomIceOptions custom{"turn:my-coturn.invalid:3478|user|original-secret", CustomIcePolicy::ReplaceAll};
+    const ResolvedIceConfig resolved = resolveIceConfigWithDependencies(
+        IceMode::Relay, kTimeoutMs, registry.dependencies(), custom);
+    auto tampered = resolved.servers;
+    tampered[0].credential = "tampered-secret";
+    const auto tamperedResult = validateIceConfigBinding(IceMode::Relay, tampered, resolved.turn);
+    QVERIFY(!tamperedResult.accepted);
+    QCOMPARE(qString(tamperedResult.failureReason), QString("custom-turn-consumed-hash-mismatch"));
+
+    // Forged custom TURN without provenance is rejected.
+    const auto forgedResult = validateIceConfigBinding(IceMode::Relay, resolved.servers, {});
+    QVERIFY(!forgedResult.accepted);
+    QCOMPARE(qString(forgedResult.failureReason), QString("custom-ice-not-configured"));
+
+    // Relay + ReplaceAll with STUN only fails closed at binding too.
+    const ResolvedIceConfig stunOnlyReplaceAll = resolveIceConfigWithDependencies(
+        IceMode::Relay,
+        kTimeoutMs,
+        registry.dependencies(),
+        {"stun:only-stun.invalid:3478", CustomIcePolicy::ReplaceAll});
+    const auto relayNoTurn = validateIceConfigBinding(
+        IceMode::Relay, stunOnlyReplaceAll.servers, stunOnlyReplaceAll.turn);
+    QVERIFY(!relayNoTurn.accepted);
+    QCOMPARE(qString(relayNoTurn.failureReason), QString("custom-ice-relay-no-turn-servers"));
+}
+
+void TestIceConfig::testCustomIceDiagnosticsRedactCredentials() {
+    using versus::webrtc::CustomIceOptions;
+    using versus::webrtc::CustomIcePolicy;
+    using versus::webrtc::consumedIceConfigDiagnostic;
+    using versus::webrtc::resolveIceConfigWithDependencies;
+    using versus::webrtc::validateIceConfigBinding;
+
+    ScriptedRegistry registry;
+    CustomIceOptions custom{
+        "stun:stun.chat.bilibili.com:3478; turn:CUSTOM_URL_USER:CUSTOM_URL_PASS@my-turn.invalid:3478|CUSTOM_PIPE_USER|CUSTOM_PIPE_SECRET",
+        CustomIcePolicy::ReplaceAll};
+    const ResolvedIceConfig resolved = resolveIceConfigWithDependencies(
+        IceMode::All, kTimeoutMs, registry.dependencies(), custom);
+
+    QCOMPARE(registry.diagnostics.size(), std::size_t{1});
+    const std::string &fetchDiag = registry.diagnostics.front();
+    QVERIFY(fetchDiag.find("customIceConfigured=true") != std::string::npos);
+    QVERIFY(fetchDiag.find("turn:my-turn.invalid:3478") != std::string::npos);
+    QVERIFY(fetchDiag.find("CUSTOM_URL_USER") == std::string::npos);
+    QVERIFY(fetchDiag.find("CUSTOM_URL_PASS") == std::string::npos);
+    QVERIFY(fetchDiag.find("CUSTOM_PIPE_USER") == std::string::npos);
+    QVERIFY(fetchDiag.find("CUSTOM_PIPE_SECRET") == std::string::npos);
+
+    const auto binding = validateIceConfigBinding(IceMode::All, resolved.servers, resolved.turn);
+    QVERIFY2(binding.accepted, binding.failureReason.c_str());
+    const std::string consumedDiag = consumedIceConfigDiagnostic(IceMode::All, binding, resolved.turn);
+    QVERIFY(consumedDiag.find("customIceConfigured=true") != std::string::npos);
+    QVERIFY(consumedDiag.find("CUSTOM_URL_USER") == std::string::npos);
+    QVERIFY(consumedDiag.find("CUSTOM_URL_PASS") == std::string::npos);
+    QVERIFY(consumedDiag.find("CUSTOM_PIPE_USER") == std::string::npos);
+    QVERIFY(consumedDiag.find("CUSTOM_PIPE_SECRET") == std::string::npos);
+}
+
+void TestIceConfig::testBuildViewerStunQueryParameters() {
+    using versus::webrtc::CustomIcePolicy;
+    using versus::webrtc::buildViewerStunQueryParameters;
+
+    ResolvedIceConfig resolved;
+    QCOMPARE(qString(buildViewerStunQueryParameters(resolved, IceMode::All)), QString());
+
+    resolved.usedCustomIceServers = true;
+    resolved.customIcePolicy = CustomIcePolicy::Append;
+    resolved.customStunUrls = {"stun:stun.chat.bilibili.com:3478"};
+    QCOMPARE(
+        qString(buildViewerStunQueryParameters(resolved, IceMode::All)),
+        QString("&addstun=stun%3Astun.chat.bilibili.com%3A3478"));
+
+    resolved.customIcePolicy = CustomIcePolicy::ReplaceStun;
+    QCOMPARE(
+        qString(buildViewerStunQueryParameters(resolved, IceMode::All)),
+        QString("&stun=stun%3Astun.chat.bilibili.com%3A3478"));
+
+    resolved.customIcePolicy = CustomIcePolicy::ReplaceAll;
+    resolved.customStunUrls.push_back("stun:stun.miwifi.com:3478");
+    QCOMPARE(
+        qString(buildViewerStunQueryParameters(resolved, IceMode::StunOnly)),
+        QString("&stun=stun%3Astun.chat.bilibili.com%3A3478&addstun=stun%3Astun.miwifi.com%3A3478"));
+
+    // HostOnly never appends STUN parameters.
+    QCOMPARE(qString(buildViewerStunQueryParameters(resolved, IceMode::HostOnly)), QString());
 }
 
 QTEST_MAIN(TestIceConfig)

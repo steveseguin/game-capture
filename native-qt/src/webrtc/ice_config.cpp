@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cctype>
 #include <cstdint>
+#include <iomanip>
 #include <optional>
 #include <sstream>
 #include <stdexcept>
@@ -96,8 +97,76 @@ bool startsWithInsensitive(const std::string &value, std::string_view prefix) {
     return true;
 }
 
+bool isStunUrl(const std::string &url) {
+    return startsWithInsensitive(url, "stun:");
+}
+
 bool isTurnUrl(const std::string &url) {
     return startsWithInsensitive(url, "turn:") || startsWithInsensitive(url, "turns:");
+}
+
+bool isSupportedIceUrl(const std::string &url) {
+    return isStunUrl(url) || isTurnUrl(url);
+}
+
+std::string trimAscii(std::string_view value) {
+    const std::size_t start = value.find_first_not_of(" \t\r\n");
+    if (start == std::string_view::npos) {
+        return {};
+    }
+    const std::size_t end = value.find_last_not_of(" \t\r\n");
+    return std::string(value.substr(start, end - start + 1));
+}
+
+std::string stripUrlDelimiters(const std::string &value) {
+    const std::size_t end = value.find_first_of("/?#");
+    return end == std::string::npos ? value : value.substr(0, end);
+}
+
+std::string redactIceUrlUserinfo(const std::string &url) {
+    const std::size_t schemeEnd = url.find(':');
+    if (schemeEnd == std::string::npos || schemeEnd + 1 >= url.size()) {
+        return url;
+    }
+    std::size_t authorityStart = schemeEnd + 1;
+    if (url.compare(authorityStart, 2, "//") == 0) {
+        authorityStart += 2;
+    }
+    const std::size_t authorityEnd = url.find_first_of("/?#", authorityStart);
+    const std::size_t atPos = url.rfind('@', authorityEnd == std::string::npos ? url.size() - 1 : authorityEnd - 1);
+    if (atPos == std::string::npos || atPos < authorityStart) {
+        return url;
+    }
+    return url.substr(0, authorityStart) + url.substr(atPos + 1);
+}
+
+std::string urlEncodeQueryValue(std::string_view value) {
+    std::ostringstream oss;
+    oss << std::uppercase << std::hex;
+    for (unsigned char ch : value) {
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+            ch == '-' || ch == '_' || ch == '.' || ch == '~') {
+            oss << static_cast<char>(ch);
+        } else {
+            oss << '%' << std::setw(2) << std::setfill('0') << static_cast<int>(ch);
+        }
+    }
+    return oss.str();
+}
+
+std::string normalizeIceScheme(std::string url) {
+    const std::size_t colon = url.find(':');
+    if (colon == std::string::npos) {
+        return url;
+    }
+    for (std::size_t i = 0; i < colon; ++i) {
+        url[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(url[i])));
+    }
+    return url;
+}
+
+bool containsInsensitive(const std::string &haystack, std::string_view needle) {
+    return toLowerCopy(haystack).find(toLowerCopy(std::string(needle))) != std::string::npos;
 }
 
 bool isLowercaseSha256(std::string_view value) {
@@ -160,6 +229,83 @@ bool isValidTurnUrl(const std::string &url) {
     }
     const std::size_t colon = url.find(':');
     return colon != std::string::npos && colon + 1 < url.size();
+}
+
+bool hasValidCustomIceUrlShape(const std::string &url) {
+    if (!isSupportedIceUrl(url) || containsUnicodeControl(url) || containsUnicodeWhitespace(url)) {
+        return false;
+    }
+
+    const std::size_t schemeEnd = url.find(':');
+    if (schemeEnd == std::string::npos || schemeEnd + 1 >= url.size()) {
+        return false;
+    }
+
+    std::string authority = url.substr(schemeEnd + 1);
+    if (authority.rfind("//", 0) == 0) {
+        authority.erase(0, 2);
+    }
+
+    const std::size_t atPos = authority.rfind('@');
+    if (atPos != std::string::npos) {
+        if (isStunUrl(url)) {
+            return false;
+        }
+        authority.erase(0, atPos + 1);
+    }
+    authority = stripUrlDelimiters(authority);
+    if (authority.empty()) {
+        return false;
+    }
+
+    std::string port;
+    bool portSpecified = false;
+    if (authority.front() == '[') {
+        const std::size_t bracketEnd = authority.find(']');
+        if (bracketEnd == std::string::npos || bracketEnd == 1) {
+            return false;
+        }
+        if (bracketEnd + 1 < authority.size()) {
+            if (authority[bracketEnd + 1] != ':') {
+                return false;
+            }
+            portSpecified = true;
+            port = authority.substr(bracketEnd + 2);
+        }
+    } else {
+        const std::size_t lastColon = authority.rfind(':');
+        if (lastColon == 0) {
+            return false;
+        }
+        if (lastColon != std::string::npos) {
+            const bool hasOnlyOneColon = authority.find(':') == lastColon;
+            if (!hasOnlyOneColon) {
+                return false;
+            }
+            portSpecified = true;
+            port = authority.substr(lastColon + 1);
+        }
+    }
+
+    if (port.empty()) {
+        return !portSpecified;
+    }
+    if (!std::all_of(port.begin(), port.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; })) {
+        return false;
+    }
+    try {
+        const unsigned long portNumber = std::stoul(port);
+        return portNumber >= 1 && portNumber <= 65535;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool containsCaseInsensitiveUrl(const std::vector<IceServerConfig> &servers, const std::string &url) {
+    const std::string target = toLowerCopy(url);
+    return std::any_of(servers.begin(), servers.end(), [&target](const IceServerConfig &server) {
+        return toLowerCopy(server.url) == target;
+    });
 }
 
 bool isPrivateIpv4(std::string_view address) {
@@ -555,10 +701,20 @@ std::string turnRegistryDiagnostic(
             summary << ',';
         }
         first = false;
-        summary << server.url;
+        summary << redactIceUrlUserinfo(server.url);
     }
     if (first) {
         summary << "none";
+    }
+    if (turn.customIceConfigured) {
+        summary << " customIceConfigured=true"
+                << " customIcePolicy=" << customIcePolicyName(resolved.customIcePolicy)
+                << " customIceReplacedTurnRegistry="
+                << (turn.customIceReplacedTurnRegistry ? "true" : "false")
+                << " customStunCount=" << turn.customStunServerCount
+                << " customTurnCount=" << turn.customTurnServerCount
+                << " customTurnConfigSha256="
+                << (turn.customTurnConfigSha256.empty() ? "none" : turn.customTurnConfigSha256);
     }
     return summary.str();
 }
@@ -582,9 +738,19 @@ IceConfigBindingValidation validateIceConfigBinding(
     const TurnRegistryProvenance &turnRegistry) {
     IceConfigBindingValidation validation;
     validation.iceServerCount = servers.size();
+    std::vector<IceServerConfig> registryTurnServers;
+    std::vector<IceServerConfig> customTurnServers;
+    std::size_t stunServerCount = 0;
     for (const auto &server : servers) {
         if (isTurnUrl(server.url)) {
             ++validation.turnServerCount;
+            if (server.custom) {
+                customTurnServers.push_back(server);
+            } else {
+                registryTurnServers.push_back(server);
+            }
+        } else if (isStunUrl(server.url)) {
+            ++stunServerCount;
         }
     }
 
@@ -594,6 +760,65 @@ IceConfigBindingValidation validateIceConfigBinding(
         return validation;
     };
 
+    for (const auto &server : servers) {
+        if (isTurnUrl(server.url)) {
+            if (!isValidTurnUrl(server.url)) {
+                return reject(server.custom ? "custom-ice-invalid-turn-url" : "turn-registry-invalid-turn-url");
+            }
+            if (containsUnicodeControl(server.username) || containsUnicodeControl(server.credential)) {
+                return reject(server.custom ? "custom-ice-invalid-credentials" : "turn-registry-missing-credentials");
+            }
+            if (!server.custom && (server.username.empty() || server.credential.empty())) {
+                return reject("turn-registry-missing-credentials");
+            }
+        } else if (!isStunUrl(server.url) || !hasValidCustomIceUrlShape(server.url)) {
+            return reject("invalid-ice-server-url");
+        }
+    }
+
+    if (!customTurnServers.empty() || turnRegistry.customTurnServerCount > 0 ||
+        !turnRegistry.customTurnConfigSha256.empty()) {
+        if (!turnRegistry.customIceConfigured) {
+            return reject("custom-ice-not-configured");
+        }
+        if (customTurnServers.size() != turnRegistry.customTurnServerCount) {
+            return reject("custom-turn-url-count-mismatch");
+        }
+        if (!customTurnServers.empty()) {
+            if (!isLowercaseSha256(turnRegistry.customTurnConfigSha256)) {
+                return reject("custom-turn-hash-format");
+            }
+            std::string customConsumedSha;
+            try {
+                customConsumedSha = consumedTurnConfigFingerprint(customTurnServers);
+            } catch (...) {
+                return reject("custom-turn-consumed-hash-error");
+            }
+            if (customConsumedSha != turnRegistry.customTurnConfigSha256) {
+                return reject("custom-turn-consumed-hash-mismatch");
+            }
+        } else if (!turnRegistry.customTurnConfigSha256.empty()) {
+            return reject("custom-turn-hash-unexpected");
+        }
+    }
+
+    const bool provenanceFetchMetadataIsEmpty =
+        !turnRegistry.fetchAttempted &&
+        !turnRegistry.fetchSucceeded &&
+        !turnRegistry.configAccepted &&
+        turnRegistry.outcome == TurnRegistryOutcome::NotRequired &&
+        turnRegistry.sourceUrl.empty() &&
+        turnRegistry.transactionId.empty() &&
+        turnRegistry.requestTimestampUnixMs == 0 &&
+        turnRegistry.timeoutMs == 0 &&
+        turnRegistry.httpStatus == 0 &&
+        turnRegistry.responseVersion == 0 &&
+        turnRegistry.responseServerCount == 0 &&
+        turnRegistry.responseUrlCount == 0 &&
+        turnRegistry.rawResponseSha256.empty() &&
+        turnRegistry.canonicalConfigSha256.empty() &&
+        turnRegistry.consumedConfigSha256.empty();
+
     const bool turnMode = mode == IceMode::All || mode == IceMode::Relay;
     if (!turnMode) {
         if (mode == IceMode::HostOnly && !servers.empty()) {
@@ -602,25 +827,30 @@ IceConfigBindingValidation validateIceConfigBinding(
         if (validation.turnServerCount != 0) {
             return reject("turn-servers-not-permitted-for-mode");
         }
-        const bool provenanceIsEmpty =
-            !turnRegistry.fetchAttempted &&
-            !turnRegistry.fetchSucceeded &&
-            !turnRegistry.configAccepted &&
-            turnRegistry.outcome == TurnRegistryOutcome::NotRequired &&
-            turnRegistry.sourceUrl.empty() &&
-            turnRegistry.transactionId.empty() &&
-            turnRegistry.requestTimestampUnixMs == 0 &&
-            turnRegistry.timeoutMs == 0 &&
-            turnRegistry.httpStatus == 0 &&
-            turnRegistry.responseVersion == 0 &&
-            turnRegistry.responseServerCount == 0 &&
-            turnRegistry.responseUrlCount == 0 &&
-            turnRegistry.rawResponseSha256.empty() &&
-            turnRegistry.canonicalConfigSha256.empty() &&
-            turnRegistry.consumedConfigSha256.empty();
-        if (!provenanceIsEmpty) {
+        if (!provenanceFetchMetadataIsEmpty) {
             return reject("turn-registry-not-required");
         }
+        if (mode == IceMode::StunOnly && turnRegistry.customIceConfigured && stunServerCount == 0) {
+            return reject("stun-only-no-stun-servers");
+        }
+        validation.accepted = true;
+        return validation;
+    }
+
+    if (turnRegistry.customIceReplacedTurnRegistry) {
+        if (!turnRegistry.customIceConfigured) {
+            return reject("custom-ice-not-configured");
+        }
+        if (!provenanceFetchMetadataIsEmpty || !registryTurnServers.empty()) {
+            return reject("turn-registry-not-required");
+        }
+        if (mode == IceMode::Relay && customTurnServers.empty()) {
+            return reject("custom-ice-relay-no-turn-servers");
+        }
+        if (servers.empty()) {
+            return reject("custom-ice-no-servers");
+        }
+        validation.consumedConfigSha256 = turnRegistry.customTurnConfigSha256;
         validation.accepted = true;
         return validation;
     }
@@ -650,15 +880,23 @@ IceConfigBindingValidation validateIceConfigBinding(
         turnRegistry.responseUrlCount == 0 &&
         turnRegistry.canonicalConfigSha256.empty() &&
         turnRegistry.consumedConfigSha256.empty();
-    if (validation.turnServerCount == 0 &&
-        mode == IceMode::All &&
-        registryRecordedFailure) {
-        // "All" is the automatic mode: retain its STUN/host path when the optional
-        // registry lookup fails. Relay-only remains fail-closed below.
-        validation.accepted = true;
-        return validation;
+    if (registryTurnServers.empty() && registryRecordedFailure) {
+        if (mode == IceMode::All) {
+            // "All" is the automatic mode: retain its STUN/host (and any verified custom TURN)
+            // path when the optional registry lookup fails.
+            validation.consumedConfigSha256 = turnRegistry.customTurnConfigSha256;
+            validation.accepted = true;
+            return validation;
+        }
+        if (mode == IceMode::Relay && !customTurnServers.empty()) {
+            // Verified user-supplied TURN server(s) keep Relay mode functional when the
+            // public registry is unreachable.
+            validation.consumedConfigSha256 = turnRegistry.customTurnConfigSha256;
+            validation.accepted = true;
+            return validation;
+        }
     }
-    if (validation.turnServerCount == 0) {
+    if (registryTurnServers.empty()) {
         return reject("turn-registry-no-turn-servers");
     }
     if (!turnRegistry.fetchAttempted ||
@@ -682,7 +920,7 @@ IceConfigBindingValidation validateIceConfigBinding(
         turnRegistry.responseServerCount > turnRegistry.responseUrlCount) {
         return reject("turn-registry-count-metadata");
     }
-    if (turnRegistry.responseUrlCount != validation.turnServerCount) {
+    if (turnRegistry.responseUrlCount != registryTurnServers.size()) {
         return reject("turn-registry-url-count-mismatch");
     }
     if (!isLowercaseSha256(turnRegistry.rawResponseSha256) ||
@@ -690,19 +928,8 @@ IceConfigBindingValidation validateIceConfigBinding(
         !isLowercaseSha256(turnRegistry.consumedConfigSha256)) {
         return reject("turn-registry-hash-format");
     }
-    for (const auto &server : servers) {
-        if (!isTurnUrl(server.url)) {
-            continue;
-        }
-        if (!isValidTurnUrl(server.url)) {
-            return reject("turn-registry-invalid-turn-url");
-        }
-        if (server.username.empty() || server.credential.empty()) {
-            return reject("turn-registry-missing-credentials");
-        }
-    }
     try {
-        validation.consumedConfigSha256 = consumedTurnConfigFingerprint(servers);
+        validation.consumedConfigSha256 = consumedTurnConfigFingerprint(registryTurnServers);
     } catch (...) {
         return reject("turn-registry-consumed-hash-error");
     }
@@ -740,6 +967,17 @@ std::string consumedIceConfigDiagnostic(
             << (binding.consumedConfigSha256.empty()
                     ? "none"
                     : binding.consumedConfigSha256);
+    if (turnRegistry.customIceConfigured) {
+        summary << " customIceConfigured=true"
+                << " customIceReplacedTurnRegistry="
+                << (turnRegistry.customIceReplacedTurnRegistry ? "true" : "false")
+                << " customStunCount=" << turnRegistry.customStunServerCount
+                << " customTurnCount=" << turnRegistry.customTurnServerCount
+                << " customTurnConfigSha256="
+                << (turnRegistry.customTurnConfigSha256.empty()
+                        ? "none"
+                        : turnRegistry.customTurnConfigSha256);
+    }
     return summary.str();
 }
 
@@ -757,20 +995,284 @@ std::string iceModeName(IceMode mode) {
     return "all";
 }
 
+std::string customIcePolicyName(CustomIcePolicy policy) {
+    switch (policy) {
+        case CustomIcePolicy::ReplaceStun:
+            return "replace-stun";
+        case CustomIcePolicy::Append:
+            return "append";
+        case CustomIcePolicy::ReplaceAll:
+            return "replace-all";
+    }
+    return "replace-stun";
+}
+
+std::optional<CustomIcePolicy> parseCustomIcePolicy(std::string_view value) {
+    const std::string normalized = toLowerCopy(trimAscii(value));
+    if (normalized == "replace-stun" || normalized == "replace_stun") {
+        return CustomIcePolicy::ReplaceStun;
+    }
+    if (normalized == "append" || normalized == "add") {
+        return CustomIcePolicy::Append;
+    }
+    if (normalized == "replace-all" || normalized == "replace_all" || normalized == "replace") {
+        return CustomIcePolicy::ReplaceAll;
+    }
+    return std::nullopt;
+}
+
+ParsedCustomIceServers parseCustomIceServers(const std::string &config) {
+    ParsedCustomIceServers result;
+    std::istringstream lines(config);
+    std::string rawLine;
+
+    auto splitUpToThree = [](const std::string &value, char delimiter) {
+        std::vector<std::string> parts;
+        const std::size_t first = value.find(delimiter);
+        if (first == std::string::npos) {
+            parts.push_back(value);
+            return parts;
+        }
+        parts.push_back(value.substr(0, first));
+        const std::size_t second = value.find(delimiter, first + 1);
+        if (second == std::string::npos) {
+            parts.push_back(value.substr(first + 1));
+            return parts;
+        }
+        parts.push_back(value.substr(first + 1, second - first - 1));
+        parts.push_back(value.substr(second + 1));
+        return parts;
+    };
+
+    auto parseEntry = [&](std::string_view entryValue) {
+        const std::string entry = trimAscii(entryValue);
+        if (entry.empty() || entry.starts_with("#") || entry.starts_with("//")) {
+            return;
+        }
+
+        IceServerConfig server;
+        server.custom = true;
+        bool validSyntax = true;
+
+        if (entry.find('|') != std::string::npos) {
+            const auto parts = splitUpToThree(entry, '|');
+            server.url = trimAscii(parts[0]);
+            if (parts.size() > 1) {
+                server.username = trimAscii(parts[1]);
+            }
+            if (parts.size() > 2) {
+                server.credential = trimAscii(parts[2]);
+            }
+        } else if (entry.find(',') != std::string::npos) {
+            const auto parts = splitUpToThree(entry, ',');
+            server.url = trimAscii(parts[0]);
+            if (parts.size() > 1) {
+                server.username = trimAscii(parts[1]);
+            }
+            if (parts.size() > 2) {
+                server.credential = trimAscii(parts[2]);
+            }
+        } else {
+            std::istringstream tokenStream(entry);
+            std::string token;
+            std::vector<std::string> tokens;
+            while (tokenStream >> token) {
+                tokens.push_back(std::move(token));
+            }
+            if (!tokens.empty()) {
+                server.url = trimAscii(tokens[0]);
+            }
+            for (std::size_t i = 1; i < tokens.size(); ++i) {
+                const std::string value = trimAscii(tokens[i]);
+                const std::size_t equalsPos = value.find('=');
+                if (equalsPos != std::string::npos) {
+                    const std::string key = toLowerCopy(value.substr(0, equalsPos));
+                    const std::string mapped = value.substr(equalsPos + 1);
+                    if (key == "username" || key == "user") {
+                        server.username = mapped;
+                        continue;
+                    }
+                    if (key == "credential" || key == "password" || key == "pass") {
+                        server.credential = mapped;
+                        continue;
+                    }
+                }
+                if (server.username.empty()) {
+                    server.username = value;
+                } else if (server.credential.empty()) {
+                    server.credential = value;
+                } else {
+                    validSyntax = false;
+                }
+            }
+        }
+
+        server.url = normalizeIceScheme(trimAscii(server.url));
+        server.username = trimAscii(server.username);
+        server.credential = trimAscii(server.credential);
+        server.udp = !startsWithInsensitive(server.url, "turns:") &&
+            !containsInsensitive(server.url, "transport=tcp");
+
+        if (!validSyntax ||
+            !hasValidCustomIceUrlShape(server.url) ||
+            containsUnicodeControl(server.username) ||
+            containsUnicodeControl(server.credential)) {
+            ++result.invalidEntryCount;
+            return;
+        }
+        result.servers.push_back(std::move(server));
+    };
+
+    while (std::getline(lines, rawLine)) {
+        if (!rawLine.empty() && rawLine.back() == '\r') {
+            rawLine.pop_back();
+        }
+        const std::string trimmedLine = trimAscii(rawLine);
+        if (trimmedLine.empty() || trimmedLine.starts_with("#") || trimmedLine.starts_with("//")) {
+            continue;
+        }
+        std::size_t start = 0;
+        while (start <= rawLine.size()) {
+            const std::size_t sep = rawLine.find(';', start);
+            const std::size_t len = sep == std::string::npos ? rawLine.size() - start : sep - start;
+            parseEntry(std::string_view(rawLine).substr(start, len));
+            if (sep == std::string::npos) {
+                break;
+            }
+            start = sep + 1;
+        }
+    }
+
+    return result;
+}
+
+std::string validateCustomIceOptions(IceMode mode, const CustomIceOptions &custom) {
+    if (mode == IceMode::HostOnly) {
+        return {};
+    }
+    const ParsedCustomIceServers parsed = parseCustomIceServers(custom.serversText);
+    if (parsed.invalidEntryCount > 0) {
+        return "Custom ICE Servers contains an invalid entry. Use semicolon-separated stun:, turn:, or turns: URLs "
+               "(for example: stun:stun.chat.bilibili.com:3478; turn:host:3478|user|pass).";
+    }
+    if (parsed.servers.empty()) {
+        return {};
+    }
+    bool hasCustomStun = false;
+    bool hasCustomTurn = false;
+    for (const auto &server : parsed.servers) {
+        if (isStunUrl(server.url)) {
+            hasCustomStun = true;
+        } else if (isTurnUrl(server.url)) {
+            hasCustomTurn = true;
+        }
+    }
+    if (mode == IceMode::Relay && custom.policy == CustomIcePolicy::ReplaceAll && !hasCustomTurn) {
+        return "Relay Only with 'Replace default STUN & TURN' requires at least one turn: or turns: server.";
+    }
+    if (mode == IceMode::StunOnly && custom.policy == CustomIcePolicy::ReplaceAll && !hasCustomStun) {
+        return "Direct STUN with 'Replace default STUN & TURN' requires at least one stun: server.";
+    }
+    return {};
+}
+
+std::string buildViewerStunQueryParameters(const ResolvedIceConfig &resolved, IceMode mode) {
+    if (mode == IceMode::HostOnly || resolved.customStunUrls.empty()) {
+        return {};
+    }
+    if (resolved.customIcePolicy == CustomIcePolicy::Append) {
+        return "&addstun=" + urlEncodeQueryValue(resolved.customStunUrls.front());
+    }
+    std::string query = "&stun=" + urlEncodeQueryValue(resolved.customStunUrls.front());
+    if (resolved.customStunUrls.size() >= 2) {
+        query += "&addstun=" + urlEncodeQueryValue(resolved.customStunUrls[1]);
+    }
+    return query;
+}
+
 ResolvedIceConfig resolveIceConfigWithDependencies(
     IceMode mode,
     int fetchTimeoutMs,
     const IceConfigDependencies &dependencies) {
+    return resolveIceConfigWithDependencies(mode, fetchTimeoutMs, dependencies, {});
+}
+
+ResolvedIceConfig resolveIceConfigWithDependencies(
+    IceMode mode,
+    int fetchTimeoutMs,
+    const IceConfigDependencies &dependencies,
+    const CustomIceOptions &custom) {
     if (!dependencies.fetchTurnRegistry || !dependencies.emitDiagnostic) {
         throw std::invalid_argument("TURN registry dependencies must be provided");
     }
 
     ResolvedIceConfig resolved;
-    if (mode != IceMode::HostOnly) {
-        resolved.servers = defaultStunServers();
+    if (mode == IceMode::HostOnly) {
+        resolved.turn.outcome = TurnRegistryOutcome::NotRequired;
+        dependencies.emitDiagnostic(turnRegistryDiagnostic(mode, resolved));
+        return resolved;
     }
 
-    if (mode == IceMode::HostOnly || mode == IceMode::StunOnly) {
+    const ParsedCustomIceServers parsedCustom = parseCustomIceServers(custom.serversText);
+    if (parsedCustom.invalidEntryCount > 0) {
+        throw std::invalid_argument("Custom ICE server configuration contains an invalid entry");
+    }
+
+    std::vector<IceServerConfig> customStunServers;
+    std::vector<IceServerConfig> customTurnServers;
+    for (const auto &server : parsedCustom.servers) {
+        if (isStunUrl(server.url)) {
+            if (!containsCaseInsensitiveUrl(customStunServers, server.url)) {
+                customStunServers.push_back(server);
+            }
+        } else if (isTurnUrl(server.url)) {
+            customTurnServers.push_back(server);
+        }
+    }
+
+    const bool hasCustomServers = !customStunServers.empty() || !customTurnServers.empty();
+    if (!hasCustomServers) {
+        resolved.servers = defaultStunServers();
+    } else {
+        resolved.usedCustomIceServers = true;
+        resolved.customIcePolicy = custom.policy;
+        resolved.turn.customIceConfigured = true;
+        resolved.turn.customStunServerCount = customStunServers.size();
+
+        for (const auto &stun : customStunServers) {
+            resolved.servers.push_back(stun);
+            resolved.customStunUrls.push_back(stun.url);
+        }
+
+        const bool includeDefaultStun =
+            custom.policy == CustomIcePolicy::Append ||
+            (custom.policy == CustomIcePolicy::ReplaceStun && customStunServers.empty());
+        if (includeDefaultStun) {
+            for (const auto &defaultStun : defaultStunServers()) {
+                if (!containsCaseInsensitiveUrl(resolved.servers, defaultStun.url)) {
+                    resolved.servers.push_back(defaultStun);
+                }
+            }
+        }
+    }
+
+    if (mode == IceMode::StunOnly) {
+        resolved.turn.outcome = TurnRegistryOutcome::NotRequired;
+        dependencies.emitDiagnostic(turnRegistryDiagnostic(mode, resolved));
+        return resolved;
+    }
+
+    if (hasCustomServers && !customTurnServers.empty()) {
+        resolved.turn.customTurnServerCount = customTurnServers.size();
+        resolved.turn.customTurnConfigSha256 = consumedTurnConfigFingerprint(customTurnServers);
+        resolved.servers.insert(
+            resolved.servers.end(),
+            customTurnServers.begin(),
+            customTurnServers.end());
+    }
+
+    if (hasCustomServers && custom.policy == CustomIcePolicy::ReplaceAll) {
+        resolved.turn.customIceReplacedTurnRegistry = true;
         resolved.turn.outcome = TurnRegistryOutcome::NotRequired;
         dependencies.emitDiagnostic(turnRegistryDiagnostic(mode, resolved));
         return resolved;
@@ -843,6 +1345,13 @@ ResolvedIceConfig resolveIceConfigWithDependencies(
 }
 
 ResolvedIceConfig resolveIceConfig(IceMode mode, int fetchTimeoutMs) {
+    return resolveIceConfig(mode, {}, fetchTimeoutMs);
+}
+
+ResolvedIceConfig resolveIceConfig(
+    IceMode mode,
+    const CustomIceOptions &custom,
+    int fetchTimeoutMs) {
     IceConfigDependencies dependencies;
     dependencies.fetchTurnRegistry = [](const TurnRegistryRequest &request) {
         return fetchTurnRegistryHttp(request);
@@ -850,7 +1359,7 @@ ResolvedIceConfig resolveIceConfig(IceMode mode, int fetchTimeoutMs) {
     dependencies.emitDiagnostic = [](std::string_view diagnostic) {
         spdlog::info("{}", diagnostic);
     };
-    return resolveIceConfigWithDependencies(mode, fetchTimeoutMs, dependencies);
+    return resolveIceConfigWithDependencies(mode, fetchTimeoutMs, dependencies, custom);
 }
 
 bool candidateLooksRelay(const std::string &candidate) {

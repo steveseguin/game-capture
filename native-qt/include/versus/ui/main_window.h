@@ -58,6 +58,7 @@ class MainWindow : public QMainWindow {
     QJsonObject controlUi(const QJsonObject &action);
     static ParsedStreamTarget parseStreamTargetInput(const QString &input);
     static versus::webrtc::IceMode iceModeFromUiValue(const QString &value);
+    static versus::webrtc::CustomIcePolicy customIcePolicyFromUiValue(const QString &value);
 
   public slots:
     void updateStats(const StreamStats &stats);
@@ -119,6 +120,7 @@ class MainWindow : public QMainWindow {
     bool browserAlphaEffectiveForSelectedCodec() const;
     void syncCodecUiState();
     void syncRoomModeLqUiState();
+    void syncCustomIceUiState();
     void updateAlphaBackgroundColorButton();
     void chooseAlphaBackgroundColor();
     void refreshFfmpegStatus();
@@ -185,6 +187,9 @@ class MainWindow : public QMainWindow {
     QCheckBox *videoPacingCheck_ = nullptr;
     QLabel *roomModeLqAvailabilityLabel_ = nullptr;
     QComboBox *iceModeSelect_ = nullptr;
+    QWidget *customIceField_ = nullptr;
+    QLineEdit *customIceServersInput_ = nullptr;
+    QComboBox *customIcePolicySelect_ = nullptr;
     QCheckBox *remoteControlCheck_ = nullptr;
     QLineEdit *remoteControlTokenInput_ = nullptr;
     QPushButton *remoteControlTokenRevealButton_ = nullptr;

@@ -233,6 +233,8 @@ int main(int argc, char *argv[]) {
     versus::app::AudioSourceMode audioSourceMode = versus::app::AudioSourceMode::SelectedWindow;
     std::string audioSourceArg = "selected-window";
     versus::webrtc::IceMode iceMode = versus::webrtc::IceMode::All;
+    versus::webrtc::CustomIceOptions customIce;
+    bool customIcePolicySpecified = false;
     int width = 0;
     int height = 0;
     int fps = 0;
@@ -358,6 +360,19 @@ int main(int argc, char *argv[]) {
             } else if (normalized == "stun" || normalized == "stun-only" || normalized == "stun_only") {
                 iceMode = versus::webrtc::IceMode::StunOnly;
             }
+        } else if (arg.find("--ice-servers=") == 0) {
+            customIce.serversText = arg.substr(14);
+        } else if (arg.find("--ice-servers-policy=") == 0) {
+            const auto parsedPolicy = versus::webrtc::parseCustomIcePolicy(arg.substr(21));
+            if (!parsedPolicy) {
+                spdlog::error("--ice-servers-policy must be replace-stun|append|replace-all");
+                return 2;
+            }
+            customIce.policy = *parsedPolicy;
+            customIcePolicySpecified = true;
+        } else if (arg == "--replace-default-ice-servers") {
+            customIce.policy = versus::webrtc::CustomIcePolicy::ReplaceAll;
+            customIcePolicySpecified = true;
         } else if (arg.find("--window=") == 0) {
             windowFilterArg = arg.substr(9);
         } else if (arg.find("--source=") == 0) {
@@ -1125,15 +1140,30 @@ int main(int argc, char *argv[]) {
     }
     core.setMicrophoneDeviceId(microphoneDeviceId, microphoneMap);
 
+    if (!customIce.serversText.empty() || customIcePolicySpecified) {
+        if (outputConfig.protocol != versus::output::Protocol::VdoNinja) {
+            spdlog::warn("[Main] --ice-servers applies to VDO.Ninja output only and will be ignored for {}",
+                         versus::output::protocolName(outputConfig.protocol));
+        } else {
+            const std::string customIceError =
+                versus::webrtc::validateCustomIceOptions(iceMode, customIce);
+            if (!customIceError.empty()) {
+                spdlog::error("{}", customIceError);
+                return 2;
+            }
+        }
+    }
+
     if (headless) {
         // Headless mode - auto-configure and start streaming
+        const auto parsedCustomIce = versus::webrtc::parseCustomIceServers(customIce.serversText);
         if (freshFrames && outputConfig.protocol == versus::output::Protocol::Chunkcast && outputConfig.audioOnly) {
             spdlog::warn("--fresh-frames applies only to video and is ignored with --chunkcast-audio-only");
         }
         if (outputConfig.protocol == versus::output::Protocol::Chunkcast) {
             spdlog::info("[Headless] Starting Chunkcast source={} audioOnly={} audioSource={} includeMicrophone={}",
                          videoSourceArg, outputConfig.audioOnly, audioSourceArg, includeMicrophone);
-        } else spdlog::info("[Headless] Auto-starting streamId={} room={} password={} server={} durationMs={} maxViewers={} remoteControl={} roomModeLq={} iceMode={} source={} camera={} spoutSender={} audioSource={} includeMicrophone={} microphoneDevice={}",
+        } else spdlog::info("[Headless] Auto-starting streamId={} room={} password={} server={} durationMs={} maxViewers={} remoteControl={} roomModeLq={} iceMode={} customIceServers={} customIcePolicy={} source={} camera={} spoutSender={} audioSource={} includeMicrophone={} microphoneDevice={}",
                      streamId,
                      room.empty() ? "(none)" : room,
                      passwordLogValue(password),
@@ -1143,6 +1173,8 @@ int main(int argc, char *argv[]) {
                      remoteControlEnabled,
                      roomModeLqEnabled,
                      versus::webrtc::iceModeName(iceMode),
+                     parsedCustomIce.servers.size(),
+                     versus::webrtc::customIcePolicyName(customIce.policy),
                      videoSourceArg,
                      cameraFilterArg.empty() ? "(auto)" : cameraFilterArg,
                      spoutSenderArg.empty() ? "(auto)" : spoutSenderArg,
@@ -1181,9 +1213,11 @@ int main(int argc, char *argv[]) {
         options.videoFec = videoFec && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.videoPacing = videoPacing && outputConfig.protocol == versus::output::Protocol::VdoNinja;
         options.iceMode = iceMode;
+        options.customIce = customIce;
         if (testStream || outputConfig.protocol != versus::output::Protocol::VdoNinja) {
             options.streamId.clear(); options.room.clear(); options.password.clear();
             options.remoteControlEnabled = false; options.remoteControlToken.clear(); options.roomModeLqEnabled = false;
+            options.customIce = {};
         }
         QTimer outputHealthTimer;
         bool announcedLink = false;
