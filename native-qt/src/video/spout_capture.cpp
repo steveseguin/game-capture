@@ -5,7 +5,6 @@
 
 #include <algorithm>
 #include <array>
-#include <bit>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -18,7 +17,9 @@
 
 #ifdef _WIN32
 #ifdef VERSUS_USE_SPOUT
+#include <SpoutDX.h>
 #include <SpoutLibrary.h>
+#include <d3d11.h>
 #endif
 #endif
 
@@ -27,54 +28,6 @@ namespace versus::video {
 namespace {
 
 #if defined(_WIN32) && defined(VERSUS_USE_SPOUT)
-// Without a sender counter, two free-running clocks can repeatedly race
-// the same texture update. A sparse sample is only a scheduling hint. It
-// never decides whether to publish, reconnect or reuse a frame.
-class SpoutReadTiming {
-  public:
-    bool adjust(const uint8_t *pixels, unsigned width, unsigned height, int fps) {
-        if (cooldown_ > 0) {
-            --cooldown_;
-            return false;
-        }
-        bool changed = false;
-        // Stagger the grid so that narrow moving edges and horizontal
-        // stripes aren't always between the same sample rows or columns.
-        size_t i = 0;
-        for (unsigned y = 0; y < 16; ++y) {
-            for (unsigned x = 0; x < 32; ++x) {
-                const size_t sy = (32 * y + (11 * x) % 32) * height / 512;
-                const size_t sx = (16 * x + (7 * y) % 16) * width / 512;
-                uint32_t sample;
-                std::memcpy(&sample, pixels + 4 * (sy * width + sx), 4);
-                changed |= sample != previous_[i];
-                previous_[i++] = sample;
-            }
-        }
-
-        // Require a second repeat amid motion. Static content and
-        // steady half-rate sources stay below the threshold. Shift once per
-        // second, then start a fresh observation window.
-        history_ = static_cast<uint16_t>((history_ << 1) | (changed ? 1 : 0));
-        if (observed_ < 16) {
-            ++observed_;
-            return false;
-        }
-        if ((history_ & 3) != 2) return false;
-        const int changes = std::popcount(history_);
-        if (changes < 10 || changes > 14) return false;
-        observed_ = 0;
-        cooldown_ = fps;
-        return true;
-    }
-
-  private:
-    std::array<uint32_t, 32 * 16> previous_{};
-    uint16_t history_ = 0;
-    int observed_ = 0;
-    int cooldown_ = 0;
-};
-
 bool parseSpoutDuplicateSuffix(
     const std::string &name,
     const std::string &baseName,
@@ -120,6 +73,95 @@ WindowInfo makeSenderInfo(SPOUTLIBRARY *spout, const char *name) {
     info.executableName = "Spout2 sender";
     info.processId = 0;
     return info;
+}
+
+bool isSupportedSpoutFormat(DXGI_FORMAT format) {
+    switch (format) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        case DXGI_FORMAT_R10G10B10A2_UNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+void releaseSpoutTexture(ID3D11Texture2D *&texture) {
+    if (texture) {
+        texture->Release();
+        texture = nullptr;
+    }
+}
+
+// Readback on the sender's adapter avoids the OpenGL/Direct3D interop
+// restriction that fails when the receiver's OpenGL context is on another GPU.
+ID3D11Texture2D *createSpoutStagingTexture(
+    ID3D11Device *device,
+    unsigned int width,
+    unsigned int height,
+    DXGI_FORMAT format) {
+    if (!device || width == 0 || height == 0) {
+        return nullptr;
+    }
+
+    D3D11_TEXTURE2D_DESC description{};
+    description.Width = width;
+    description.Height = height;
+    description.MipLevels = 1;
+    description.ArraySize = 1;
+    description.Format = format;
+    description.SampleDesc.Count = 1;
+    description.Usage = D3D11_USAGE_STAGING;
+    description.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+
+    ID3D11Texture2D *texture = nullptr;
+    const HRESULT hr = device->CreateTexture2D(&description, nullptr, &texture);
+    if (FAILED(hr)) {
+        spdlog::warn("[SpoutCapture] Could not create DirectX staging texture hr=0x{:08X}",
+                     static_cast<unsigned>(hr));
+        return nullptr;
+    }
+    return texture;
+}
+
+void convertSpoutScanline(
+    const uint8_t *source,
+    uint8_t *destination,
+    unsigned int width,
+    DXGI_FORMAT format) {
+    switch (format) {
+        case DXGI_FORMAT_B8G8R8A8_UNORM:
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+            std::memcpy(destination, source, static_cast<size_t>(width) * 4);
+            break;
+        case DXGI_FORMAT_R8G8B8A8_UNORM:
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+            for (unsigned int x = 0; x < width; ++x) {
+                destination[0] = source[2];
+                destination[1] = source[1];
+                destination[2] = source[0];
+                destination[3] = source[3];
+                source += 4;
+                destination += 4;
+            }
+            break;
+        case DXGI_FORMAT_R10G10B10A2_UNORM: {
+            const auto *pixels = reinterpret_cast<const uint32_t *>(source);
+            for (unsigned int x = 0; x < width; ++x) {
+                const uint32_t pixel = pixels[x];
+                destination[0] = static_cast<uint8_t>(((pixel >> 20) & 0x3FFu) * 255u / 1023u);
+                destination[1] = static_cast<uint8_t>(((pixel >> 10) & 0x3FFu) * 255u / 1023u);
+                destination[2] = static_cast<uint8_t>((pixel & 0x3FFu) * 255u / 1023u);
+                destination[3] = static_cast<uint8_t>(((pixel >> 30) & 0x3u) * 255u / 3u);
+                destination += 4;
+            }
+            break;
+        }
+        default:
+            break;
+    }
 }
 #endif
 
@@ -223,14 +265,17 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
 
     capturing_.store(true, std::memory_order_release);
     impl_->captureThread = std::thread([this, premultiplied]() {
-        SPOUTLIBRARY *receiver = GetSpout();
+        spoutDX receiver;
         bool initSucceeded = false;
-        if (!receiver) {
-            spdlog::warn("[SpoutCapture] GetSpout failed on capture thread");
-        } else if (!receiver->CreateOpenGL(nullptr)) {
-            spdlog::warn("[SpoutCapture] CreateOpenGL failed");
+        if (!receiver.OpenDirectX11() ||
+            !receiver.GetDX11Device() ||
+            !receiver.GetDX11Context()) {
+            spdlog::warn("[SpoutCapture] Could not create the DirectX 11 receiver device");
         } else {
-            receiver->SetReceiverName(impl_->activeSenderName.c_str());
+            // The sender may run on another adapter on hybrid-GPU systems.
+            // SpoutDX re-creates its device on the sender's adapter when needed.
+            receiver.SetAdapterAuto(true);
+            receiver.SetReceiverName(impl_->activeSenderName.c_str());
             initSucceeded = true;
         }
 
@@ -242,9 +287,7 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
         impl_->initCV.notify_one();
 
         if (!initSucceeded) {
-            if (receiver) {
-                receiver->Release();
-            }
+            receiver.CloseDirectX11();
             capturing_.store(false, std::memory_order_release);
             return;
         }
@@ -255,6 +298,10 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                      impl_->senderHeight,
                      impl_->senderFormat);
 
+        SPOUTLIBRARY *probe = GetSpout();
+        ID3D11Texture2D *stagingTexture = nullptr;
+        DXGI_FORMAT stagingFormat = DXGI_FORMAT_UNKNOWN;
+
         int receiveFailureCount = 0;
         int previousFps = 0;
         long lastSenderFrame = -1;
@@ -262,22 +309,6 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
         auto nextSenderInfoPoll = nextCaptureDue;
         auto lastFreshFrame = nextCaptureDue;
         detail::FrameWaiter frameWaiter;
-        // Direct readback holds the sender texture. Budget by pixel rate
-        // (1080p120, 1440p60 or 4K30), then defer to actual read times.
-        const bool canBuffer = receiver->GetBufferMode();
-        const auto directReadFits = [&](int fps) {
-            const uint64_t pixels = uint64_t(impl_->senderWidth) * impl_->senderHeight;
-            return pixels <= 3840u * 2160u && pixels * fps <= 1920u * 1080u * 120u;
-        };
-        const bool forceCpu = receiver->GetCPUmode();
-        bool cpuShare = false;
-        bool textureReady = false;
-        bool firstRead = true;
-        unsigned slowReads = 0;
-        std::chrono::steady_clock::time_point retryDirectAt{};
-        auto retryDelay = std::chrono::seconds(1);
-        std::deque<std::chrono::steady_clock::time_point> bufferedReads;
-        SpoutReadTiming readTiming;
         const std::string requestedSenderName = impl_->activeSenderName;
         struct SenderMetadata {
             std::string name;
@@ -285,32 +316,33 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             unsigned int height = 0;
             DWORD format = 0;
         };
-        // The opened D3D texture is authoritative for pixel storage. Compare
-        // polls only to advertised metadata: e.g. DX9 formats can be reported
-        // as different DXGI formats after opening the shared texture.
         SenderMetadata advertised{impl_->activeSenderName, impl_->senderWidth,
                                   impl_->senderHeight, impl_->senderFormat};
         auto getSenderMetadata = [&](const std::string &name, SenderMetadata &metadata) {
-            unsigned int width = 0;
-            unsigned int height = 0;
-            HANDLE shareHandle = nullptr;
-            DWORD format = 0;
-            if (name.empty() ||
-                !receiver->GetSenderInfo(name.c_str(), width, height, shareHandle, format) ||
-                width == 0 ||
-                height == 0) {
+            unsigned int senderWidth = 0;
+            unsigned int senderHeight = 0;
+            HANDLE senderShareHandle = nullptr;
+            DWORD senderFormat = 0;
+            if (!probe ||
+                name.empty() ||
+                !probe->GetSenderInfo(name.c_str(), senderWidth, senderHeight, senderShareHandle, senderFormat) ||
+                senderWidth == 0 ||
+                senderHeight == 0) {
                 return false;
             }
 
             metadata.name = name;
-            metadata.width = width;
-            metadata.height = height;
-            metadata.format = format;
+            metadata.width = senderWidth;
+            metadata.height = senderHeight;
+            metadata.format = senderFormat;
             return true;
         };
         auto findReconnectTarget = [&](SenderMetadata &metadata) {
+            if (!probe) {
+                return false;
+            }
             // GetSenderCount cleans orphaned Spout sender names before we query.
-            receiver->GetSenderCount();
+            probe->GetSenderCount();
 
             if (impl_->activeSenderName != requestedSenderName &&
                 getSenderMetadata(impl_->activeSenderName, metadata)) {
@@ -320,12 +352,12 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 return true;
             }
 
-            const int count = std::max(0, receiver->GetSenderCount());
+            const int count = std::max(0, probe->GetSenderCount());
             SenderMetadata bestMatch;
             int bestSuffix = -1;
             for (int i = 0; i < count; ++i) {
                 char name[256]{};
-                if (!receiver->GetSender(i, name, static_cast<int>(sizeof(name)))) {
+                if (!probe->GetSender(i, name, static_cast<int>(sizeof(name)))) {
                     continue;
                 }
                 int suffix = 0;
@@ -357,14 +389,15 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 return false;
             }
 
-            textureReady = false;
-            receiver->ReleaseReceiver();
-            receiver->SetReceiverName(metadata.name.c_str());
+            receiver.ReleaseReceiver();
+            receiver.SetReceiverName(metadata.name.c_str());
             advertised = metadata;
             impl_->activeSenderName = metadata.name;
             impl_->senderWidth = metadata.width;
             impl_->senderHeight = metadata.height;
             impl_->senderFormat = metadata.format;
+            releaseSpoutTexture(stagingTexture);
+            stagingFormat = DXGI_FORMAT_UNKNOWN;
             spdlog::info("[SpoutCapture] {} sender='{}' {}x{} format={}",
                          reason,
                          impl_->activeSenderName,
@@ -384,7 +417,6 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 nextCaptureDue = std::chrono::steady_clock::now();
                 lastFreshFrame = nextCaptureDue;
                 previousFps = targetFps;
-                readTiming = {};
             }
             frameWaiter.waitUntil(nextCaptureDue);
             if (!capturing_.load(std::memory_order_acquire)) break;
@@ -404,36 +436,16 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 continue;
             }
 
-            if (textureReady && canBuffer && !cpuShare) {
-                // Prime even a buffered session with a real image. A counted
-                // sender may pause indefinitely after its first picture.
-                const bool buffer = !firstRead && (!directReadFits(targetFps) ||
-                    std::chrono::steady_clock::now() < retryDirectAt);
-                if (buffer != receiver->GetBufferMode()) {
-                    receiver->SetBufferMode(buffer);
-                    bufferedReads.clear();
-                    slowReads = 0;
-                    readTiming = {};
-                    spdlog::info("[SpoutCapture] Using {} texture readback", buffer ? "buffered" : "direct");
-                }
-            }
             const auto readStart = std::chrono::steady_clock::now();
-            // A null destination is supported for discovery. Only allow
-            // writes after acknowledging the current texture's dimensions.
-            const bool received = receiver->ReceiveImage(
-                textureReady ? impl_->pixelBuffer.data() : nullptr, GL_BGRA, false);
-            // IsUpdated is meaningful even on failure: CreateInterop can
-            // fail after the SDK resized its texture for CPU fallback.
-            if (receiver->IsUpdated()) {
-                cpuShare = forceCpu || (!receiver->IsGLDXready() && receiver->GetAutoShare());
-                textureReady = false;
-                impl_->activeSenderName = receiver->GetSenderName()
-                    ? receiver->GetSenderName()
-                    : impl_->activeSenderName;
-                getSenderMetadata(impl_->activeSenderName, advertised);
-                impl_->senderWidth = receiver->GetSenderWidth();
-                impl_->senderHeight = receiver->GetSenderHeight();
-                impl_->senderFormat = receiver->GetSenderFormat();
+            const bool received = receiver.ReceiveTexture(&stagingTexture);
+            if (receiver.IsUpdated()) {
+                const char *updatedName = receiver.GetSenderName();
+                if (updatedName && *updatedName) {
+                    impl_->activeSenderName = updatedName;
+                }
+                impl_->senderWidth = receiver.GetSenderWidth();
+                impl_->senderHeight = receiver.GetSenderHeight();
+                impl_->senderFormat = static_cast<DWORD>(receiver.GetSenderFormat());
                 if (impl_->senderWidth == 0 || impl_->senderHeight == 0) {
                     std::this_thread::sleep_for(frameInterval);
                     continue;
@@ -442,27 +454,42 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                     static_cast<size_t>(impl_->senderWidth) *
                         static_cast<size_t>(impl_->senderHeight) * 4,
                     0);
+                releaseSpoutTexture(stagingTexture);
+                stagingFormat = static_cast<DXGI_FORMAT>(impl_->senderFormat);
+                if (isSupportedSpoutFormat(stagingFormat)) {
+                    stagingTexture = createSpoutStagingTexture(
+                        receiver.GetDX11Device(),
+                        impl_->senderWidth,
+                        impl_->senderHeight,
+                        stagingFormat);
+                } else {
+                    spdlog::warn("[SpoutCapture] Unsupported Spout texture format {}",
+                                 impl_->senderFormat);
+                }
+                SenderMetadata probed;
+                if (getSenderMetadata(impl_->activeSenderName, probed)) {
+                    advertised = std::move(probed);
+                } else {
+                    advertised = {impl_->activeSenderName, impl_->senderWidth,
+                                  impl_->senderHeight, impl_->senderFormat};
+                }
                 spdlog::info("[SpoutCapture] Sender updated sender='{}' {}x{} format={}",
                              impl_->activeSenderName,
                              impl_->senderWidth,
                              impl_->senderHeight,
                              impl_->senderFormat);
-                textureReady = received || cpuShare;
-                if (cpuShare) spdlog::info("[SpoutCapture] Using DX11 staging readback");
-                firstRead = true;
-                retryDirectAt = {};
-                retryDelay = std::chrono::seconds(1);
-                bufferedReads.clear();
-                slowReads = 0;
+                receiveFailureCount = 0;
                 lastSenderFrame = -1;
-                readTiming = {};
-                nextCaptureDue = std::chrono::steady_clock::now();
+                // A newly registered Spout sender publishes its shared texture
+                // before writing the first picture. Give that write one frame
+                // before reading so a zero-filled surface is not published as
+                // the first frame.
+                nextCaptureDue = std::chrono::steady_clock::now() + frameInterval;
                 lastFreshFrame = nextCaptureDue;
                 continue;
             }
 
-            if (!received || !textureReady || !receiver->GetSenderWidth() || !receiver->GetSenderHeight()) {
-                textureReady = false;
+            if (!received || !stagingTexture) {
                 receiveFailureCount++;
                 if (receiveFailureCount >= reconnectThreshold) {
                     reconnectToActiveSender("Reconnected", true);
@@ -475,9 +502,9 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
             }
             receiveFailureCount = 0;
 
-            const long senderFrame = receiver->GetSenderFrame();
+            const long senderFrame = receiver.GetSenderFrame();
             if (senderFrame > 0 && senderFrame == lastSenderFrame) {
-                // ReceiveImage reports connection success even when no new
+                // ReceiveTexture reports connection success even when no new
                 // sender frame was copied. Retry promptly instead of stamping
                 // old pixels as fresh and sleeping another whole frame period.
                 const auto paused = std::chrono::steady_clock::now() - lastFreshFrame;
@@ -491,59 +518,47 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                 continue;
             }
             if (senderFrame <= 0 && lastSenderFrame != senderFrame) {
-                readTiming = {};
-                spdlog::debug("[SpoutCapture] No frame counter, buffered={}", receiver->GetBufferMode());
+                spdlog::debug("[SpoutCapture] No frame counter, DirectX 11 staging readback");
             }
             lastSenderFrame = senderFrame;
             lastFreshFrame = std::chrono::steady_clock::now();
-            firstRead = false;
-            auto pictureTime = readStart;
-            if (cpuShare || receiver->GetBufferMode()) {
-                // DX11 staging alternates two textures. OpenGL maps the
-                // next PBO in its configurable ring.
-                // Count only new reads. Ignore unfilled (or pre-switch) slots
-                // and timestamp the pixels returned, even with irregular input.
-                bufferedReads.push_back(readStart);
-                const size_t buffers = cpuShare ? 2u : static_cast<size_t>(std::clamp(receiver->GetBuffers(), 1, 4));
-                if (bufferedReads.size() < buffers) {
-                    nextCaptureDue = std::max(nextCaptureDue + capturePeriod, lastFreshFrame);
-                    continue;
-                }
-                pictureTime = bufferedReads.front();
-                bufferedReads.pop_front();
-            } else if (canBuffer) {
-                // A blocked texture can hold the sender as well. Switch on
-                // the first multi-frame stall, but recheck a transient startup
-                // stall quickly before backing off on a persistently slow GPU.
-                if (lastFreshFrame - readStart > capturePeriod * 2) slowReads = 6;
-                else if (lastFreshFrame - readStart > capturePeriod / 3) slowReads += 2;
-                else if (slowReads) --slowReads;
-                if (slowReads >= 6) {
-                    // Recover from transient stalls, but back off on devices
-                    // that cannot sustain direct reads at this resolution.
-                    if (lastFreshFrame - retryDirectAt > std::chrono::minutes(1))
-                        retryDelay = std::chrono::seconds(1);
-                    retryDirectAt = lastFreshFrame + retryDelay;
-                    retryDelay = std::min(retryDelay * 2, std::chrono::seconds(60));
-                }
+
+            ID3D11DeviceContext *context = receiver.GetDX11Context();
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            const HRESULT mapResult = context
+                ? context->Map(stagingTexture, 0, D3D11_MAP_READ, 0, &mapped)
+                : E_FAIL;
+            if (FAILED(mapResult)) {
+                spdlog::warn("[SpoutCapture] Could not map DirectX staging texture hr=0x{:08X}",
+                             static_cast<unsigned>(mapResult));
+                std::this_thread::sleep_for(frameInterval);
+                continue;
             }
 
-            if (senderFrame <= 0 && !cpuShare && directReadFits(targetFps) && !receiver->GetBufferMode() &&
-                readTiming.adjust(impl_->pixelBuffer.data(), impl_->senderWidth, impl_->senderHeight, targetFps)) {
-                nextCaptureDue += std::min(capturePeriod / 8, std::chrono::nanoseconds(2000000));
-                spdlog::debug("[SpoutCapture] Adjusted capture phase after repeated texture reads");
+            const unsigned int frameWidth = impl_->senderWidth;
+            const unsigned int frameHeight = impl_->senderHeight;
+            const auto *source = static_cast<const uint8_t *>(mapped.pData);
+            uint8_t *destination = impl_->pixelBuffer.data();
+            if (source && destination && mapped.RowPitch > 0) {
+                for (unsigned int y = 0; y < frameHeight; ++y) {
+                    convertSpoutScanline(
+                        source + static_cast<size_t>(y) * mapped.RowPitch,
+                        destination + static_cast<size_t>(y) * frameWidth * 4,
+                        frameWidth,
+                        stagingFormat);
+                }
             }
+            context->Unmap(stagingTexture, 0);
 
             CapturedFrame frame;
-            frame.width = static_cast<int>(impl_->senderWidth);
-            frame.height = static_cast<int>(impl_->senderHeight);
+            frame.width = static_cast<int>(frameWidth);
+            frame.height = static_cast<int>(frameHeight);
             frame.stride = frame.width * 4;
-            // A GPU readback stall is processing time, not a newer picture.
+            // GPU readback stalls are processing time, not a newer picture.
             frame.timestamp = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                pictureTime.time_since_epoch()).count() / 100;
+                readStart.time_since_epoch()).count() / 100;
             frame.format = CapturedFrame::Format::BGRA;
-            // The SDK may leave its buffer unchanged. Keep that raw image
-            // intact, including when the published copy is unpremultiplied.
+            // Keep the raw image intact, including when the published copy is unpremultiplied.
             frame.data = impl_->readbackCache.take(impl_->pixelBuffer.size());
             frame.data = impl_->pixelBuffer;
             if (premultiplied) detail::unpremultiplyBgra(frame.data.data(), frame.data.size());
@@ -559,9 +574,10 @@ bool SpoutCapture::startCapture(const std::string &senderName, int, int, int fps
                                       std::chrono::steady_clock::now());
         }
 
-        receiver->ReleaseReceiver();
-        receiver->CloseOpenGL();
-        receiver->Release();
+        releaseSpoutTexture(stagingTexture);
+        if (probe) probe->Release();
+        receiver.ReleaseReceiver();
+        receiver.CloseDirectX11();
         spdlog::info("[SpoutCapture] Stopped");
     });
 

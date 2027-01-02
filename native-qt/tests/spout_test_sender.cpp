@@ -186,6 +186,7 @@ int main(int argc, char **argv) {
     int resizeAfterMs = 0;
     int resizeWidth = 0;
     int resizeHeight = 0;
+    int senderFormat = 0;
     std::string pattern = "animated";
     std::string epochFile;
     std::string frameTracePath;
@@ -209,6 +210,8 @@ int main(int argc, char **argv) {
             resizeWidth = parseIntArg(arg.substr(15), resizeWidth);
         } else if (arg.rfind("--resize-height=", 0) == 0) {
             resizeHeight = parseIntArg(arg.substr(16), resizeHeight);
+        } else if (arg.rfind("--format=", 0) == 0) {
+            senderFormat = std::max(0, parseIntArg(arg.substr(9), senderFormat));
         } else if (arg.rfind("--pattern=", 0) == 0) {
             pattern = lowerCopy(arg.substr(10));
         } else if (arg.rfind("--epoch-file=", 0) == 0) {
@@ -252,6 +255,9 @@ int main(int argc, char **argv) {
         return 3;
     }
 
+    if (senderFormat > 0) {
+        sender->SetSenderFormat(static_cast<DWORD>(senderFormat));
+    }
     sender->SetSenderName(name.c_str());
     std::vector<uint8_t> pixels(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
     bool redrawStaticPattern = true;

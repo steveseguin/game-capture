@@ -159,6 +159,7 @@ class TestSpoutCapture : public QObject {
     void testExternalFfmpegStallRestartsOnceAndDropsPreRestartIdentity();
     void testReadbackReuseFollowsLastReader();
     void testReceivesBgraAlphaFrames();
+    void testReceivesRgbaSenderFrames();
     void testSlowSenderDoesNotProduceFalseFreshFrames();
     void testMovingAlphaGeometryPreserved();
     void testContinuesAfterSenderResize();
@@ -663,6 +664,61 @@ void TestSpoutCapture::testReceivesBgraAlphaFrames() {
 
     QVERIFY(hasTransparent);
     QVERIFY(hasOpaque);
+
+    capture.stopCapture();
+    sender.stop();
+}
+
+void TestSpoutCapture::testReceivesRgbaSenderFrames() {
+    const std::string senderName =
+        "GameCaptureSpoutRgbaGate-" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    SenderProcess sender(senderName, {"--format=28"});
+    if (!sender.start()) {
+        const QByteArray message =
+            QByteArray("Spout RGBA sender process could not start: ") + sender.output();
+        QSKIP(message.constData());
+    }
+
+    versus::video::SpoutCapture capture;
+    QTRY_VERIFY_WITH_TIMEOUT(hasSender(capture, senderName), 3000);
+
+    std::atomic<int> frameCount{0};
+    std::mutex frameMutex;
+    versus::video::CapturedFrame firstFrame;
+    capture.setFrameCallback([&](const versus::video::CapturedFrame &frame) {
+        {
+            std::lock_guard<std::mutex> lock(frameMutex);
+            if (frameCount.load(std::memory_order_relaxed) == 0) firstFrame = frame;
+        }
+        frameCount.fetch_add(1, std::memory_order_relaxed);
+    });
+
+    QVERIFY(capture.startCapture(senderName, kWidth, kHeight, kFps));
+    QTRY_VERIFY_WITH_TIMEOUT(frameCount.load(std::memory_order_relaxed) >= 2, 5000);
+
+    versus::video::CapturedFrame frame;
+    {
+        std::lock_guard<std::mutex> lock(frameMutex);
+        frame = firstFrame;
+    }
+    QCOMPARE(frame.width, kWidth);
+    QCOMPARE(frame.height, kHeight);
+    QCOMPARE(frame.stride, kWidth * 4);
+    QCOMPARE(frame.data.size(), static_cast<size_t>(kWidth) * kHeight * 4);
+
+    bool hasBox = false;
+    bool hasRing = false;
+    for (size_t i = 0; i + 3 < frame.data.size(); i += 4) {
+        hasBox = hasBox ||
+            (frame.data[i] == 255 && frame.data[i + 1] == 90 &&
+             frame.data[i + 2] == 40 && frame.data[i + 3] == 255);
+        hasRing = hasRing ||
+            (frame.data[i] == 80 && frame.data[i + 1] == 220 &&
+             frame.data[i + 2] == 255 && frame.data[i + 3] == 128);
+    }
+    QVERIFY2(hasBox, "RGBA sender box color was not converted to BGRA");
+    QVERIFY2(hasRing, "RGBA sender alpha/ring color was not preserved");
 
     capture.stopCapture();
     sender.stop();

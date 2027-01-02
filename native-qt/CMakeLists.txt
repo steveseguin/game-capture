@@ -193,7 +193,7 @@ endif()
 
 if(WIN32 AND VERSUS_USE_SPOUT)
     set(SPOUT_BUILD_LIBRARY ON CACHE BOOL "" FORCE)
-    set(SPOUT_BUILD_SPOUTDX OFF CACHE BOOL "" FORCE)
+    set(SPOUT_BUILD_SPOUTDX ON CACHE BOOL "" FORCE)
     set(SPOUT_BUILD_CMT OFF CACHE BOOL "" FORCE)
     set(SPOUT_NO_GLOBAL_WARNING ON CACHE BOOL "" FORCE)
     set(SKIP_INSTALL_ALL ON CACHE BOOL "" FORCE)
@@ -204,18 +204,18 @@ if(WIN32 AND VERSUS_USE_SPOUT)
     )
     FetchContent_MakeAvailable(spout2)
     if(MSVC)
-        foreach(SPOUT_TARGET Spout_static SpoutLibrary_static Spout SpoutLibrary)
+        foreach(SPOUT_TARGET Spout_static SpoutLibrary_static Spout SpoutLibrary
+                SpoutDX_static SpoutDX SpoutDX9_static SpoutDX9 SpoutDX12_static SpoutDX12)
             if(TARGET ${SPOUT_TARGET})
                 target_compile_options(${SPOUT_TARGET} PRIVATE /UWIN32_LEAN_AND_MEAN)
             endif()
         endforeach()
     endif()
-    if(TARGET Spout)
-        set_target_properties(Spout PROPERTIES EXCLUDE_FROM_ALL TRUE)
-    endif()
-    if(TARGET SpoutLibrary)
-        set_target_properties(SpoutLibrary PROPERTIES EXCLUDE_FROM_ALL TRUE)
-    endif()
+    foreach(SPOUT_TARGET Spout SpoutLibrary SpoutDX SpoutDX9_static SpoutDX9 SpoutDX12_static SpoutDX12)
+        if(TARGET ${SPOUT_TARGET})
+            set_target_properties(${SPOUT_TARGET} PROPERTIES EXCLUDE_FROM_ALL TRUE)
+        endif()
+    endforeach()
 endif()
 
 # These files retain their Windows implementations and non-Windows stubs until
@@ -351,9 +351,11 @@ target_include_directories(game-capture PRIVATE
     ${libdatachannel_SOURCE_DIR}/deps/json/include
 )
 
-if(WIN32 AND VERSUS_USE_SPOUT AND TARGET SpoutLibrary_static)
-    target_link_libraries(game-capture PRIVATE SpoutLibrary_static)
-    target_include_directories(game-capture PRIVATE ${spout2_SOURCE_DIR}/SPOUTSDK/SpoutLibrary)
+if(WIN32 AND VERSUS_USE_SPOUT AND TARGET SpoutDX_static AND TARGET SpoutLibrary_static)
+    target_link_libraries(game-capture PRIVATE SpoutDX_static SpoutLibrary_static)
+    target_include_directories(game-capture PRIVATE
+        ${spout2_SOURCE_DIR}/SPOUTSDK/SpoutDirectX/SpoutDX
+        ${spout2_SOURCE_DIR}/SPOUTSDK/SpoutLibrary)
     target_compile_definitions(game-capture PRIVATE VERSUS_USE_SPOUT)
 endif()
 
@@ -508,9 +510,11 @@ if(VERSUS_BUILD_TESTS)
         ${opus_SOURCE_DIR}/include
         ${libdatachannel_SOURCE_DIR}/deps/json/include
     )
-    if(WIN32 AND VERSUS_USE_SPOUT AND TARGET SpoutLibrary_static)
-        target_link_libraries(versus-lib PUBLIC SpoutLibrary_static)
-        target_include_directories(versus-lib PUBLIC ${spout2_SOURCE_DIR}/SPOUTSDK/SpoutLibrary)
+    if(WIN32 AND VERSUS_USE_SPOUT AND TARGET SpoutDX_static AND TARGET SpoutLibrary_static)
+        target_link_libraries(versus-lib PUBLIC SpoutDX_static SpoutLibrary_static)
+        target_include_directories(versus-lib PUBLIC
+            ${spout2_SOURCE_DIR}/SPOUTSDK/SpoutDirectX/SpoutDX
+            ${spout2_SOURCE_DIR}/SPOUTSDK/SpoutLibrary)
         target_compile_definitions(versus-lib PUBLIC VERSUS_USE_SPOUT)
     endif()
     if(WIN32)
