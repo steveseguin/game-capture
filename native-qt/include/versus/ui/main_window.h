@@ -47,6 +47,8 @@ class MainWindow : public QMainWindow {
         QString password;
         QString label;
         QString groups;
+        QString passwordCheck;
+        QString error;
         bool valid = false;
         bool isUrl = false;
     };
@@ -168,6 +170,7 @@ class MainWindow : public QMainWindow {
     QLineEdit *labelInput_ = nullptr;
     QLineEdit *groupsInput_ = nullptr;
     QString invitationStreamId_;
+    QString invitationPasswordCheck_;
     QComboBox *sourceModeSelect_ = nullptr;
 #ifdef __APPLE__
     QComboBox *syphonAlphaSelect_ = nullptr;

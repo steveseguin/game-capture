@@ -2420,8 +2420,19 @@ void TestMainWindow::testParseStreamTargetInput() {
     }
 
     {
-        const auto parsed = versus::ui::MainWindow::parseStreamTargetInput("https://vdo.ninja/?room=no-stream");
-        QVERIFY(!parsed.valid);
+        const auto parsed = versus::ui::MainWindow::parseStreamTargetInput(
+            "https://vdo.ninja/?room=Team&group=game&view&screenshare&label=Alex+Screen&hash=a123");
+        QVERIFY(parsed.valid && parsed.isUrl && parsed.streamId.isEmpty());
+        QCOMPARE(parsed.room, QString("Team"));
+        QCOMPARE(parsed.label, QString("Alex Screen"));
+        QCOMPARE(parsed.groups, QString("game"));
+        QCOMPARE(parsed.passwordCheck, QString("a123"));
+        for (const auto query : {"room=", "view", "room=r&scene=main", "director=r&push=Alex",
+                                 "room=r&view=Alex&scene=0", "room=r&group=voice&miconly&novideo"}) {
+            const auto rejected = versus::ui::MainWindow::parseStreamTargetInput(
+                QString("https://vdo.ninja/?") + query);
+            QVERIFY(!rejected.valid && rejected.isUrl);
+        }
     }
 }
 
@@ -2475,6 +2486,24 @@ void TestMainWindow::testInvitationReplacesDestination() {
     QCOMPARE(Access::buildStartOptionsFromUi(*window_).groups, std::string("game,team2"));
     target->setText("https://vdo.ninja/?push=Alex&group=game&room=TeamOne&password=secret");
     target->setText("https://vdo.ninja/?room=TeamTwo&password=other");
+    const auto generated = Access::buildStartOptionsFromUi(*window_).streamId;
+    QVERIFY(!generated.empty() && generated != "Alex");
+    target->editingFinished();
+    QCOMPARE(target->text().toStdString(), generated);
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+    options = Access::buildStartOptionsFromUi(*window_);
+    QCOMPARE(options.streamId, generated);
+    QCOMPARE(options.room, std::string("TeamTwo"));
+    QCOMPARE(options.password, std::string("other"));
+    QVERIFY(options.groups.empty() && options.label.empty());
+    target = window_->findChild<QLineEdit *>("streamIdInput");
+    target->setText("https://vdo.ninja/?room=TeamTwo&view&screenshare&group=game");
+    options = Access::buildStartOptionsFromUi(*window_);
+    QVERIFY(!options.streamId.empty() && options.streamId != generated);
+    QVERIFY(options.password.empty());
+    QCOMPARE(options.groups, std::string("game"));
+    target->setText("https://vdo.ninja/?room=TeamTwo&password=other&scene=main");
     delete window_;
     window_ = new versus::ui::MainWindow(nullptr);
     options = Access::buildStartOptionsFromUi(*window_);

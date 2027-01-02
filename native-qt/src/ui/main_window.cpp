@@ -76,6 +76,7 @@
 #include <QStringList>
 #include <QUrlQuery>
 #include <QUrl>
+#include <QUuid>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QtConcurrent/QtConcurrentRun>
@@ -731,6 +732,10 @@ static QString normalizedGroups(const QString &input) {
     return groups.join(',');
 }
 
+static QString passwordHint(const QString &check) {
+    return check.isEmpty() ? "Password (leave blank for default, 'false' to disable)" : "Enter the room password";
+}
+
 MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString &input) {
     ParsedStreamTarget parsed;
     const QString trimmed = input.trimmed();
@@ -756,6 +761,10 @@ MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString 
     // Match the browser's URLSearchParams: raw '+' means a space, while
     // percent-encoded values must be decoded exactly once before signaling.
     QUrlQuery query(url.query(QUrl::FullyEncoded).replace('+', QStringLiteral("%20")));
+    if (query.hasQueryItem("director") || query.hasQueryItem("scene")) {
+        parsed.error = "This link is for the director or OBS. Paste your guest or Game Capture link.";
+        return parsed;
+    }
     parsed.streamId = query.queryItemValue("push", QUrl::FullyDecoded).trimmed();
     if (parsed.streamId.isEmpty()) {
         parsed.streamId = query.queryItemValue("view", QUrl::FullyDecoded).trimmed();
@@ -763,9 +772,25 @@ MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString 
     if (parsed.streamId.isEmpty()) {
         parsed.streamId = query.queryItemValue("streamid", QUrl::FullyDecoded).trimmed();
     }
-    if (parsed.streamId.isEmpty()) return parsed;
     parsed.room = query.queryItemValue("room", QUrl::FullyDecoded).trimmed();
-    parsed.password = query.queryItemValue("password", QUrl::FullyDecoded).trimmed();
+    if (parsed.streamId.isEmpty()) {
+        if (parsed.room.isEmpty()) return parsed;
+        if (query.hasQueryItem("miconly") || query.hasQueryItem("novideo")) {
+            parsed.error = "This is a voice link. Paste your game or screen link.";
+            parsed.room.clear();
+            return parsed;
+        }
+    }
+    for (const auto key : {"password", "pass", "pw", "p"}) {
+        parsed.password = query.queryItemValue(key, QUrl::FullyDecoded).trimmed();
+        if (!parsed.password.isEmpty()) break;
+    }
+    if (parsed.password.isEmpty() && (query.hasQueryItem("nopassword") || query.hasQueryItem("nopass") ||
+        query.hasQueryItem("nopw") || query.hasQueryItem("p0"))) parsed.password = "false";
+    for (const auto key : {"hash", "crc", "check"}) {
+        parsed.passwordCheck = query.queryItemValue(key, QUrl::FullyDecoded).trimmed();
+        if (!parsed.passwordCheck.isEmpty()) break;
+    }
     parsed.label = query.queryItemValue("label", QUrl::FullyDecoded);
     if (parsed.label.isEmpty()) parsed.label = query.queryItemValue("l", QUrl::FullyDecoded);
     parsed.label = parsed.label.replace('_', ' ').trimmed();
@@ -782,10 +807,16 @@ void MainWindow::syncInvitationFields() {
     // fields. Plain IDs keep manual settings unless leaving an invitation.
     if (!target.isUrl && (invitationStreamId_.isEmpty() || invitationStreamId_ == target.streamId)) return;
     invitationStreamId_ = target.isUrl ? target.streamId : QString();
+    // Browser room invites often have only &view (no ID). Allocate once on
+    // import, never while building options or saving unrelated settings.
+    if (target.isUrl && target.valid && invitationStreamId_.isEmpty())
+        invitationStreamId_ = "GC_" + QUuid::createUuid().toString(QUuid::Id128).left(16);
+    invitationPasswordCheck_ = target.passwordCheck;
     const QSignalBlocker room(roomInput_), password(passwordInput_), label(labelInput_), groups(groupsInput_);
     roomInput_->setText(target.room);
     if (passwordRevealButton_) passwordRevealButton_->setChecked(false);
     passwordInput_->setText(target.password);
+    passwordInput_->setPlaceholderText(passwordHint(invitationPasswordCheck_));
     labelInput_->setText(target.label);
     groupsInput_->setText(target.groups);
     syncCodecUiState();
@@ -793,7 +824,7 @@ void MainWindow::syncInvitationFields() {
 
 void MainWindow::finishInvitation() {
     const auto target = parseStreamTargetInput(streamIdInput_->text());
-    if (target.isUrl && target.valid) streamIdInput_->setText(target.streamId);
+    if (target.isUrl && target.valid) streamIdInput_->setText(invitationStreamId_);
 }
 
 MainWindow::MainWindow(versus::app::VersusApp *core, QWidget *parent)
@@ -1147,6 +1178,8 @@ void MainWindow::loadPersistedSettings() {
     }
     groupsInput_->setText(settings.value("stream/groups").toString());
     invitationStreamId_ = settings.value("stream/invitationId").toString();
+    invitationPasswordCheck_ = settings.value("stream/invitationPasswordCheck").toString();
+    passwordInput_->setPlaceholderText(passwordHint(invitationPasswordCheck_));
     if (advancedToggle_) {
         advancedToggle_->setChecked(settings.value("ui/advancedVisible", false).toBool());
     }
@@ -1375,11 +1408,15 @@ void MainWindow::savePersistedSettings() {
     for (int i = 0; i < 4; ++i) settings.setValue(QString("capture/crop%1").arg(i), cropMargins_[i]->value());
 #endif
     settings.setValue("window/geometry", saveGeometry());
-    settings.setValue("stream/target", parseStreamTargetInput(streamIdInput_->text()).streamId);
+    settings.setValue("stream/target", invitationStreamId_.isEmpty()
+        ? parseStreamTargetInput(streamIdInput_->text()).streamId : invitationStreamId_);
     settings.setValue("stream/invitationId", invitationStreamId_);
+    settings.setValue("stream/invitationPasswordCheck", invitationPasswordCheck_);
     settings.setValue("stream/groups", groupsInput_->text());
     settings.setValue("stream/room", roomInput_ ? roomInput_->text().trimmed() : QString());
-    settings.setValue("stream/password", passwordInput_ ? passwordInput_->text() : QString());
+    // A host who shared only a password check did not include the password
+    // in the invitation. Keep the guest's answer for this session only.
+    settings.setValue("stream/password", invitationPasswordCheck_.isEmpty() ? passwordInput_->text() : QString());
     settings.setValue("stream/label", labelInput_ ? labelInput_->text() : QString());
     settings.setValue("stream/maxViewers", viewerLimitSpin_ ? viewerLimitSpin_->value() : 10);
     settings.setValue("stream/roomModeLqEnabled", roomModeLqPreference_);
@@ -1590,6 +1627,8 @@ void MainWindow::connectSettingSignals() {
         savePersistedSettings();
         if (!isLive_) resetOperatorHealthUi();
     };
+    connect(streamIdInput_, &QLineEdit::textChanged, this, [this, edited] { edited(streamIdInput_); });
+    connect(passwordInput_, &QLineEdit::textChanged, this, [this, edited] { edited(passwordInput_); });
 #ifdef __linux__
     connect(globalShortcutsCheck_, &QCheckBox::toggled, this, saveNow);
     connect(showCursorCheck_, &QCheckBox::toggled, this, saveNow);
@@ -2211,13 +2250,13 @@ void MainWindow::setupUI() {
     streamIdInput_ = new QLineEdit(this);
     streamIdInput_->setObjectName("streamIdInput");
     streamIdInput_->setAccessibleName("Stream ID or VDO.Ninja URL");
-    streamIdInput_->setPlaceholderText("Stream ID or VDO.Ninja URL (push/view)");
+    streamIdInput_->setPlaceholderText("Paste a guest link or enter a stream ID");
     basicForm->addRow("Stream / URL", streamIdInput_);
 
     passwordInput_ = new QLineEdit(this);
     passwordInput_->setObjectName("passwordInput");
     passwordInput_->setAccessibleName("Stream password");
-    passwordInput_->setPlaceholderText("Password (leave blank for default, 'false' to disable)");
+    passwordInput_->setPlaceholderText(passwordHint({}));
     if (auto *passwordRow = wrapSensitiveLineEdit(passwordInput_, &passwordRevealButton_, "password", this)) {
         if (passwordRevealButton_) {
             passwordRevealButton_->setObjectName("passwordRevealButton");
@@ -2228,7 +2267,7 @@ void MainWindow::setupUI() {
     }
     vdoTargetLayout->addLayout(basicForm);
 
-    auto *urlHint = new QLabel("Paste your invitation link to fill in the stream settings.", this);
+    auto *urlHint = new QLabel("Need a viewer link? Click Copy Link after going live.", this);
     urlHint->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
     urlHint->setWordWrap(true);
     vdoTargetLayout->addWidget(urlHint);
@@ -3959,7 +3998,7 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     versus::app::StartOptions options;
     options.output = outputConfigFromUi();
     if (options.output.protocol == output::Protocol::Chunkcast) options.server.clear();
-    options.streamId = parsedTarget.streamId.toStdString();
+    options.streamId = (parsedTarget.isUrl ? invitationStreamId_ : parsedTarget.streamId).toStdString();
     options.room = roomInput_->text().trimmed().toStdString();
     options.password = passwordInput_->text().trimmed().toStdString();
     options.label = labelInput_ ? labelInput_->text().toStdString() : std::string();
@@ -4516,8 +4555,19 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
         const QString streamTargetRaw = (externalOutput || localTest) ? QString() : streamIdInput_->text().trimmed();
         const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);
         if (!streamTargetRaw.isEmpty() && !parsedTarget.valid) {
-            updateStatus("Invalid stream target URL", "error");
+            showInputError(streamIdInput_, parsedTarget.error.isEmpty()
+                ? "Paste a guest link with a room or stream ID." : parsedTarget.error);
             return;
+        }
+        if (!externalOutput && !localTest && !invitationPasswordCheck_.isEmpty()) {
+            const auto password = passwordInput_->text().trimmed();
+            const auto encoded = QUrl::toPercentEncoding(password, "!~*'()");
+            const auto check = QCryptographicHash::hash(encoded + "vdo.ninja", QCryptographicHash::Sha256).toHex().left(6);
+            if (password.isEmpty() || !check.startsWith(invitationPasswordCheck_.toLatin1())) {
+                showInputError(passwordInput_, password.isEmpty() ? "Enter the room password from your host."
+                    : "The password doesn't match this invitation. Check it with your host.");
+                return;
+            }
         }
 
         if (localTest && (pcmAudio || config.enableAlpha || config.packedAlpha)) {
@@ -5087,7 +5137,7 @@ void MainWindow::refreshAudioCaptureWarning() {
 #endif
 
 void MainWindow::showInputError(QWidget *field, const QString &message) {
-    advancedToggle_->setChecked(true);
+    if (field != streamIdInput_ && field != passwordInput_) advancedToggle_->setChecked(true);
     field->setFocus();
     updateStatus(message, "error");
     invalidField_ = field;
