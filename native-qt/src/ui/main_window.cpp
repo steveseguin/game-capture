@@ -2026,7 +2026,7 @@ void MainWindow::setupUI() {
     previewLabel_->setObjectName("selectedPreview");
     previewLabel_->setAccessibleName("Selected source preview");
     previewLabel_->setAlignment(Qt::AlignCenter);
-    previewLabel_->setMinimumHeight(150);
+    previewLabel_->setMinimumHeight(220);
     previewLabel_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Preferred);
     previewLabel_->setStyleSheet("background-color: #0a141e; border: 1px solid #263443; border-radius: 6px;");
     previewLayout->addWidget(previewLabel_);
@@ -5142,11 +5142,7 @@ void MainWindow::onStatsTimer() {
             microphoneAudioLevelLabel_,
             showAdditionalMicLevel ? core_->getAdditionalAudioLevelRms() : 0.0f,
             showAdditionalMicLevel ? core_->getAdditionalAudioPeak() : 0.0f);
-        if (sourceModeSelect_ && sourceModeSelect_->currentData().toString() == "spout") {
-            refreshSelectedWindowPreview();
-        } else {
-            refreshPublisherPreview();
-        }
+        refreshPublisherPreview();
     } else {
         resetOperatorHealthUi();
     }
@@ -6641,7 +6637,8 @@ void MainWindow::refreshPublisherPreview() {
 #endif
     const auto sourceMode = sourceModeSelect_->currentData().toString();
     const bool camera = sourceMode == QStringLiteral("camera");
-    if (!camera
+    const bool spout = sourceMode == QStringLiteral("spout");
+    if (!camera && !spout
 #ifdef __linux__
         && sourceMode != QStringLiteral("window")
 #endif
@@ -6658,7 +6655,9 @@ void MainWindow::refreshPublisherPreview() {
     const auto frame = core_->getPublisherPreviewFrame();
     if (!frame || frame->data.empty() || frame->width <= 0 || frame->height <= 0) {
         previewLabel_->setPixmap(QPixmap());
-        previewLabel_->setText(camera ? "Waiting for live camera preview..." : "Waiting for live window preview...");
+        previewLabel_->setText(camera ? "Waiting for live camera preview..."
+                                      : spout ? "Waiting for live Spout2 preview..."
+                                              : "Waiting for live window preview...");
         return;
     }
 
@@ -6690,7 +6689,8 @@ void MainWindow::refreshPublisherPreview() {
     if (image.isNull()) {
         previewLabel_->setPixmap(QPixmap());
         previewLabel_->setText(camera ? "Live camera preview is unavailable for this pixel format"
-                                      : "Live window preview is unavailable for this pixel format");
+                                      : spout ? "Live Spout2 preview is unavailable for this pixel format"
+                                              : "Live window preview is unavailable for this pixel format");
         return;
     }
 
