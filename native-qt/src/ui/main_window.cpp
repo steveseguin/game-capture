@@ -372,6 +372,13 @@ versus::webrtc::IceMode MainWindow::iceModeFromUiValue(const QString &value) {
     return versus::webrtc::IceMode::All;
 }
 
+versus::webrtc::CustomIcePolicy MainWindow::customIcePolicyFromUiValue(const QString &value) {
+    if (const auto parsed = versus::webrtc::parseCustomIcePolicy(value.toStdString())) {
+        return *parsed;
+    }
+    return versus::webrtc::CustomIcePolicy::ReplaceStun;
+}
+
 versus::app::AudioSourceMode audioSourceModeFromUiValue(const QString &value) {
     if (value == "default-output") {
         return versus::app::AudioSourceMode::DefaultOutput;
@@ -1171,6 +1178,13 @@ void MainWindow::loadPersistedSettings() {
         "[UI] ICE setting loaded source={} active={}",
         storedIceModeStatus.toStdString(),
         iceModeSelect_ ? iceModeSelect_->currentData().toString().toStdString() : "all");
+    if (customIceServersInput_) {
+        customIceServersInput_->setText(settings.value("network/customIceServers").toString());
+    }
+    const QString storedCustomIcePolicy =
+        settings.value("network/customIcePolicy", "replace-stun").toString();
+    restoreComboByData(customIcePolicySelect_, storedCustomIcePolicy);
+    syncCustomIceUiState();
     restoreComboByData(encoderSelect_, settings.value("video/encoderMode", "auto"));
     restoreComboByData(codecSelect_, settings.value("video/codec", "h264"));
     preferredSpoutSender_ = settings.value("video/spoutSender").toString();
@@ -1357,6 +1371,11 @@ void MainWindow::savePersistedSettings() {
     settings.setValue("video/ffmpegPath", ffmpegPathInput_ ? ffmpegPathInput_->text().trimmed() : QString());
     settings.setValue("video/ffmpegOptions", ffmpegOptionsInput_ ? ffmpegOptionsInput_->text() : QString());
     settings.setValue("network/iceMode", iceModeSelect_ ? iceModeSelect_->currentData().toString() : QString("all"));
+    settings.setValue("network/customIceServers",
+                      customIceServersInput_ ? customIceServersInput_->text().trimmed() : QString());
+    settings.setValue("network/customIcePolicy",
+                      customIcePolicySelect_ ? customIcePolicySelect_->currentData().toString()
+                                             : QString("replace-stun"));
     settings.setValue("audio/source", audioSourceSelect_ ? audioSourceSelect_->currentData().toString() : QString("selected-window"));
     settings.setValue("audio/windowSource", preferredWindowAudioSource_);
 #ifdef __linux__
@@ -1599,7 +1618,24 @@ void MainWindow::connectSettingSignals() {
         });
     }
     if (iceModeSelect_) {
-        connect(iceModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, saveNow);
+        connect(iceModeSelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, edited, saveNow]() {
+            edited(customIceServersInput_);
+            syncCustomIceUiState();
+            saveNow();
+        });
+    }
+    if (customIceServersInput_) {
+        connect(customIceServersInput_, &QLineEdit::textChanged, this, [this, edited, saveNow]() {
+            edited(customIceServersInput_);
+            syncCustomIceUiState();
+            saveNow();
+        });
+    }
+    if (customIcePolicySelect_) {
+        connect(customIcePolicySelect_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this, edited, saveNow]() {
+            edited(customIceServersInput_);
+            saveNow();
+        });
     }
     if (audioSourceSelect_) {
         connect(
@@ -2350,6 +2386,44 @@ void MainWindow::setupUI() {
         "Auto allows host, STUN/direct, and TURN relay candidates. ICE selects the working path automatically.");
     installComboWheelGuard(iceModeSelect_);
     advancedForm->addRow("ICE Mode", iceModeSelect_);
+
+    customIceField_ = new QWidget(this);
+    customIceField_->setObjectName("customIceField");
+    auto *customIceLayout = new QVBoxLayout(customIceField_);
+    customIceLayout->setContentsMargins(0, 0, 0, 0);
+    customIceLayout->setSpacing(4);
+
+    customIceServersInput_ = new QLineEdit(customIceField_);
+    customIceServersInput_->setObjectName("customIceServersInput");
+    customIceServersInput_->setAccessibleName("Custom ICE servers");
+    customIceServersInput_->setPlaceholderText(
+        "Optional: stun:stun.chat.bilibili.com:3478; turn:host:3478|user|pass");
+    customIceServersInput_->setToolTip(
+        "Optional semicolon-separated STUN/TURN entries (same format as VDO.Ninja OBS plugin).\n"
+        "Examples:\n"
+        "  stun:stun.chat.bilibili.com:3478\n"
+        "  turn:turn.example.com:3478|user|pass\n"
+        "  turns:turn.example.com:5349|user|pass\n"
+        "Custom STUN server(s) are also added to the generated VDO.Ninja View URL (&stun= or &addstun=). "
+        "TURN credentials are never added to View URLs or logs.");
+    customIceLayout->addWidget(customIceServersInput_);
+
+    customIcePolicySelect_ = new QComboBox(customIceField_);
+    customIcePolicySelect_->setObjectName("customIcePolicySelect");
+    customIcePolicySelect_->setAccessibleName("Custom ICE server policy");
+    customIcePolicySelect_->addItem("Replace default STUN (keep TURN fallback)", QVariant("replace-stun"));
+    customIcePolicySelect_->addItem("Append to defaults", QVariant("append"));
+    customIcePolicySelect_->addItem("Replace default STUN & TURN", QVariant("replace-all"));
+    customIcePolicySelect_->setToolTip(
+        "Choose how Custom ICE Servers combine with built-in STUN (Google/Cloudflare) and turnservers.vdo.ninja:\n"
+        "- Replace default STUN: use your STUN server(s) instead of Google/Cloudflare while keeping VDO.Ninja TURN fallback.\n"
+        "- Append to defaults: keep built-in STUN and VDO.Ninja TURN alongside your custom servers.\n"
+        "- Replace default STUN & TURN: use only your custom servers and skip turnservers.vdo.ninja (for self-hosted Coturn).");
+    installComboWheelGuard(customIcePolicySelect_);
+    customIceLayout->addWidget(customIcePolicySelect_);
+
+    advancedForm->addRow("Custom ICE Servers", customIceField_);
+    syncCustomIceUiState();
 
     audioSourceSelect_ = new QComboBox(this);
     audioSourceSelect_->setObjectName("audioSourceSelect");
@@ -3838,6 +3912,12 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
     options.videoPacing = options.output.protocol == output::Protocol::VdoNinja && videoPacingCheck_->isChecked();
     options.iceMode = iceModeFromUiValue(
         iceModeSelect_ ? iceModeSelect_->currentData().toString() : QString("all"));
+    options.customIce.serversText = customIceServersInput_
+        ? customIceServersInput_->text().trimmed().toStdString()
+        : std::string();
+    options.customIce.policy = customIcePolicyFromUiValue(
+        customIcePolicySelect_ ? customIcePolicySelect_->currentData().toString()
+                               : QString("replace-stun"));
     options.remoteControlEnabled = remoteControlCheck_ ? remoteControlCheck_->isChecked() : false;
     options.remoteControlToken = remoteControlTokenInput_
         ? remoteControlTokenInput_->text().trimmed().toStdString()
@@ -3846,6 +3926,7 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
         options.room.clear(); options.streamId.clear(); options.password.clear();
         options.remoteControlEnabled = false; options.remoteControlToken.clear();
         options.roomModeLqEnabled = false;
+        options.customIce = {};
     }
     return options;
 }
@@ -4402,6 +4483,14 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
             else
                 updateStatus(QString::fromStdString(outputError), "error");
             return;
+        }
+        if (!externalOutput && !localTest) {
+            const std::string customIceError =
+                webrtc::validateCustomIceOptions(options.iceMode, options.customIce);
+            if (!customIceError.empty()) {
+                showInputError(customIceServersInput_, QString::fromStdString(customIceError));
+                return;
+            }
         }
 
         if (compare) {
@@ -5280,6 +5369,7 @@ void MainWindow::updateOutputControls() {
         codecSupportsAlphaWorkflow(codecFromUiValue(codecSelect_->currentData().toString())));
 #endif
     setFormRowVisible(advancedForm_, iceModeSelect_, vdo || whip);
+    setFormRowVisible(advancedForm_, customIceField_, vdo);
     iceModeSelect_->setToolTip(whip
         ? "WHIP uses the ICE servers advertised by its endpoint. Relay Only requires an advertised TURN server."
         : "Auto allows host, STUN/direct, and TURN relay candidates. ICE selects the working path automatically.");
@@ -5577,6 +5667,19 @@ void MainWindow::syncRoomModeLqUiState() {
 
     if (roomModeLqAvailabilityLabel_) {
         roomModeLqAvailabilityLabel_->setVisible(!available);
+    }
+}
+
+void MainWindow::syncCustomIceUiState() {
+    const bool hostOnly = iceModeSelect_ &&
+        iceModeSelect_->currentData().toString() == QStringLiteral("host-only");
+    const bool hasText = customIceServersInput_ &&
+        !customIceServersInput_->text().trimmed().isEmpty();
+    if (customIceServersInput_) {
+        customIceServersInput_->setEnabled(configControlsEnabled_ && !hostOnly);
+    }
+    if (customIcePolicySelect_) {
+        customIcePolicySelect_->setEnabled(configControlsEnabled_ && !hostOnly && hasText);
     }
 }
 
@@ -6238,6 +6341,7 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     if (iceModeSelect_) {
         iceModeSelect_->setEnabled(enabled);
     }
+    syncCustomIceUiState();
     if (audioSourceSelect_) {
         audioSourceSelect_->setEnabled(enabled && platform::capabilities().audioCapture);
 #ifdef __linux__

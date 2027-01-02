@@ -1673,9 +1673,20 @@ bool VersusApp::goLive(const StartOptions &options) {
         spdlog::info("[Output] Starting {}", options.testStream ? "local decoder" : output::destinationLabel(options.output));
         return true;
     }
+    const std::string customIceValidationError =
+        webrtc::validateCustomIceOptions(options.iceMode, options.customIce);
+    if (!customIceValidationError.empty()) {
+        spdlog::error("[App] Invalid custom ICE configuration mode={} reason={}",
+                      webrtc::iceModeName(options.iceMode),
+                      customIceValidationError);
+        emitRuntimeEvent(customIceValidationError, true);
+        stopLive();
+        return false;
+    }
+
     webrtc::ResolvedIceConfig resolvedIce;
     try {
-        resolvedIce = webrtc::resolveIceConfig(options.iceMode);
+        resolvedIce = webrtc::resolveIceConfig(options.iceMode, options.customIce);
     } catch (const std::exception &error) {
         spdlog::error("[App] ICE configuration resolution failed: {}", error.what());
         emitRuntimeEvent("ICE server configuration could not be resolved; streaming was not started.", true);
@@ -1697,7 +1708,9 @@ bool VersusApp::goLive(const StartOptions &options) {
                       webrtc::iceModeName(options.iceMode),
                       iceBinding.failureReason);
         emitRuntimeEvent(
-            "The authoritative TURN configuration was unavailable or invalid; streaming was not started.",
+            resolvedIce.turn.customIceReplacedTurnRegistry
+                ? "Custom ICE server configuration is incomplete for the selected ICE Mode; streaming was not started."
+                : "The authoritative TURN configuration was unavailable or invalid; streaming was not started.",
             true);
         stopLive();
         return false;
@@ -1706,11 +1719,18 @@ bool VersusApp::goLive(const StartOptions &options) {
                            options.iceMode,
                            iceBinding,
                            resolvedIce.turn));
+    const std::string viewerIceQuery =
+        webrtc::buildViewerStunQueryParameters(resolvedIce, options.iceMode);
     {
         std::lock_guard<std::mutex> lock(iceConfigMutex_);
         iceMode_ = options.iceMode;
         resolvedIceServers_ = resolvedIce.servers;
         resolvedTurnRegistry_ = resolvedIce.turn;
+        resolvedViewerIceQuery_ = viewerIceQuery;
+        resolvedCustomIcePolicy_ = resolvedIce.customIcePolicy;
+        resolvedCustomIceConfigured_ = resolvedIce.usedCustomIceServers;
+        resolvedCustomStunCount_ = resolvedIce.turn.customStunServerCount;
+        resolvedCustomTurnCount_ = resolvedIce.turn.customTurnServerCount;
     }
 
     clearPeerSessions();
@@ -1861,13 +1881,23 @@ void VersusApp::stopLive() {
         signaling_.disconnect();
     }
     clearPeerSessions();
+    {
+        std::lock_guard<std::mutex> lock(iceConfigMutex_);
+        resolvedViewerIceQuery_.clear();
+        resolvedCustomIceConfigured_ = false;
+        resolvedCustomStunCount_ = 0;
+        resolvedCustomTurnCount_ = 0;
+    }
     transitionRoomQualityLifecycle(nullptr, {});
 }
 
 std::string VersusApp::getShareLink() const {
     if (auto external = externalOutput_.load()) return external->status().watchUrl;
-    std::lock_guard<std::mutex> lock(signalingOpsMutex_);
-    std::string url = signaling_.getViewUrl();
+    std::string url;
+    {
+        std::lock_guard<std::mutex> lock(signalingOpsMutex_);
+        url = signaling_.getViewUrl();
+    }
     if (!url.empty()) {
         // Browser viewers otherwise default to mono. ab is the receiver's
         // bitrate ceiling, allowing the full encoder range and live overrides;
@@ -1878,6 +1908,14 @@ std::string VersusApp::getShareLink() const {
                 ? "&stereo=4&ab=510" : "&stereo=1&ab=510";
         if (pcmAudio_.load(std::memory_order_relaxed)) url += "&audiocodec=pcm";
         else if (audioRed_.load(std::memory_order_relaxed)) url += "&audiocodec=red";
+        std::string viewerIceQuery;
+        {
+            std::lock_guard<std::mutex> lock(iceConfigMutex_);
+            viewerIceQuery = resolvedViewerIceQuery_;
+        }
+        if (!viewerIceQuery.empty()) {
+            url += viewerIceQuery;
+        }
     }
     return url;
 }
@@ -2509,10 +2547,18 @@ std::string VersusApp::buildDiagnosticsJson() const {
     diagnosticsRoom = roomQualitySnapshot.activeRoom;
     std::string diagnosticsIceMode;
     int diagnosticsIceServerCount = 0;
+    bool diagnosticsCustomIceConfigured = false;
+    std::string diagnosticsCustomIcePolicy;
+    int diagnosticsCustomStunCount = 0;
+    int diagnosticsCustomTurnCount = 0;
     {
         std::lock_guard<std::mutex> lock(iceConfigMutex_);
         diagnosticsIceMode = webrtc::iceModeName(iceMode_);
         diagnosticsIceServerCount = static_cast<int>(resolvedIceServers_.size());
+        diagnosticsCustomIceConfigured = resolvedCustomIceConfigured_;
+        diagnosticsCustomIcePolicy = webrtc::customIcePolicyName(resolvedCustomIcePolicy_);
+        diagnosticsCustomStunCount = static_cast<int>(resolvedCustomStunCount_);
+        diagnosticsCustomTurnCount = static_cast<int>(resolvedCustomTurnCount_);
     }
     int diagnosticsCaptureWidth = sourceHealth.width;
     int diagnosticsCaptureHeight = sourceHealth.height;
@@ -2579,6 +2625,10 @@ std::string VersusApp::buildDiagnosticsJson() const {
         {"remote_control_token_length", diagnosticsRemoteControlTokenLength},
         {"ice_mode", diagnosticsIceMode},
         {"resolved_ice_servers", diagnosticsIceServerCount},
+        {"custom_ice_configured", diagnosticsCustomIceConfigured},
+        {"custom_ice_policy", diagnosticsCustomIcePolicy},
+        {"custom_stun_servers", diagnosticsCustomStunCount},
+        {"custom_turn_servers", diagnosticsCustomTurnCount},
         {"selected_ice_path", webrtc::selectedIcePathName(selectedIcePathSnapshot())},
         {"max_viewers", maxViewers_.load(std::memory_order_relaxed)}
     };

@@ -172,6 +172,7 @@ struct StartOptions {
     bool remoteControlEnabled = false;
     std::string remoteControlToken;
     webrtc::IceMode iceMode = webrtc::IceMode::All;
+    webrtc::CustomIceOptions customIce;
     bool freshFrames = false, protectAudio = false, adaptiveBitrate = false, videoFec = false;
     bool viewerFallback = false;
     bool allowLiveTuning = false;
@@ -665,6 +666,11 @@ class VersusApp {
     std::vector<versus::webrtc::IceServerConfig> resolvedIceServers_;
     versus::webrtc::TurnRegistryProvenance resolvedTurnRegistry_;
     versus::webrtc::IceMode iceMode_ = versus::webrtc::IceMode::All;
+    std::string resolvedViewerIceQuery_;
+    versus::webrtc::CustomIcePolicy resolvedCustomIcePolicy_ = versus::webrtc::CustomIcePolicy::ReplaceStun;
+    bool resolvedCustomIceConfigured_ = false;
+    std::size_t resolvedCustomStunCount_ = 0;
+    std::size_t resolvedCustomTurnCount_ = 0;
     std::thread signalingRecoveryThread_;
     std::thread videoMaintenanceThread_;
     std::atomic<bool> videoMaintenanceRunning_{false};

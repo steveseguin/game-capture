@@ -299,6 +299,7 @@ private slots:
     void testPersistedIceModePreserved_data();
     void testPersistedIceModePreserved();
     void testInvalidPersistedIceModeDefaultsToAuto();
+    void testCustomIceControlsAndPersistence();
     void testAudioSourceOptions();
     void testAudioMixControls();
     void testAudioEncodingPersistenceAndReset();
@@ -1112,6 +1113,87 @@ void TestMainWindow::testInvalidPersistedIceModeDefaultsToAuto() {
     auto *iceModeCombo = window_->findChild<QComboBox *>("iceModeSelect");
     QVERIFY(iceModeCombo != nullptr);
     QCOMPARE(iceModeCombo->currentData().toString(), QStringLiteral("all"));
+}
+
+void TestMainWindow::testCustomIceControlsAndPersistence() {
+    auto *iceModeCombo = window_->findChild<QComboBox *>("iceModeSelect");
+    auto *customIceInput = window_->findChild<QLineEdit *>("customIceServersInput");
+    auto *customIcePolicy = window_->findChild<QComboBox *>("customIcePolicySelect");
+    auto *outputCombo = window_->findChild<QComboBox *>("outputSelect");
+    QVERIFY(iceModeCombo && customIceInput && customIcePolicy && outputCombo);
+
+    // Default state: empty input, default policy replace-stun, policy disabled until text is entered.
+    QCOMPARE(customIceInput->text(), QString());
+    QCOMPARE(customIcePolicy->currentData().toString(), QStringLiteral("replace-stun"));
+    QVERIFY(customIceInput->isEnabled());
+    QVERIFY(!customIcePolicy->isEnabled());
+
+    // Entering custom servers enables policy selector and flows into StartOptions.
+    const QString customServers = QStringLiteral("stun:stun.chat.bilibili.com:3478; turn:turn.example.com:3478|user|pass");
+    customIceInput->setText(customServers);
+    QVERIFY(customIcePolicy->isEnabled());
+    customIcePolicy->setCurrentIndex(customIcePolicy->findData(QStringLiteral("replace-all")));
+    QCOMPARE(customIcePolicy->currentData().toString(), QStringLiteral("replace-all"));
+
+    const auto vdoOptions = versus::ui::MainWindowTestAccess::buildStartOptionsFromUi(*window_);
+    QCOMPARE(QString::fromStdString(vdoOptions.customIce.serversText), customServers);
+    QCOMPARE(vdoOptions.customIce.policy, versus::webrtc::CustomIcePolicy::ReplaceAll);
+
+    // Host Only disables custom ICE controls without erasing saved text.
+    iceModeCombo->setCurrentIndex(iceModeCombo->findData(QStringLiteral("host-only")));
+    QVERIFY(!customIceInput->isEnabled());
+    QVERIFY(!customIcePolicy->isEnabled());
+    QCOMPARE(customIceInput->text(), customServers);
+    iceModeCombo->setCurrentIndex(iceModeCombo->findData(QStringLiteral("all")));
+    QVERIFY(customIceInput->isEnabled());
+    QVERIFY(customIcePolicy->isEnabled());
+
+    // Config lock while live disables both controls.
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, false);
+    QVERIFY(!customIceInput->isEnabled());
+    QVERIFY(!customIcePolicy->isEnabled());
+    versus::ui::MainWindowTestAccess::setConfigControlsEnabled(*window_, true);
+    QVERIFY(customIceInput->isEnabled());
+    QVERIFY(customIcePolicy->isEnabled());
+
+    // External output clears customIce in StartOptions.
+    outputCombo->setCurrentIndex(outputCombo->findData(QStringLiteral("whip")));
+    const auto whipOptions = versus::ui::MainWindowTestAccess::buildStartOptionsFromUi(*window_);
+    QVERIFY(whipOptions.customIce.serversText.empty());
+    outputCombo->setCurrentIndex(outputCombo->findData(QStringLiteral("vdo")));
+
+    // Persisted custom ICE settings survive restart.
+    delete window_;
+    window_ = nullptr;
+    window_ = new versus::ui::MainWindow(nullptr);
+    customIceInput = window_->findChild<QLineEdit *>("customIceServersInput");
+    customIcePolicy = window_->findChild<QComboBox *>("customIcePolicySelect");
+    QVERIFY(customIceInput && customIcePolicy);
+    QCOMPARE(customIceInput->text(), customServers);
+    QCOMPARE(customIcePolicy->currentData().toString(), QStringLiteral("replace-all"));
+    QVERIFY(customIcePolicy->isEnabled());
+
+    // Invalid persisted policy falls back to replace-stun.
+    delete window_;
+    window_ = nullptr;
+    {
+        QSettings settings(QSettings::IniFormat, QSettings::UserScope, "VDO.Ninja", "Game Capture");
+        settings.setValue("network/customIcePolicy", "invalid-policy");
+        settings.sync();
+    }
+    window_ = new versus::ui::MainWindow(nullptr);
+    customIcePolicy = window_->findChild<QComboBox *>("customIcePolicySelect");
+    QVERIFY(customIcePolicy != nullptr);
+    QCOMPARE(customIcePolicy->currentData().toString(), QStringLiteral("replace-stun"));
+
+    // Reset to defaults clears custom ICE servers and policy.
+    QVERIFY(versus::ui::MainWindowTestAccess::resetPersistedSettingsToDefaults(*window_));
+    customIceInput = window_->findChild<QLineEdit *>("customIceServersInput");
+    customIcePolicy = window_->findChild<QComboBox *>("customIcePolicySelect");
+    QVERIFY(customIceInput && customIcePolicy);
+    QCOMPARE(customIceInput->text(), QString());
+    QCOMPARE(customIcePolicy->currentData().toString(), QStringLiteral("replace-stun"));
+    QVERIFY(!customIcePolicy->isEnabled());
 }
 
 void TestMainWindow::testAudioSourceOptions() {
