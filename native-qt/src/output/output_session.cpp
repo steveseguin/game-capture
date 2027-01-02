@@ -315,7 +315,10 @@ struct Session::Impl {
                 }
                 count(packet);
             }
-            decoder.waitForReadyRead(1);
+            // A 1 ms wait can still sleep one Windows timer tick (~15 ms),
+            // throttling this loop below a 60 fps video plus audio packet rate
+            // and overflowing the output queue. Poll without waiting instead.
+            decoder.waitForReadyRead(0);
             decoder.readAllStandardError();
             if (decoder.state() == QProcess::NotRunning) {
                 setState(State::Error, "FFmpeg could not decode the local video.");
