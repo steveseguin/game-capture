@@ -5566,6 +5566,8 @@ void VersusApp::sendPeerDataInfo(const std::shared_ptr<PeerSession> &peer, bool 
     nlohmann::json info;
 
     info["label"] = lifecycleState.startOptions.label;
+    if (!lifecycleState.startOptions.groups.empty())
+        info["initial_group"] = lifecycleState.startOptions.groups;
     info["version"] = publisherVersionTag();
     info["maxviewers_url"] = maxViewers_.load(std::memory_order_relaxed);
     info["quality_url"] = effectiveBitrate;

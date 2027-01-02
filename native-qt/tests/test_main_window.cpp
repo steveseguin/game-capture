@@ -278,6 +278,7 @@ private slots:
     void testDisabledSpinBoxesPassWheelToPage_data();
     void testDisabledSpinBoxesPassWheelToPage();
     void testParseStreamTargetInput();
+    void testInvitationReplacesDestination();
     void testAdvancedPanelAndViewerLimit();
     void testAdvancedPanelResizesWindowWhenClosed();
     void testRemoteControlControls();
@@ -2354,6 +2355,28 @@ void TestMainWindow::testDisabledSpinBoxesPassWheelToPage() {
 void TestMainWindow::testParseStreamTargetInput() {
     {
         const auto parsed = versus::ui::MainWindow::parseStreamTargetInput(
+            "https://vdo.ninja/?push=teamOne&group=game%2Cteam1&label=T1%20Alex+Screen%2B");
+        QCOMPARE(parsed.groups, QString("game,team1"));
+        QCOMPARE(parsed.label, QString("T1 Alex Screen+"));
+    }
+    {
+        const auto parsed = versus::ui::MainWindow::parseStreamTargetInput(
+            "https://vdo.ninja/?push=teamOne&groups=game,%20Blue+Team,,%2B&l=%E6%9D%8E_%C3%89%252B");
+        QCOMPARE(parsed.groups, QString("game,Blue Team,+"));
+        QCOMPARE(parsed.label, QString::fromUtf8("\xE6\x9D\x8E \xC3\x89%2B"));
+    }
+    {
+        const auto parsed = versus::ui::MainWindow::parseStreamTargetInput(
+            "https://vdo.ninja/?push=a&l=Alt&label=Main&groups=voice&group=game");
+        QCOMPARE(parsed.groups, QString("game"));
+        QCOMPARE(parsed.label, QString("Main"));
+        const auto aliases = versus::ui::MainWindow::parseStreamTargetInput(
+            "https://vdo.ninja/?view=a&group=&groups=game&label=&l=Guest");
+        QCOMPARE(aliases.groups, QString("game"));
+        QCOMPARE(aliases.label, QString("Guest"));
+    }
+    {
+        const auto parsed = versus::ui::MainWindow::parseStreamTargetInput(
             "https://vdo.ninja/?push=alpha%2526&room=room%2Bname&password=a%26b%2Bc%2520");
         QVERIFY(parsed.valid);
         QCOMPARE(parsed.streamId, QString("alpha%26"));
@@ -2400,6 +2423,63 @@ void TestMainWindow::testParseStreamTargetInput() {
         const auto parsed = versus::ui::MainWindow::parseStreamTargetInput("https://vdo.ninja/?room=no-stream");
         QVERIFY(!parsed.valid);
     }
+}
+
+void TestMainWindow::testInvitationReplacesDestination() {
+    using Access = versus::ui::MainWindowTestAccess;
+    auto *target = window_->findChild<QLineEdit *>("streamIdInput");
+    auto *room = window_->findChild<QLineEdit *>("roomInput");
+    auto *password = window_->findChild<QLineEdit *>("passwordInput");
+    auto *label = window_->findChild<QLineEdit *>("streamLabelInput");
+    auto *groups = window_->findChild<QLineEdit *>("streamGroupsInput");
+    QVERIFY(target && room && password && label && groups);
+    room->setText("oldRoom");
+    password->setText("oldPassword");
+    label->setText("oldLabel");
+    groups->setText("voice");
+    target->setText("https://vdo.ninja/?push=Alex&room=TeamOne&password=shared%2Bkey&group=game,team1&label=Alex+Screen");
+    QCOMPARE(room->text(), QString("TeamOne"));
+    QCOMPARE(password->text(), QString("shared+key"));
+    QCOMPARE(label->text(), QString("Alex Screen"));
+    QCOMPARE(groups->text(), QString("game,team1"));
+    auto options = Access::buildStartOptionsFromUi(*window_);
+    QCOMPARE(options.streamId, std::string("Alex"));
+    QCOMPARE(options.room, std::string("TeamOne"));
+    QCOMPARE(options.password, std::string("shared+key"));
+    QCOMPARE(options.label, std::string("Alex Screen"));
+    QCOMPARE(options.groups, std::string("game,team1"));
+    target->editingFinished();
+    QCOMPARE(target->text(), QString("Alex"));
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+    target = window_->findChild<QLineEdit *>("streamIdInput");
+    options = Access::buildStartOptionsFromUi(*window_);
+    QCOMPARE(options.groups, std::string("game,team1"));
+    QCOMPARE(options.label, std::string("Alex Screen"));
+    auto *output = window_->findChild<QComboBox *>("outputSelect");
+    output->setCurrentIndex(output->findData("srt"));
+    QVERIFY(Access::buildStartOptionsFromUi(*window_).groups.empty());
+    output->setCurrentIndex(output->findData("vdo"));
+    target->setText("https://vdo.ninja/?push=Alex&room=Different");
+    options = Access::buildStartOptionsFromUi(*window_);
+    QCOMPARE(options.room, std::string("Different"));
+    QVERIFY(options.password.empty() && options.label.empty() && options.groups.empty());
+    target->setText("https://vdo.ninja/?push=Alex&group=game");
+    options = Access::buildStartOptionsFromUi(*window_);
+    QVERIFY(options.room.empty());
+    QCOMPARE(options.groups, std::string("game"));
+    target->setText("another");
+    QVERIFY(Access::buildStartOptionsFromUi(*window_).groups.empty());
+    window_->findChild<QLineEdit *>("streamGroupsInput")->setText("game, team2");
+    target->setText("manual");
+    QCOMPARE(Access::buildStartOptionsFromUi(*window_).groups, std::string("game,team2"));
+    target->setText("https://vdo.ninja/?push=Alex&group=game&room=TeamOne&password=secret");
+    target->setText("https://vdo.ninja/?room=TeamTwo&password=other");
+    delete window_;
+    window_ = new versus::ui::MainWindow(nullptr);
+    options = Access::buildStartOptionsFromUi(*window_);
+    QVERIFY(options.streamId.empty() && options.room.empty() && options.password.empty());
+    QVERIFY(options.groups.empty() && options.label.empty());
 }
 
 void TestMainWindow::testAdvancedPanelAndViewerLimit() {

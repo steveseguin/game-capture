@@ -45,6 +45,8 @@ class MainWindow : public QMainWindow {
         QString streamId;
         QString room;
         QString password;
+        QString label;
+        QString groups;
         bool valid = false;
         bool isUrl = false;
     };
@@ -143,6 +145,8 @@ class MainWindow : public QMainWindow {
         int bitrate,
         const QString &encoderOverride = {}) const;
     versus::app::StartOptions buildStartOptionsFromUi() const;
+    void syncInvitationFields();
+    void finishInvitation();
     QString audioSourceSummaryText() const;
     QString microphoneSourceSummaryText() const;
     void resetOperatorHealthUi();
@@ -162,6 +166,8 @@ class MainWindow : public QMainWindow {
     QLineEdit *passwordInput_ = nullptr;
     QPushButton *passwordRevealButton_ = nullptr;
     QLineEdit *labelInput_ = nullptr;
+    QLineEdit *groupsInput_ = nullptr;
+    QString invitationStreamId_;
     QComboBox *sourceModeSelect_ = nullptr;
 #ifdef __APPLE__
     QComboBox *syphonAlphaSelect_ = nullptr;

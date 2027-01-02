@@ -722,6 +722,15 @@ FirewallRuleState queryFirewallRuleForCurrentExe() {
 }
 #endif
 
+static QString normalizedGroups(const QString &input) {
+    QStringList groups;
+    for (const auto &part : input.split(',')) {
+        const auto group = part.trimmed();
+        if (!group.isEmpty()) groups.append(group);
+    }
+    return groups.join(',');
+}
+
 MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString &input) {
     ParsedStreamTarget parsed;
     const QString trimmed = input.trimmed();
@@ -738,12 +747,12 @@ MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString 
         return parsed;
     }
 
+    parsed.isUrl = true;
     QUrl url(trimmed);
     if (!url.isValid()) {
         return parsed;
     }
 
-    parsed.isUrl = true;
     // Match the browser's URLSearchParams: raw '+' means a space, while
     // percent-encoded values must be decoded exactly once before signaling.
     QUrlQuery query(url.query(QUrl::FullyEncoded).replace('+', QStringLiteral("%20")));
@@ -754,10 +763,37 @@ MainWindow::ParsedStreamTarget MainWindow::parseStreamTargetInput(const QString 
     if (parsed.streamId.isEmpty()) {
         parsed.streamId = query.queryItemValue("streamid", QUrl::FullyDecoded).trimmed();
     }
+    if (parsed.streamId.isEmpty()) return parsed;
     parsed.room = query.queryItemValue("room", QUrl::FullyDecoded).trimmed();
     parsed.password = query.queryItemValue("password", QUrl::FullyDecoded).trimmed();
-    parsed.valid = !parsed.streamId.isEmpty();
+    parsed.label = query.queryItemValue("label", QUrl::FullyDecoded);
+    if (parsed.label.isEmpty()) parsed.label = query.queryItemValue("l", QUrl::FullyDecoded);
+    parsed.label = parsed.label.replace('_', ' ').trimmed();
+    QString groups = query.queryItemValue("group", QUrl::FullyDecoded);
+    if (groups.isEmpty()) groups = query.queryItemValue("groups", QUrl::FullyDecoded);
+    parsed.groups = normalizedGroups(groups);
+    parsed.valid = true;
     return parsed;
+}
+
+void MainWindow::syncInvitationFields() {
+    const auto target = parseStreamTargetInput(streamIdInput_->text());
+    // A new invitation replaces the entire destination, including omitted
+    // fields. Plain IDs keep manual settings unless leaving an invitation.
+    if (!target.isUrl && (invitationStreamId_.isEmpty() || invitationStreamId_ == target.streamId)) return;
+    invitationStreamId_ = target.isUrl ? target.streamId : QString();
+    const QSignalBlocker room(roomInput_), password(passwordInput_), label(labelInput_), groups(groupsInput_);
+    roomInput_->setText(target.room);
+    if (passwordRevealButton_) passwordRevealButton_->setChecked(false);
+    passwordInput_->setText(target.password);
+    labelInput_->setText(target.label);
+    groupsInput_->setText(target.groups);
+    syncCodecUiState();
+}
+
+void MainWindow::finishInvitation() {
+    const auto target = parseStreamTargetInput(streamIdInput_->text());
+    if (target.isUrl && target.valid) streamIdInput_->setText(target.streamId);
 }
 
 MainWindow::MainWindow(versus::app::VersusApp *core, QWidget *parent)
@@ -1109,6 +1145,8 @@ void MainWindow::loadPersistedSettings() {
     if (labelInput_) {
         labelInput_->setText(settings.value("stream/label").toString());
     }
+    groupsInput_->setText(settings.value("stream/groups").toString());
+    invitationStreamId_ = settings.value("stream/invitationId").toString();
     if (advancedToggle_) {
         advancedToggle_->setChecked(settings.value("ui/advancedVisible", false).toBool());
     }
@@ -1293,6 +1331,8 @@ void MainWindow::loadPersistedSettings() {
     chunkcastFreshFramesCheck_->setChecked(settings.value("output/chunkcastFreshFrames", false).toBool());
     { QSignalBlocker block(outputSelect_); restoreComboByData(outputSelect_, settings.value("output/protocol", "vdo")); }
     switchOutputProtocol();
+    syncInvitationFields();
+    finishInvitation();
     syncCodecUiState();
 #ifdef __linux__
     globalShortcutsCheck_->setChecked(runtimeOptions_.systemIntegrationsEnabled && settings.value("shortcuts/enabled", false).toBool());
@@ -1335,7 +1375,9 @@ void MainWindow::savePersistedSettings() {
     for (int i = 0; i < 4; ++i) settings.setValue(QString("capture/crop%1").arg(i), cropMargins_[i]->value());
 #endif
     settings.setValue("window/geometry", saveGeometry());
-    settings.setValue("stream/target", streamIdInput_ ? streamIdInput_->text().trimmed() : QString());
+    settings.setValue("stream/target", parseStreamTargetInput(streamIdInput_->text()).streamId);
+    settings.setValue("stream/invitationId", invitationStreamId_);
+    settings.setValue("stream/groups", groupsInput_->text());
     settings.setValue("stream/room", roomInput_ ? roomInput_->text().trimmed() : QString());
     settings.setValue("stream/password", passwordInput_ ? passwordInput_->text() : QString());
     settings.setValue("stream/label", labelInput_ ? labelInput_->text() : QString());
@@ -1560,8 +1602,14 @@ void MainWindow::connectSettingSignals() {
         connect(field, QOverload<int>::of(&QSpinBox::valueChanged), this, saveNow);
 
     if (streamIdInput_) {
-        connect(streamIdInput_, &QLineEdit::textChanged, this, saveNow);
+        connect(streamIdInput_, &QLineEdit::textChanged, this, [this, saveNow] {
+            if (loadingPersistedSettings_) return;
+            syncInvitationFields();
+            saveNow();
+        });
+        connect(streamIdInput_, &QLineEdit::editingFinished, this, &MainWindow::finishInvitation);
     }
+    connect(groupsInput_, &QLineEdit::textChanged, this, saveNow);
     if (roomInput_) {
         connect(roomInput_, &QLineEdit::textChanged, this, saveNow);
         connect(roomInput_, &QLineEdit::textChanged, this, &MainWindow::syncCodecUiState);
@@ -2180,7 +2228,7 @@ void MainWindow::setupUI() {
     }
     vdoTargetLayout->addLayout(basicForm);
 
-    auto *urlHint = new QLabel("Tip: paste a full VDO URL and Game Capture auto-uses stream/room/password.", this);
+    auto *urlHint = new QLabel("Paste your invitation link to fill in the stream settings.", this);
     urlHint->setStyleSheet(QString("color: %1; font-size: 11px;").arg(COLOR_TEXT_DIM));
     urlHint->setWordWrap(true);
     vdoTargetLayout->addWidget(urlHint);
@@ -2340,6 +2388,12 @@ void MainWindow::setupUI() {
     labelInput_->setObjectName("streamLabelInput");
     labelInput_->setPlaceholderText("Stream label (optional)");
     advancedForm->addRow("Label", labelInput_);
+
+    groupsInput_ = new QLineEdit(this);
+    groupsInput_->setObjectName("streamGroupsInput");
+    groupsInput_->setPlaceholderText("Optional, comma-separated");
+    groupsInput_->setToolTip("Use the group names from your director, for example game,team1.");
+    advancedForm->addRow("Groups", groupsInput_);
 
     resolutionSelect_ = new QComboBox(this);
     resolutionSelect_->setObjectName("resolutionSelect");
@@ -3901,21 +3955,16 @@ versus::app::StartOptions MainWindow::buildStartOptionsFromUi() const {
         ? streamIdInput_->text().trimmed()
         : QString();
     const ParsedStreamTarget parsedTarget = parseStreamTargetInput(streamTargetRaw);
-    QString resolvedStreamId = parsedTarget.streamId;
-    if (resolvedStreamId.isEmpty()) {
-        resolvedStreamId = streamTargetRaw;
-    }
-
-    const QString roomText = roomInput_ ? roomInput_->text().trimmed() : QString();
-    const QString passwordText = passwordInput_ ? passwordInput_->text().trimmed() : QString();
 
     versus::app::StartOptions options;
     options.output = outputConfigFromUi();
     if (options.output.protocol == output::Protocol::Chunkcast) options.server.clear();
-    options.streamId = resolvedStreamId.toStdString();
-    options.room = roomText.isEmpty() ? parsedTarget.room.toStdString() : roomText.toStdString();
-    options.password = passwordText.isEmpty() ? parsedTarget.password.toStdString() : passwordText.toStdString();
+    options.streamId = parsedTarget.streamId.toStdString();
+    options.room = roomInput_->text().trimmed().toStdString();
+    options.password = passwordInput_->text().trimmed().toStdString();
     options.label = labelInput_ ? labelInput_->text().toStdString() : std::string();
+    if (options.output.protocol == output::Protocol::VdoNinja)
+        options.groups = normalizedGroups(groupsInput_->text()).toStdString();
     options.maxViewers = viewerLimitSpin_ ? viewerLimitSpin_->value() : 10;
     options.roomModeLqEnabled = roomModeLqPreference_;
     options.freshFrames = options.output.protocol == output::Protocol::VdoNinja && freshFramesCheck_->isChecked();
@@ -4471,11 +4520,6 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
             return;
         }
 
-        QString resolvedStreamId = parsedTarget.streamId;
-        if (resolvedStreamId.isEmpty()) {
-            resolvedStreamId = streamTargetRaw;
-        }
-
         if (localTest && (pcmAudio || config.enableAlpha || config.packedAlpha)) {
             updateStatus("For a local check, turn off alpha and select Opus.", "error");
             return;
@@ -4503,15 +4547,7 @@ void MainWindow::togglePublishing(bool localTest, bool compare) {
             }
             prepareComparison(width, height, fps, encoderMode, cameraMode);
         }
-        if (parsedTarget.isUrl && trials_.empty()) {
-            streamIdInput_->setText(resolvedStreamId);
-            if (roomInput_ && roomInput_->text().trimmed().isEmpty() && !parsedTarget.room.isEmpty()) {
-                roomInput_->setText(parsedTarget.room);
-            }
-            if (passwordInput_ && passwordInput_->text().trimmed().isEmpty() && !parsedTarget.password.isEmpty()) {
-                passwordInput_->setText(parsedTarget.password);
-            }
-        }
+        if (parsedTarget.isUrl && trials_.empty()) finishInvitation();
 
         reconnectNoticeActive_ = false;
         startInProgress_ = true;
@@ -5369,7 +5405,7 @@ void MainWindow::updateOutputControls() {
         : chunkcast && audioOnlyCheck_->isChecked() ? "Share an audio-only Chunkcast broadcast."
         : chunkcast ? "Go live and share your Chunkcast viewer link."
         : "Send a game or app window to your streaming server.");
-    for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, viewerLimitSpin_, roomModeLqCheck_, videoPacingCheck_,
+    for (QWidget *field : std::initializer_list<QWidget *>{roomInput_, labelInput_, groupsInput_, viewerLimitSpin_, roomModeLqCheck_, videoPacingCheck_,
             freshFramesCheck_, protectAudioCheck_, adaptiveBitrateCheck_, viewerFallbackCheck_, videoFecCheck_,
              remoteControlCheck_, remoteControlTokenInput_, codecSelect_, alphaWorkflowCheck_, alphaTransportSelect_})
         setFormRowVisible(advancedForm_, field, vdo);
@@ -6312,6 +6348,7 @@ void MainWindow::setConfigControlsEnabled(bool enabled) {
     if (labelInput_) {
         labelInput_->setEnabled(enabled);
     }
+    groupsInput_->setEnabled(enabled);
     if (resolutionSelect_) {
         resolutionSelect_->setEnabled(enabled);
     }

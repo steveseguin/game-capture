@@ -6,7 +6,7 @@ Detailed setup and troubleshooting for the stable Windows app. For downloads and
 
 1. [Download the Windows installer](https://github.com/steveseguin/game-capture/releases/latest/download/game-capture-setup.exe), or choose the portable version from the release page.
 2. Launch Game Capture and pick a game window, camera/webcam, or Spout2 sender.
-3. Enter a stream ID (or paste a full VDO.Ninja URL) and go live.
+3. Paste your invitation into **Stream / URL** or enter a stream ID, then click **Go Live**. An invitation fills in the room, password, label and groups. To change the label or groups, open **Show advanced settings**.
 4. Click **Copy Link** and open the full link in a browser or OBS. Game Capture replaces hyphens in a VDO.Ninja stream ID with underscores, so `my-game` appears as `my_game` in the viewer link. For transparent playback, follow the [alpha workflow](#alpha-workflow).
 
 Use **Test stream** to check your source privately for eight seconds. It decodes video and Opus on this PC and reports frame rate, encoding time, local delay and audio activity. The suggested settings reflect local performance. Turn off transparency for this check. To check the connection too, open the viewer link after going live.

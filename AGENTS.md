@@ -7,6 +7,10 @@
 - Never create or use feature branches or linked Git worktrees. Do not switch away from `main` unless the user explicitly changes this instruction.
 - Commit and push requested changes on `main`, preserving unrelated local edits.
 
+## Guest experience
+
+- Most guests arrive with an invitation. Keep the default screen focused on pasting the link, choosing a source and audio, and going live. Keep optional controls under advanced settings and troubleshooting tools under Help.
+
 ## EXTREMELY IMPORTANT: Testing Rule
 
 - This rule is EXTREMELY IMPORTANT and must be treated as a hard requirement.

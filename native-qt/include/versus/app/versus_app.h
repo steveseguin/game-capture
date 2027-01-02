@@ -177,6 +177,7 @@ struct StartOptions {
     bool allowLiveTuning = false;
     bool testStream = false;
     bool videoPacing = false;
+    std::string groups;
 };
 
 class VersusApp {
